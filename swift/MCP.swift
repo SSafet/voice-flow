@@ -5,8 +5,7 @@ import Foundation
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Streamable HTTP session management: initialize mints an Mcp-Session-Id
 //  the client echoes on every request, so several Claude Code sessions can
-//  be told apart — the user picks which one their voice input goes to
-//  ("Voice Goes To" in the menu bar; AppDelegate.targetSessionId).
+//  be told apart.
 
 struct MCPSession {
     let id: String
@@ -18,10 +17,6 @@ struct MCPSession {
     /// Whether the one-time "name yourself" hint was already appended to a
     /// tool result of this session.
     var nudgedForName = false
-    /// False until the session first does something user-facing (report,
-    /// ask, listen, overlay). Merely connecting — every Claude Code session
-    /// initializes every registered MCP server — earns no picker dot, no
-    /// ⌃⌥N slot, and no voice-target eligibility.
     var engaged = false
 
     var label: String { name ?? "Claude #\(number)" }
@@ -128,8 +123,6 @@ final class MCPSessionRegistry {
         }
     }
 
-    /// Connection order — stable numbering for the session strip and the
-    /// ⌃⌥1–6 switch hotkeys.
     func ordered() -> [MCPSession] {
         lock.sync {
             pruneStale()
@@ -226,7 +219,7 @@ final class MCPServer {
         Showing the user:
         - Elements you place are scoped to YOUR session: if the user is currently working \
         with another Claude session, yours are NOT drawn over it — the user gets a small \
-        notification and sees your elements when they switch to you (⌃⌥1–6). \
+        notification and sees your elements when they open your messages. \
         Your tool results tell you which happened.
         - Every on-screen element you place is a LIVE JSON FILE in \
         ~/.config/voice-flow/overlays/ — the screen re-renders within ~0.5s of any file change. \
@@ -384,8 +377,8 @@ final class MCPServer {
             "description": """
             Tell the user something through Voice Flow — the ONE way to message them. They get \
             a small notification receipt (never the full text; audio only on demand); they read \
-            the full report by switching onto your session (⌃⌥N) or in the panel's Agents tab, \
-            which keeps it forever. Always send real context, not a headline: `summary` is the \
+            the full report by clicking the pill, which opens your newest unread messages. \
+            Always send real context, not a headline: `summary` is the \
             one-liner, `details` carries what happened, what changed and where, and what (if \
             anything) they should do. Without `question` this returns immediately — use it for \
             completed work and milestones. With `question` it BLOCKS until they answer (by \
