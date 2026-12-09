@@ -36,10 +36,12 @@ for architecture, asset in manifest["assets"].items():
         assert re.fullmatch(r"[0-9a-f]{64}", asset[key])
     fallback = pathlib.Path(manifest["developerFallbacks"][architecture]["path"])
     if fallback.is_file() and fallback.stat().st_mode & 0o111:
-        digest = hashlib.sha256(fallback.read_bytes()).hexdigest()
-        assert digest == asset["binarySHA256"]
         actual = subprocess.check_output([str(fallback), "--version"], text=True).strip()
-        assert actual == version
+        if actual == version:
+            assert hashlib.sha256(fallback.read_bytes()).hexdigest() == asset["binarySHA256"]
+        else:
+            print(f"OpenCode developer fallback {fallback} is {actual}, not the pinned {version}; "
+                  "prepare-opencode-runtime.sh downloads the pinned asset instead")
 if args.app:
     runtime = args.app / "Contents/Resources/Runtime/OpenCode"
     assert (runtime / "tool-sdk.json").read_bytes() == (sdk_root / "tool-sdk.json").read_bytes()
