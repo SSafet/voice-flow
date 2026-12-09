@@ -16,6 +16,11 @@ enum LocalAssistantSessionAdapter {
         let slug = String(id.dropFirst(prefix.count))
         return slug.isEmpty ? nil : slug
     }
+
+    static func ownsLiveOverlays(_ owner: String, activeSlug: String?, conversationIDs: Set<String>) -> Bool {
+        guard let suffix = slug(from: owner) else { return false }
+        return suffix == activeSlug || conversationIDs.contains(suffix)
+    }
 }
 
 enum AssistantContinuityDecision: String, Codable, Equatable {

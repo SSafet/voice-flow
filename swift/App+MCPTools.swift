@@ -125,7 +125,8 @@ extension AppDelegate {
     @MainActor
     private func showOverlays(of owner: String) {
         if isAssistantPickerSession(owner) {
-            if targetSessionId != owner { setTargetSession(owner, announce: false) }
+            assistantPickerDismissed = false
+            setTargetSession(owner, announce: false)
         } else {
             overlayManager.setActiveSession(owner)
         }

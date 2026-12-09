@@ -244,6 +244,13 @@ expect(localId == "assistant:flora", "local Assistant id should be stable and na
 expect(LocalAssistantSessionAdapter.slug(from: localId) == "flora", "local Assistant id should round-trip")
 expect(LocalAssistantSessionAdapter.slug(from: "mcp-session") == nil,
        "MCP ids must never be mistaken for local Assistant ids")
+expect(LocalAssistantSessionAdapter.ownsLiveOverlays("assistant:flora", activeSlug: "flora", conversationIDs: [])
+       && LocalAssistantSessionAdapter.ownsLiveOverlays("assistant:conv-1", activeSlug: nil, conversationIDs: ["conv-1"]),
+       "drawings of the active Assistant or of a saved conversation must survive the orphan sweep")
+expect(!LocalAssistantSessionAdapter.ownsLiveOverlays("assistant:old", activeSlug: "flora", conversationIDs: ["conv-1"])
+       && !LocalAssistantSessionAdapter.ownsLiveOverlays("flora", activeSlug: "flora", conversationIDs: [])
+       && !LocalAssistantSessionAdapter.ownsLiveOverlays("conv-1", activeSlug: nil, conversationIDs: ["conv-1"]),
+       "drawings of a retired Assistant or of a non-Assistant owner are orphans")
 
 let providerCalls = LockedCounter()
 let recovered = awaitOutcome(AssistantContinuityClassifier(runner: { _ in
