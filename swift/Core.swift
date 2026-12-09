@@ -1001,8 +1001,7 @@ class HotkeyManager {
     private func yieldToShortcut(_ pressedKey: CGKeyCode) {
         let heldFor = ProcessInfo.processInfo.systemUptime - pressTime
         guard pendingActivation || (pressed && heldFor < CaptureHoldPolicy.longestChord),
-              !isTriggerAliasKeyCode(pressedKey),
-              !Self.activeManagers.contains(where: { $0.joinsHeldPrefix && $0.keyCode == pressedKey }) else { return }
+              !isTriggerAliasKeyCode(pressedKey) else { return }
         cancelForDescendantChord()
     }
 

@@ -155,8 +155,8 @@ enum CaptureFrameDeduplicator {
 
 final class ScreenCapture {
 
-    func captureScreen(on target: DisplayContext? = nil) async throws -> Data {
-        let image = try await captureImage(on: target)
+    func captureScreen(on target: DisplayContext? = nil, excluding windowNumbers: Set<Int> = []) async throws -> Data {
+        let image = try await captureImage(on: target, excluding: windowNumbers)
         guard let data = cgImageToData(image) else { throw CaptureError.conversionFailed }
         return data
     }
@@ -300,14 +300,21 @@ final class CaptureScheduler {
     var onCapture: ((Data) -> Void)?
     /// Frozen by the owning continuous CaptureRun before `start()`.
     var targetDisplay: DisplayContext?
+    var excludedWindows: () -> Set<Int> = { [] }
 
-    private let screenCapture: ScreenCapture
+    private let grab: (DisplayContext?, Set<Int>) async throws -> Data
     private var timer: Timer?
-    private var isRunning = false
+    private(set) var isRunning = false
 
-    init(screenCapture: ScreenCapture, interval: TimeInterval = 30.0) {
-        self.screenCapture = screenCapture
+    convenience init(screenCapture: ScreenCapture, interval: TimeInterval = 30.0) {
+        self.init(interval: interval) { display, excluded in
+            try await screenCapture.captureScreen(on: display, excluding: excluded)
+        }
+    }
+
+    init(interval: TimeInterval, grab: @escaping (DisplayContext?, Set<Int>) async throws -> Data) {
         self.interval = interval
+        self.grab = grab
     }
 
     func start() {
@@ -317,16 +324,9 @@ final class CaptureScheduler {
         }
         isRunning = true
         NSLog("[VF] CaptureScheduler started — interval: %.0fs", interval)
-
-        // Capture immediately on start
-        Task {
-            await capture()
-        }
-
+        captureNow()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { [weak self] in
-                await self?.capture()
-            }
+            self?.captureNow()
         }
     }
 
@@ -337,13 +337,15 @@ final class CaptureScheduler {
         NSLog("[VF] CaptureScheduler stopped")
     }
 
-    private func capture() async {
-        do {
-            let data = try await screenCapture.captureScreen(on: targetDisplay)
-            NSLog("[VF] CaptureScheduler captured %d bytes", data.count)
-            onCapture?(data)
-        } catch {
-            NSLog("[VF] CaptureScheduler capture error: %@", "\(error)")
+    func captureNow() {
+        let display = targetDisplay, excluded = excludedWindows()
+        Task { [weak self, grab] in
+            do {
+                let data = try await grab(display, excluded)
+                self?.onCapture?(data)
+            } catch {
+                NSLog("[VF] CaptureScheduler capture error: %@", "\(error)")
+            }
         }
     }
 }

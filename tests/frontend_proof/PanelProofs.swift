@@ -150,33 +150,19 @@ func panelProofShots() -> [ProofShot] {
     shots.append(ProofShot(name: "panel-inbox", caption: "Inbox with a failed recording pinned on top",
                            view: panelView(inbox)))
 
-    let settingsTop = SettingsPanelController(liveProbes: false)
-    let settings = makePanel(sampleFloraSource(), settings: settingsTop)
-    settings.open(.settings)
-    shots.append(ProofShot(name: "panel-settings-top", caption: "Settings: Dictation first",
-                           view: panelView(settings)))
-
-    let settingsMiddle = SettingsPanelController(liveProbes: false)
-    let middle = makePanel(sampleFloraSource(), settings: settingsMiddle)
-    middle.open(.settings)
-    settingsMiddle.state.scrollTarget = .readAloud
-    shots.append(ProofShot(name: "panel-settings-read-aloud-flora", caption: "Settings scrolled to Read aloud and FLORA",
-                           view: panelView(middle)))
-
-    let settingsFlora = SettingsPanelController(liveProbes: false)
-    let floraSettings = makePanel(sampleFloraSource(), settings: settingsFlora)
-    floraSettings.open(.settings)
-    settingsFlora.state.scrollTarget = .flora
-    shots.append(ProofShot(name: "panel-settings-flora-shortcuts", caption: "Settings scrolled to FLORA and shortcuts",
-                           view: panelView(floraSettings)))
-
-    let settingsAdvanced = SettingsPanelController(liveProbes: false)
-    let advanced = makePanel(sampleFloraSource(), settings: settingsAdvanced)
-    advanced.open(.settings)
-    settingsAdvanced.state.advancedExpanded = true
-    settingsAdvanced.state.scrollTarget = .advanced
-    shots.append(ProofShot(name: "panel-settings-advanced", caption: "Advanced expanded",
-                           view: panelView(advanced)))
+    let settingsCaptions: [(PanelSettingsGroup, String)] = [
+        (.voice, "Settings: Voice, the section switcher on top"),
+        (.flora, "Settings: FLORA"),
+        (.shortcuts, "Settings: every keyboard shortcut with what it does"),
+        (.advanced, "Settings: Advanced pages"),
+    ]
+    for (group, caption) in settingsCaptions {
+        let controller = SettingsPanelController(liveProbes: false)
+        controller.state.group = group
+        let panel = makePanel(sampleFloraSource(), settings: controller)
+        panel.open(.settings)
+        shots.append(ProofShot(name: "panel-settings-\(group.rawValue)", caption: caption, view: panelView(panel)))
+    }
 
     let reader = makePanel(sampleFloraSource())
     reader.applyTTSRequest(TTSRequest(

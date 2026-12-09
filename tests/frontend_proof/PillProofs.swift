@@ -42,17 +42,57 @@ private func speechLevels(count: Int) -> [Float] {
 
 private func strip(_ configure: @escaping (FloatingIndicator) -> Void,
                    levels: (Int) -> [Float]) -> NSView {
-    let cell = NSSize(width: 52, height: 18), gap: CGFloat = 10, count = 12
+    let gap: CGFloat = 10, count = 12
+    let frames = (0..<count).map { detachedSurface(configure, frames: levels(30 + $0 * 5), scale: 4) }
+    let cell = frames[0].frame.size
     let container = NSView(frame: NSRect(x: 0, y: 0,
                                          width: CGFloat(count) * cell.width + CGFloat(count - 1) * gap,
                                          height: cell.height))
     container.wantsLayer = true
-    for index in 0..<count {
-        let frame = detachedSurface(configure, frames: levels(30 + index * 5), scale: 4)
+    for (index, frame) in frames.enumerated() {
         frame.frame.origin = NSPoint(x: CGFloat(index) * (cell.width + gap), y: 0)
         container.addSubview(frame)
     }
     return container
+}
+
+private func rasterImage(_ view: NSView, scale: CGFloat, canvas: NSSize) -> CGImage {
+    view.layoutSubtreeIfNeeded()
+    view.display()
+    CATransaction.flush()
+    let context = CGContext(data: nil, width: Int(canvas.width * scale), height: Int(canvas.height * scale),
+                            bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.scaleBy(x: scale, y: scale)
+    context.setFillColor(ProofRenderer.ground.cgColor)
+    context.fill(CGRect(origin: .zero, size: canvas))
+    context.translateBy(x: ((canvas.width - view.bounds.width) / 2).rounded(), y: 6)
+    view.layer!.render(in: context)
+    return context.makeImage()!
+}
+
+func pillAnimationFrames() -> [CGImage] {
+    let indicator = FloatingIndicator()
+    let view = indicator.qaBuildSurface()
+    let canvas = NSSize(width: 140, height: 42)
+    var images: [CGImage] = []
+    func run(_ seconds: Double, level: (Double) -> Float) {
+        let steps = Int(seconds * 30)
+        for step in 0..<steps {
+            let t = Double(step) / 30
+            indicator.qaAdvanceWave(seconds: 1.0 / 30.0, level: level(t))
+            images.append(rasterImage(view, scale: 4, canvas: canvas))
+        }
+    }
+    run(0.6) { _ in 0 }
+    indicator.setState(.recording)
+    run(3.2) { t in Float(max(0, 0.38 + 0.3 * sin(t * 8.5) * sin(t * 2.1 + 0.3) + 0.12 * sin(t * 23))) }
+    indicator.setState(.processing)
+    run(1.4) { _ in 0 }
+    indicator.setState(.idle)
+    run(1.0) { _ in 0 }
+    return images
 }
 
 private let sampleAsk = FloatingIndicator.GrownSpec(
@@ -86,9 +126,18 @@ func pillProofShots() -> [ProofShot] {
         },
         shot("pill-listening-low", "Dictating, quiet voice", scale: 8, frames: settled(0.15), recording),
         shot("pill-listening-high", "Dictating, loud voice", scale: 8, frames: settled(0.9), recording),
+        shot("pill-listening-mid", "Dictating, ordinary voice", scale: 8, frames: settled(0.35), recording),
         shot("pill-drawing", "Drawing on the screen while dictating", scale: 8, frames: settled(0.6)) {
             $0.setState(.recording)
             $0.setAnnotating(true)
+        },
+        shot("pill-draw-only", "Draw mode with nothing recording: still coral dots", scale: 8, frames: settled(0.6)) {
+            $0.setAnnotating(true)
+        },
+        shot("pill-recording-frames", "Recording voice and frames: the pill counts the frames", scale: 8,
+             frames: settled(0.5)) {
+            $0.setState(.handsFree)
+            $0.setRecording(.voiceAndFrames(7))
         },
         shot("pill-thinking", "FLORA thinking", scale: 8, frames: settled(0, seconds: 1.3), thinking),
         shot("pill-speaking", "Reading aloud", scale: 8, frames: settled(0, seconds: 1.1)) {

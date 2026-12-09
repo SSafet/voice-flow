@@ -53,7 +53,7 @@ private func send(_ keyCode: CGKeyCode, _ flags: CGEventFlags, modifier: Bool = 
     let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down)!
     if modifier { event.type = .flagsChanged }
     event.flags = flags
-    [dictateKeys, snapKeys, drawKeys, inboxKeys].forEach { _ = $0.handleEvent(event) }
+    [dictateKeys, snapKeys, drawKeys, inboxKeys, recordKeys].forEach { _ = $0.handleEvent(event) }
 }
 private func hold(_ seconds: Double) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
 private func pressDictate() { send(59, .maskControl, modifier: true); send(56, controlShift, modifier: true) }
@@ -61,10 +61,18 @@ private func releaseDictate() { send(56, .maskControl, modifier: true); send(59,
 private func tap(_ keyCode: CGKeyCode) { send(keyCode, controlShift); send(keyCode, controlShift, down: false) }
 private func sequence(_ steps: () -> Void) -> [String] { log = []; steps(); return log }
 
-expect(sequence { pressDictate(); hold(0.2); tap(50); hold(0.2); releaseDictate() }
-        == ["arm", "dictate", "draw", "release"], "the draw keys must not end a dictation")
-expect(sequence { pressDictate(); tap(50); hold(0.2); releaseDictate() }
-        == ["arm", "draw", "dictate", "release"], "keys held after opening draw mode dictate")
+private let recordKeys = HotkeyManager(spec: HotkeySpec(keyCode: 19, modifiers: controlShift, label: "⌃⇧2"))
+recordKeys.onPress = { log.append("record") }
+expect(sequence { pressDictate(); hold(0.7); tap(50); hold(0.2); releaseDictate() }
+        == ["arm", "dictate", "draw", "release"], "the draw keys join a dictation that is under way")
+expect(sequence { pressDictate(); tap(50); hold(0.2); releaseDictate() } == ["arm", "disarm", "draw"],
+       "the draw chord opens draw mode and never starts a dictation, however long it is held")
+expect(sequence { pressDictate(); hold(0.2); tap(50); hold(0.6); releaseDictate() } == ["arm", "dictate", "yield", "draw"],
+       "a draw chord whose Dictate keys landed a beat early discards that dictation instead of closing draw on release")
+expect(sequence { pressDictate(); tap(50); releaseDictate(); hold(0.1); pressDictate(); hold(0.3); releaseDictate() }
+        == ["arm", "disarm", "draw", "arm", "dictate", "release"], "Dictate pressed again inside draw mode records")
+expect(sequence { pressDictate(); tap(50); releaseDictate(); hold(0.1); pressDictate(); tap(19); releaseDictate() }
+        == ["arm", "disarm", "draw", "arm", "disarm", "record"], "voice and frames start from draw mode")
 expect(sequence { pressDictate(); hold(0.2); tap(18); releaseDictate() }
         == ["arm", "dictate", "yield", "snap"], "another chord takes over from the dictation")
 expect(sequence { pressDictate(); hold(0.02); releaseDictate() } == ["arm", "disarm"],

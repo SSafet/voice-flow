@@ -43,3 +43,21 @@
 - Enforced by: unenforced
 - Partly checked by: `tests/speech_playback/main.swift` (seek and stale-audio races)
 - Breaks if violated: the viewport fights a manual scroll, a skip plays stale audio, or the text is a single line again.
+
+## The active pill is bigger and bolder, and recording is always visible
+
+- Decision: While Voice Flow listens, thinks or reads aloud, the pill grows from 52x18 to 84x30 with 2.4 pt wave lines, a 10.5 pt swing and dots that never shrink, driven by a square-root voice gain. Draw mode alone keeps the small pill with still coral dots, so it never looks like recording. Continuous capture shows a frame count on the pill and `REC · N frames` on the draw toolbar, whose Record button starts and stops voice + frames.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-10T00:00 Sofia, relayed quote ("the animation while I am talking with the three dots is too small. Make them more dynamic and visible. Make the lines a bit more, a bit thicker." and "I'm not sure if it was able to record my dictation and simultaneously create the multiple frames of screenshots while I'm drawing.")
+- Applies to: `WaveDotsStyle`, `WaveDotsModel`, `FloatingIndicator`, `AnnotationToolbar`, `RecordingStatus`
+- Enforced by: `tests/wave_dots/main.swift`, `tests/workspace_ui/SettingsTests.swift`, `tests/capture_routing/main.swift`
+- Breaks if violated: the talking pill shrinks back to 52x18, the dots shrink while talking, or draw mode shows a moving wave with nothing recording.
+
+## Settings open on a section switcher with Shortcuts one click away
+
+- Decision: Settings shows one segmented row (Voice, FLORA, Shortcuts, Advanced) and only the chosen section below it. Shortcuts lists all six hotkeys with their keys and a one-line description.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-10T00:00 Sofia, relayed quote ("when I'm scrolling in the settings, it seems laggy. I don't see the keyboard shortcuts anywhere.")
+- Applies to: `PanelSettingsView`, `PanelSettingsGroup`, `ShortcutAction`, `MicLevelMonitor`
+- Enforced by: `tests/workspace_ui/SettingsTests.swift`
+- Breaks if violated: shortcuts sink below the fold again, or the mic meter re-renders the whole form.

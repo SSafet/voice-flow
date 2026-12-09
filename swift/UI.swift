@@ -128,13 +128,16 @@ class FloatingIndicator: NSObject {
         didSet { waveView?.levelProvider = levelProvider }
     }
 
-    private let W: CGFloat = 52, H: CGFloat = 18
+    private let W = WaveDotsStyle.pillRest.size.width, H = WaveDotsStyle.pillRest.size.height
+    private static let badgeWidth: CGFloat = 30
 
     private var panel: KeyablePanel!
     private var capsuleLayer: CALayer!
     private var pillLayer: CALayer!
     private var watcherRingLayer: CALayer!
     private var waveView: WaveDotsView!
+    private var recordingLayer: CATextLayer!
+    private var recording = RecordingStatus.off
     private var expandTitleLayer: CATextLayer!
     private var expandTimer: Timer?
     private var expandedSize: NSSize?
@@ -164,6 +167,7 @@ class FloatingIndicator: NSObject {
             "mode": modeName,
             "wave_mode": String(describing: waveView?.mode ?? .rest),
             "unread_visible": waveView?.unread == true,
+            "recording_badge": recordingLayer?.isHidden == false ? (recordingLayer?.string as? String ?? "") : "",
             "width": Int(panel?.contentView?.bounds.width ?? 0),
             "height": Int(panel?.contentView?.bounds.height ?? 0),
         ]
@@ -263,7 +267,52 @@ class FloatingIndicator: NSObject {
     private var agentActivity: AgentActivity = .idle
     private var ttsSnapshot: TTSStatusSnapshot?
 
-    private var panelSize: NSSize { expandedSize ?? NSSize(width: W, height: H) }
+    private var panelSize: NSSize { expandedSize ?? pillFootprint }
+
+    private var badgeWidth: CGFloat { recording.frames == nil ? 0 : Self.badgeWidth }
+
+    private var pillFootprint: NSSize {
+        guard let model = waveView?.model, model.isActive || model.growth > 0 || recording.frames != nil else {
+            return NSSize(width: W, height: H)
+        }
+        let active = WaveDotsStyle.pillActive.size
+        return NSSize(width: active.width + badgeWidth, height: active.height)
+    }
+
+    private func fitPill() {
+        guard mode == .pill, expandedSize == nil, let waveView, let panel else { return }
+        let size = pillFootprint
+        if panel.frame.size != size {
+            recenter()
+            waveView.frame = NSRect(x: 0, y: 0, width: size.width - badgeWidth, height: size.height)
+        }
+        trackPill(waveView.currentStyle)
+    }
+
+    private func trackPill(_ look: WaveDotsStyle) {
+        guard mode == .pill, expandedSize == nil, let panel, let recordingLayer else { return }
+        let windowW = panel.frame.width
+        let width = look.size.width + badgeWidth, height = look.size.height
+        withoutAnimation {
+            capsuleLayer.frame = CGRect(x: ((windowW - width) / 2).rounded(), y: 0, width: width, height: height)
+            layoutCapsule(width: width, height: height)
+            recordingLayer.isHidden = recording.frames == nil
+            if let frames = recording.frames {
+                recordingLayer.string = "● \(frames)"
+                recordingLayer.frame = CGRect(x: width - badgeWidth - 12, y: (height - 14) / 2,
+                                              width: badgeWidth + 4, height: 14)
+            }
+        }
+        if look == WaveDotsStyle.pillRest, recording.frames == nil, panel.frame.size != pillFootprint {
+            fitPill()
+        }
+    }
+
+    func setRecording(_ status: RecordingStatus) {
+        guard status != recording else { return }
+        recording = status
+        fitPill()
+    }
 
     func flashMessage(_ text: String, seconds: TimeInterval = 2.0, isError: Bool = false) {
         guard panel != nil, mode != .reader else { return }
@@ -304,6 +353,7 @@ class FloatingIndicator: NSObject {
             grownBackdropLayer.isHidden = true
             hideGrownChrome()
             waveView.isHidden = true
+            recordingLayer.isHidden = true
             pillLayer.isHidden = false
             watcherRingLayer.isHidden = false
         }
@@ -369,23 +419,26 @@ class FloatingIndicator: NSObject {
         grownBackdropLayer.isHidden = true
         paintPillSkin()
 
-        let windowW = wasExpanded?.width ?? W
+        let windowW = wasExpanded?.width ?? pillFootprint.width
+        let footprint = pillFootprint
         pillLayer.isHidden = false
         watcherRingLayer.isHidden = false
-        capsuleLayer.frame = CGRect(x: (windowW - W) / 2, y: 0, width: W, height: H)
-        layoutCapsule(width: W, height: H)
+        capsuleLayer.frame = CGRect(x: (windowW - footprint.width) / 2, y: 0,
+                                    width: footprint.width, height: footprint.height)
+        layoutCapsule(width: footprint.width, height: footprint.height)
+        waveView.activeStyle = .pillActive
         waveView.isHidden = false
-        waveView.frame = NSRect(x: (windowW - W) / 2, y: 0, width: W, height: H)
+        waveView.frame = NSRect(x: (windowW - footprint.width) / 2, y: 0,
+                                width: footprint.width - badgeWidth, height: footprint.height)
 
         let finish = { [weak self] in
             guard let self, self.transitionGeneration == generation else { return }
             self.expandedSize = nil
-            self.withoutAnimation {
-                self.capsuleLayer.frame = CGRect(x: 0, y: 0, width: self.W, height: self.H)
-            }
-            self.waveView.frame = NSRect(x: 0, y: 0, width: self.W, height: self.H)
+            let size = self.pillFootprint
+            self.waveView.frame = NSRect(x: 0, y: 0, width: size.width - self.badgeWidth, height: size.height)
             self.recenter()
             self.applyState()
+            self.trackPill(self.waveView.currentStyle)
             self.onCollapsed?()
         }
         if wasExpanded == nil {
@@ -459,7 +512,9 @@ class FloatingIndicator: NSObject {
         guard mode == .reader else { return }
         readerView?.isHidden = true
         withoutAnimation {
-            capsuleLayer.frame = CGRect(x: (panelSize.width - W) / 2, y: 0, width: W, height: H)
+            let footprint = pillFootprint
+            capsuleLayer.frame = CGRect(x: (panelSize.width - footprint.width) / 2, y: 0,
+                                        width: footprint.width, height: footprint.height)
             capsuleLayer.isHidden = false
             waveView.isHidden = false
         }
@@ -605,6 +660,8 @@ class FloatingIndicator: NSObject {
         } else {
             withoutAnimation(layout)
         }
+        waveView.activeStyle = nil
+        recordingLayer.isHidden = true
         waveView.frame = band
         waveView.isHidden = false
 
@@ -750,9 +807,21 @@ class FloatingIndicator: NSObject {
 
         panel.contentView = rootView
 
+        recordingLayer = CATextLayer()
+        recordingLayer.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+        recordingLayer.fontSize = 11
+        recordingLayer.alignmentMode = .right
+        recordingLayer.foregroundColor = Theme.coral.cgColor
+        recordingLayer.contentsScale = 4
+        recordingLayer.isHidden = true
+        capsuleLayer.addSublayer(recordingLayer)
+
         waveView = WaveDotsView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        waveView.activeStyle = .pillActive
         waveView.levelProvider = levelProvider
+        waveView.onRender = { [weak self] look in self?.trackPill(look) }
         rootView.addSubview(waveView)
+
 
         grownStatusLabel = NSTextField(labelWithString: "")
         grownStatusLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
@@ -902,6 +971,7 @@ class FloatingIndicator: NSObject {
                                         agent: agentActivity, tts: ttsSnapshot)
         if waveView.unread != unread { waveView.unread = unread }
         withoutAnimation { watcherRingLayer.opacity = watcherActive ? 1 : 0 }
+        fitPill()
     }
 
     func flashCapturePulse() {
