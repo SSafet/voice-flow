@@ -133,20 +133,6 @@ enum HotkeyPrecedence {
     }
 }
 
-enum DictationProvider: String, CaseIterable {
-    case local
-    case openai
-
-    var label: String {
-        switch self {
-        case .local:
-            return "Local (on-device)"
-        case .openai:
-            return "OpenAI API"
-        }
-    }
-}
-
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Settings (JSON at ~/.config/voice-flow/settings.json)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -155,7 +141,14 @@ class UserSettings {
     static var onPortableSave: (() -> Void)?
 
     static let shared = UserSettings()
-    var dictationProvider: DictationProvider = .openai
+    var dictationProvider: DictationProvider = .preferred
+    var dictationModels: [String: String] = [:]
+    var dictationLanguages: [String] = SpokenLanguages.codes(Locale.preferredLanguages)
+    var sonioxRegion: SonioxRegion = .us
+    var geminiTranscriptionMode: GeminiTranscriptionMode = .verbatim
+    var speechProvider: SpeechProvider = .openai
+    var geminiSpeechModel: String = SpeechProvider.gemini.models[0].id
+    var geminiSpeechVoice: String = SpeechProvider.gemini.defaultVoice
     var hotkey = HotkeySpec(keyCode: 63, modifiers: [], label: "Fn")
     var handsFreeHotkey = HotkeySpec(keyCode: 97, modifiers: [], label: "F6")
     var ttsHotkey = HotkeySpec(keyCode: 100, modifiers: [], label: "F8")
@@ -269,6 +262,15 @@ class UserSettings {
            let provider = DictationProvider(rawValue: raw) {
             dictationProvider = provider
         }
+        if let v = dict["dictation_models"] as? [String: String] { dictationModels = v }
+        if let v = dict["dictation_languages"] as? [String] { dictationLanguages = SpokenLanguages.codes(v) }
+        if let v = (dict["soniox_region"] as? String).flatMap(SonioxRegion.init) { sonioxRegion = v }
+        if let v = (dict["gemini_transcription_mode"] as? String).flatMap(GeminiTranscriptionMode.init) {
+            geminiTranscriptionMode = v
+        }
+        if let v = (dict["speech_provider"] as? String).flatMap(SpeechProvider.init) { speechProvider = v }
+        if let v = dict["gemini_speech_model"] as? String { geminiSpeechModel = SpeechProvider.gemini.model(v).id }
+        if let v = dict["gemini_speech_voice"] as? String { geminiSpeechVoice = SpeechProvider.gemini.voice(v) }
         hotkey = loadHotkey(dict, key: "hotkey", fallback: hotkey)
         handsFreeHotkey = loadHotkey(dict, key: "hands_free_hotkey", fallback: handsFreeHotkey)
         ttsHotkey = loadHotkey(dict, key: "tts_hotkey", fallback: ttsHotkey)
@@ -354,10 +356,21 @@ class UserSettings {
         }
     }
 
+    func dictationModel(for provider: DictationProvider) -> SpeechModel {
+        provider.model(dictationModels[provider.rawValue])
+    }
+
     func save() {
         Self.onPortableSave?()
         let dict: [String: Any] = [
             "dictation_provider": dictationProvider.rawValue,
+            "dictation_models": dictationModels,
+            "dictation_languages": dictationLanguages,
+            "soniox_region": sonioxRegion.rawValue,
+            "gemini_transcription_mode": geminiTranscriptionMode.rawValue,
+            "speech_provider": speechProvider.rawValue,
+            "gemini_speech_model": geminiSpeechModel,
+            "gemini_speech_voice": geminiSpeechVoice,
             "hotkey": hotkey.toDict(),
             "hands_free_hotkey": handsFreeHotkey.toDict(),
             "tts_hotkey": ttsHotkey.toDict(),
@@ -414,18 +427,15 @@ class KeychainStore {
     static let shared = KeychainStore()
 
     private let service = "com.voiceflow.app"
-    private let openAIAPIKeyAccount = "openai_api_key"
-    private let agentAPIKeyAccount = "agent_api_key"
+    private let openAIAPIKeyAccount = APIKeyAccount.openAI.rawValue
+    private let agentAPIKeyAccount = APIKeyAccount.openRouter.rawValue
 #if VOICE_FLOW_QA
     private let qaLock = NSLock()
     private lazy var qaValues: [String: String] = {
         var values: [String: String] = [:]
         let environment = ProcessInfo.processInfo.environment
-        if let value = environment["VOICE_FLOW_QA_OPENAI_API_KEY"], !value.isEmpty {
-            values[openAIAPIKeyAccount] = value
-        }
-        if let value = environment["VOICE_FLOW_QA_AGENT_API_KEY"], !value.isEmpty {
-            values[agentAPIKeyAccount] = value
+        for account in APIKeyAccount.allCases {
+            if let value = environment[account.qaEnvironmentName], !value.isEmpty { values[account.rawValue] = value }
         }
         return values
     }()
@@ -438,6 +448,16 @@ class KeychainStore {
     var hasAgentAPIKey: Bool {
         loadAgentAPIKey() != nil
     }
+
+    func has(_ account: APIKeyAccount) -> Bool { load(account) != nil }
+
+    func load(_ account: APIKeyAccount) -> String? { load(account: account.rawValue) }
+
+    @discardableResult
+    func save(_ key: String, for account: APIKeyAccount) -> Bool { save(key, account: account.rawValue) }
+
+    @discardableResult
+    func remove(_ account: APIKeyAccount) -> Bool { remove(account: account.rawValue) }
 
     func loadOpenAIAPIKey() -> String? {
         load(account: openAIAPIKeyAccount)
