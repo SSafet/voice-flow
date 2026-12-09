@@ -3,14 +3,12 @@ import Foundation
 enum APIKeyAccount: String, CaseIterable {
     case openAI = "openai_api_key"
     case soniox = "soniox_api_key"
-    case gemini = "gemini_api_key"
     case openRouter = "agent_api_key"
 
     var service: String {
         switch self {
         case .openAI: return "OpenAI"
         case .soniox: return "Soniox"
-        case .gemini: return "Gemini"
         case .openRouter: return "OpenRouter"
         }
     }
@@ -19,7 +17,6 @@ enum APIKeyAccount: String, CaseIterable {
         switch self {
         case .openAI: return "sk-…"
         case .soniox: return "Soniox API key"
-        case .gemini: return "Google AI Studio key"
         case .openRouter: return "sk-or-…"
         }
     }
@@ -118,14 +115,14 @@ enum SpeechProvider: String, CaseIterable {
     var label: String {
         switch self {
         case .openai: return "OpenAI"
-        case .gemini: return "Gemini"
+        case .gemini: return "Gemini (OpenRouter)"
         }
     }
 
     var keyAccount: APIKeyAccount {
         switch self {
         case .openai: return .openAI
-        case .gemini: return .gemini
+        case .gemini: return .openRouter
         }
     }
 
@@ -133,12 +130,12 @@ enum SpeechProvider: String, CaseIterable {
         switch self {
         case .openai:
             return [SpeechModel(id: "gpt-realtime-2.1-mini", label: "Realtime 2.1 mini", streams: true,
-                                dollarsPerMinute: nil)]
+                                dollarsPerMinute: 0.024)]
         case .gemini:
             return [
-                SpeechModel(id: "gemini-3.8-flash-tts", label: "3.8 Flash TTS", streams: true,
+                SpeechModel(id: "google/gemini-3.8-flash-tts", label: "3.8 Flash TTS", streams: true,
                             dollarsPerMinute: 0.0135),
-                SpeechModel(id: "gemini-3.8-flash-lite-tts", label: "3.8 Flash-Lite TTS", streams: true,
+                SpeechModel(id: "google/gemini-3.8-flash-lite-tts", label: "3.8 Flash-Lite TTS", streams: true,
                             dollarsPerMinute: 0.009),
             ]
         }

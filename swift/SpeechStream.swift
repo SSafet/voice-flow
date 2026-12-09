@@ -1,8 +1,71 @@
 import Foundation
 import NaturalLanguage
 
+protocol SpeechSource: AnyObject {
+    var hasKey: Bool { get }
+    func warm(model: String)
+    func speak(_ line: SpeechLine, onEvent: @escaping (SpeechEvent) -> Void)
+    func cancel()
+    func disconnect()
+}
+
+final class SpeechRouter: SpeechSource {
+    private let openAI: SpeechSource
+    private let gemini: SpeechSource
+    private let chosen: () -> SpeechProvider
+    private var lastUsed: SpeechProvider?
+
+    init(openAI: SpeechSource = SpeechStream(), gemini: SpeechSource = OpenRouterSpeech(),
+         chosen: @escaping () -> SpeechProvider = { UserSettings.shared.speechProvider }) {
+        self.openAI = openAI
+        self.gemini = gemini
+        self.chosen = chosen
+    }
+
+    var hasKey: Bool { source(chosen()).hasKey }
+
+    func warm(model: String) {
+        source(use(chosen())).warm(model: model)
+    }
+
+    func speak(_ line: SpeechLine, onEvent: @escaping (SpeechEvent) -> Void) {
+        source(use(line.provider)).speak(line, onEvent: onEvent)
+    }
+
+    func cancel() {
+        openAI.cancel()
+        gemini.cancel()
+    }
+
+    func disconnect() {
+        openAI.disconnect()
+        gemini.disconnect()
+    }
+
+    private func use(_ provider: SpeechProvider) -> SpeechProvider {
+        if let previous = lastUsed, previous != provider { source(previous).disconnect() }
+        lastUsed = provider
+        return provider
+    }
+
+    private func source(_ provider: SpeechProvider) -> SpeechSource {
+        switch provider {
+        case .openai: return openAI
+        case .gemini: return gemini
+        }
+    }
+}
+
+enum SpeechEvent {
+    case audio(Data)
+    case finished
+    case failed(SpeechFailure)
+}
+
 enum SpeechFailure: Error, Equatable {
+    case noKey
     case noCredits
+    case rateLimited
     case keyRejected
     case offline
     case noAnswer
@@ -11,16 +74,20 @@ enum SpeechFailure: Error, Equatable {
     case nothingSpoken
     case provider(String)
 
-    var message: String {
+    func message(_ source: SpeechProvider) -> String {
+        let name = source.label
+        let account = source.keyAccount.service
         switch self {
-        case .noCredits: return "OpenAI credits used up: can't read aloud"
-        case .keyRejected: return "OpenAI key rejected: check Settings"
+        case .noKey: return "No \(account) key: add one in Settings"
+        case .noCredits: return "\(account) credits used up: can't read aloud"
+        case .rateLimited: return "\(name) limit reached: try again shortly"
+        case .keyRejected: return "\(account) key rejected: check Settings"
         case .offline: return "No internet: can't read aloud"
-        case .noAnswer: return "OpenAI isn't answering: try again"
+        case .noAnswer: return "\(name) isn't answering: try again"
         case .connectionLost: return "Connection lost: reading stopped"
         case .soundOutput: return "Sound output isn't responding"
-        case .nothingSpoken: return "OpenAI sent no sound: try again"
-        case .provider(let detail): return "OpenAI error: \(detail.prefix(90))"
+        case .nothingSpoken: return "\(name) sent no sound: try again"
+        case .provider(let detail): return "\(name) error: \(detail.prefix(90))"
         }
     }
 
@@ -58,9 +125,10 @@ enum SpeechFailure: Error, Equatable {
 struct SpeechLine {
     let id = UUID().uuidString
     let text: String
+    let provider: SpeechProvider
+    let model: String
     let voice: String
     let delivery: String
-    let model: String
 
     var createEvent: [String: Any] {
         [
@@ -135,13 +203,7 @@ enum SpeechPrompt {
     }
 }
 
-final class SpeechStream {
-    enum Event {
-        case audio(Data)
-        case finished
-        case failed(SpeechFailure)
-    }
-
+final class SpeechStream: SpeechSource {
     struct Patience {
         var openSocket: TimeInterval = 2
         var newSocket: TimeInterval = 8
@@ -166,7 +228,7 @@ final class SpeechStream {
 
     private struct Active {
         let line: SpeechLine
-        let onEvent: (Event) -> Void
+        let onEvent: (SpeechEvent) -> Void
         var responseID: String?
         var mayReconnect = false
     }
@@ -206,9 +268,9 @@ final class SpeechStream {
         connectIfNeeded(model: model, key: key)
     }
 
-    func speak(_ line: SpeechLine, onEvent: @escaping (Event) -> Void) {
+    func speak(_ line: SpeechLine, onEvent: @escaping (SpeechEvent) -> Void) {
         cancel()
-        guard let key = apiKey(), !key.isEmpty else { return onEvent(.failed(.keyRejected)) }
+        guard let key = apiKey(), !key.isEmpty else { return onEvent(.failed(.noKey)) }
         connectIfNeeded(model: line.model, key: key)
         active = Active(line: line, onEvent: onEvent, mayReconnect: socket?.answered == true)
         sendActiveLine()
@@ -358,7 +420,7 @@ final class SpeechStream {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func settle(_ event: Event) {
+    private func settle(_ event: SpeechEvent) {
         guard let current = active else { return }
         active = nil
         deadline?.cancel()

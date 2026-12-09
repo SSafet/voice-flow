@@ -2966,7 +2966,7 @@ final class TTSView: NSView {
         ttsHeader.addArrangedSubview(ttsStatusLabel)
 
         ttsVoicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for voice in OpenAITTSVoices {
+        for voice in SpeechProvider.openai.voices.map(\.id) {
             ttsVoicePopup.addItem(withTitle: voice)
         }
         ttsVoicePopup.selectItem(withTitle: UserSettings.shared.ttsVoice)
@@ -2976,7 +2976,7 @@ final class TTSView: NSView {
 
         ttsStylePresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         ttsStylePresetPopup.addItem(withTitle: "Quick styles…")
-        for preset in OpenAITTSStylePresets {
+        for preset in TTSStylePresets {
             ttsStylePresetPopup.addItem(withTitle: preset.title)
         }
         ttsStylePresetPopup.selectItem(at: 0)
@@ -3191,8 +3191,8 @@ final class TTSView: NSView {
 
     @objc private func ttsStylePresetChanged() {
         let index = ttsStylePresetPopup?.indexOfSelectedItem ?? 0
-        guard index > 0, index - 1 < OpenAITTSStylePresets.count else { return }
-        let preset = OpenAITTSStylePresets[index - 1]
+        guard index > 0, index - 1 < TTSStylePresets.count else { return }
+        let preset = TTSStylePresets[index - 1]
         ttsInstructionsField?.stringValue = preset.instructions
         ttsStylePresetPopup?.selectItem(at: 0)
         persistTTSControls()

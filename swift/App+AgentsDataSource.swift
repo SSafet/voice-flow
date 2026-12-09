@@ -316,7 +316,7 @@ extension AppDelegate: AgentsDataSource {
                 instructions: instructions,
                 editableInstructions: spec.instructionsSource != .none,
                 instructionsNote: usesTTSInstructions
-                    ? "Delivery instructions sent with every spoken request (the `tts_instructions` setting). Voice and speed live in Settings → Speech."
+                    ? "Delivery instructions sent with every spoken request (the `tts_instructions` setting). Provider, voice and speed live in Settings → Voice."
                     : nil,
                 instructionsContract: spec.instructionsContract,
                 usesDefaults: config.usesDefaultModel && config.usesDefaultEffort
@@ -966,8 +966,8 @@ extension AppDelegate: AgentsDataSource {
                 sentences: sentences.flatMap { $0 },
                 voice: request.voice, speed: request.speed,
                 instructions: request.instructions, startAt: startChunk)
-        } catch TTSError.missingAPIKey {
-            replyBubble.showTransient("add an OpenAI API key for speech — opening Settings", seconds: 5)
+        } catch TTSError.missingAPIKey(let provider) {
+            replyBubble.showTransient("add your \(provider.keyAccount.service) API key for speech — opening Settings", seconds: 5)
             showSettings()
             return
         } catch {
@@ -1035,8 +1035,8 @@ extension AppDelegate: AgentsDataSource {
                 phase: .error, message: message,
                 currentTime: 0, duration: 0, hasAudio: false))
             if showSettingsOnMissingKey, let ttsError = error as? TTSError,
-               case .missingAPIKey = ttsError {
-                replyBubble.showTransient("add an OpenAI API key for speech — opening Settings", seconds: 5)
+               case .missingAPIKey(let provider) = ttsError {
+                replyBubble.showTransient("add your \(provider.keyAccount.service) API key for speech — opening Settings", seconds: 5)
                 showSettings()
             } else {
                 presentSpeechFailure(message)

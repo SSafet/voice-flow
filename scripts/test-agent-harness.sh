@@ -203,7 +203,8 @@ compile_and_run capture_store swift/VoiceFlowPaths.swift swift/DisplayContext.sw
     -framework Cocoa -framework ScreenCaptureKit
 compile_and_run player swift/Player.swift tests/player/main.swift
 compile_and_run speech_playback -D VOICE_FLOW_SILENT_OUTPUT swift/VoiceFlowPaths.swift swift/AgentRuntimeTypes.swift \
-    swift/SystemAgents.swift swift/SpeechSanitizer.swift swift/Player.swift swift/SpeechStream.swift \
+    swift/SystemAgents.swift swift/SpeechSanitizer.swift swift/Player.swift swift/SpeechProviders.swift \
+    swift/SpeechStream.swift swift/OpenRouterSpeech.swift \
     swift/SpeechOutput.swift swift/OpenAIBilling.swift swift/TTS.swift tests/speech_playback/*.swift \
     -framework AppKit -framework AVFoundation -framework Network
 compile_and_run speech_sanitizer swift/VoiceFlowPaths.swift swift/AgentRuntimeTypes.swift \
