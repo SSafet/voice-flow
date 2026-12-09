@@ -52,6 +52,12 @@ with tempfile.TemporaryDirectory(prefix="vf-sync-test-") as tmp:
         payload = {"dictations": [{"id": "one", "text": "first", "time": "12:00:00"}], "chat": []}
         status, value = post("/sync", payload, token)
         assert status == 200 and value["dictations"][0]["text"] == "first", "response preceded upsert"
+        assert value["dictation_provider"] == "openrouter"
+        assert value["dictation_model"] == "openai/gpt-transcribe"
+        assert value["dictation_drop_fillers"] is True
+        assert value["speech_provider"] == "gemini"
+        assert value["gemini_speech_model"] == "google/gemini-3.8-flash-tts"
+        assert value["gemini_speech_voice"] == "Kore"
         payload["dictations"][0]["text"] = "continued"
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda _: post("/sync", payload, token), range(4)))

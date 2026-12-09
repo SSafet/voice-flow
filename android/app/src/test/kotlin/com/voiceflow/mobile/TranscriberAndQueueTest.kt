@@ -1,0 +1,284 @@
+package com.voiceflow.mobile
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.Closeable
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import java.nio.file.Files
+import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+class TranscriberAndQueueTest {
+    private class HttpFixture(
+        private val handler: (requestLine: String, headers: Map<String, String>, body: ByteArray) -> ByteArray,
+    ) : Closeable {
+        val socket = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val baseUrl get() = "http://127.0.0.1:${socket.localPort}"
+        private val worker = kotlin.concurrent.thread(isDaemon = true) {
+            try {
+                while (!socket.isClosed) {
+                    socket.accept().use { client ->
+                        client.soTimeout = 3_000
+                        val input = client.getInputStream()
+                        val headerBytes = ArrayList<Byte>()
+                        var stage = 0
+                        while (true) {
+                            val b = input.read()
+                            if (b < 0) break
+                            headerBytes.add(b.toByte())
+                            stage = when {
+                                b == '\r'.code && (stage == 0 || stage == 2) -> stage + 1
+                                b == '\n'.code && (stage == 1 || stage == 3) -> stage + 1
+                                else -> 0
+                            }
+                            if (stage == 4) break
+                        }
+                        val head = String(headerBytes.toByteArray(), Charsets.UTF_8)
+                        val lines = head.split("\r\n")
+                        val requestLine = lines.firstOrNull().orEmpty()
+                        val headers = mutableMapOf<String, String>()
+                        for (line in lines.drop(1)) {
+                            val idx = line.indexOf(':')
+                            if (idx > 0) {
+                                headers[line.substring(0, idx).lowercase()] = line.substring(idx + 1).trim()
+                            }
+                        }
+                        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                        val body = ByteArray(contentLength)
+                        var read = 0
+                        while (read < contentLength) {
+                            val n = input.read(body, read, contentLength - read)
+                            if (n < 0) break
+                            read += n
+                        }
+                        client.getOutputStream().write(handler(requestLine, headers, body))
+                    }
+                }
+            } catch (_: SocketException) {
+            }
+        }
+
+        override fun close() {
+            socket.close()
+            worker.join(3_000)
+        }
+    }
+
+    private fun jsonResponse(status: Int, reason: String, json: String): ByteArray {
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        return ("HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+            .toByteArray(Charsets.UTF_8) + bytes
+    }
+
+    private fun tempWav(bytes: ByteArray = WavFormat.header(6_400) + ByteArray(6_400) { 42 }): File {
+        val file = Files.createTempFile("vf-test-", ".wav").toFile()
+        file.writeBytes(bytes)
+        file.deleteOnExit()
+        return file
+    }
+
+    private class MemoryQueueRepository(initial: List<QueueItem>) : QueueRepository {
+        private val items = initial.toMutableList()
+        override fun queue(): MutableList<QueueItem> = synchronized(items) { items.toMutableList() }
+        override fun dequeue(id: String) = synchronized(items) {
+            items.firstOrNull { it.id == id }?.let { File(it.file).delete() }
+            items.removeAll { it.id == id }
+            Unit
+        }
+        override fun markFailed(id: String, reason: String) = synchronized(items) {
+            for (i in items.indices) {
+                if (items[i].id == id) items[i] = items[i].copy(status = QueueStatus.FAILED, error = reason)
+            }
+        }
+        override fun markPending(id: String, note: String?) = synchronized(items) {
+            for (i in items.indices) {
+                if (items[i].id == id) items[i] = items[i].copy(status = QueueStatus.PENDING, error = note)
+            }
+        }
+        override fun resetForRetry(id: String): Boolean = synchronized(items) {
+            val idx = items.indexOfFirst { it.id == id }
+            if (idx < 0) return false
+            items[idx] = items[idx].copy(status = QueueStatus.PENDING, error = null)
+            true
+        }
+    }
+
+    @Test
+    fun openRouterRequestFormatAndKeytermsMatchMacContract() {
+        val wav = tempWav()
+        val capturedPath = AtomicReference<String>()
+        val capturedAuth = AtomicReference<String>()
+        val capturedBody = AtomicReference<String>()
+
+        HttpFixture { requestLine, headers, body ->
+            capturedPath.set(requestLine)
+            capturedAuth.set(headers["authorization"])
+            capturedBody.set(String(body, Charsets.UTF_8))
+            jsonResponse(200, "OK", """{"text":"Um, check Pantrella and FLORA."}""")
+        }.use { server ->
+            val config = Transcriber.resolveConfig(
+                preferredProvider = DictationProvider.OPENROUTER,
+                preferredModel = null,
+                openRouterKey = "sk-or-test-key",
+                openAiKey = null,
+                vocabulary = listOf("Pantrella", "FLORA"),
+                dropFillers = true,
+                llmCleanupEnabled = false,
+            )!!
+            assertEquals(DictationProvider.OPENROUTER, config.provider)
+            assertEquals("openai/gpt-transcribe", config.model)
+
+            val result = Transcriber.transcribe(wav, config, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0)
+            assertEquals("Check Pantrella and FLORA.", result)
+            assertTrue(capturedPath.get().startsWith("POST /audio/transcriptions "))
+            assertEquals("Bearer sk-or-test-key", capturedAuth.get())
+
+            val parsed = JSONObject(capturedBody.get())
+            assertEquals("openai/gpt-transcribe", parsed.getString("model"))
+            assertEquals("json", parsed.getString("response_format"))
+            val inputAudio = parsed.getJSONObject("input_audio")
+            assertEquals("wav", inputAudio.getString("format"))
+            assertArrayEquals(wav.readBytes(), Base64.getDecoder().decode(inputAudio.getString("data")))
+            val keyterms = parsed.getJSONArray("keyterms")
+            assertEquals(2, keyterms.length())
+            assertEquals("Pantrella", keyterms.getString(0))
+            assertEquals("FLORA", keyterms.getString(1))
+        }
+    }
+
+    @Test
+    fun openRouterMiniOmitsKeyterms() {
+        val wav = tempWav()
+        val body = Transcriber.openRouterRequestBody(wav, "openai/gpt-4o-mini-transcribe", listOf("Pantrella"))
+        assertFalse(body.has("keyterms"))
+    }
+
+    @Test
+    fun providerSelectionNeverRequiresOpenAiWhenOpenRouterKeyExists() {
+        val fromOpenAiPref = Transcriber.resolveConfig(
+            preferredProvider = DictationProvider.OPENAI,
+            preferredModel = "gpt-transcribe",
+            openRouterKey = "sk-or-only",
+            openAiKey = "",
+            vocabulary = emptyList(),
+            dropFillers = true,
+            llmCleanupEnabled = false,
+        )!!
+        assertEquals(DictationProvider.OPENROUTER, fromOpenAiPref.provider)
+        assertEquals("openai/gpt-transcribe", fromOpenAiPref.model)
+        assertEquals("sk-or-only", fromOpenAiPref.apiKey)
+
+        val explicitOpenAi = Transcriber.resolveConfig(
+            preferredProvider = DictationProvider.OPENAI,
+            preferredModel = null,
+            openRouterKey = "sk-or-only",
+            openAiKey = "sk-openai-key",
+            vocabulary = emptyList(),
+            dropFillers = true,
+            llmCleanupEnabled = false,
+        )!!
+        assertEquals(DictationProvider.OPENAI, explicitOpenAi.provider)
+        assertEquals("gpt-transcribe", explicitOpenAi.model)
+    }
+
+    @Test
+    fun http5xxRetainsAudioFileAndMarksFailedForRetry() {
+        val wav = tempWav()
+        val repo = MemoryQueueRepository(
+            listOf(QueueItem("rec-1.wav", wav.absolutePath, "pasted", 1_000L, durationMs = 2_500L)),
+        )
+        val events = mutableListOf<QueueEvent>()
+        val config = DictationConfig(DictationProvider.OPENROUTER, "openai/gpt-transcribe", "sk-or-key", emptyList())
+
+        HttpFixture { _, _, _ ->
+            jsonResponse(503, "Service Unavailable", """{"error":{"message":"upstream down"}}""")
+        }.use { server ->
+            DictationProcessor.drain(
+                repository = repo,
+                claimer = QueueClaimer(),
+                config = config,
+                predicate = { true },
+                transcribe = { file, _, cfg ->
+                    Transcriber.transcribe(file, cfg, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0)
+                },
+                onEvent = { events.add(it) },
+            )
+        }
+
+        assertTrue(wav.exists())
+        val retained = repo.queue().single()
+        assertEquals(QueueStatus.FAILED, retained.status)
+        assertTrue(retained.error!!.contains("503"))
+        assertTrue(events.single() is QueueEvent.Failed)
+    }
+
+    @Test
+    fun atomicQueueClaimPreventsConcurrentDoubleTranscription() {
+        val wav = tempWav()
+        val repo = MemoryQueueRepository(
+            listOf(QueueItem("rec-race.wav", wav.absolutePath, "bubble", 1_000L)),
+        )
+        val claimer = QueueClaimer()
+        val config = DictationConfig(DictationProvider.OPENROUTER, "openai/gpt-transcribe", "sk-or-key", emptyList())
+        val transcribeCalls = AtomicInteger(0)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+
+        val first = pool.submit {
+            DictationProcessor.drain(
+                repository = repo,
+                claimer = claimer,
+                config = config,
+                predicate = { true },
+                transcribe = { _, _, _ ->
+                    transcribeCalls.incrementAndGet()
+                    entered.countDown()
+                    release.await(3, TimeUnit.SECONDS)
+                    "hello world"
+                },
+                onEvent = {},
+            )
+        }
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+
+        val second = pool.submit {
+            DictationProcessor.drain(
+                repository = repo,
+                claimer = claimer,
+                config = config,
+                predicate = { true },
+                transcribe = { _, _, _ ->
+                    transcribeCalls.incrementAndGet()
+                    "duplicate"
+                },
+                onEvent = {},
+            )
+        }
+        second.get(2, TimeUnit.SECONDS)
+        release.countDown()
+        first.get(2, TimeUnit.SECONDS)
+        pool.shutdownNow()
+
+        assertEquals(1, transcribeCalls.get())
+        assertTrue(repo.queue().isEmpty())
+        assertFalse(wav.exists())
+    }
+
+    @Test
+    fun fillerWordsRemovedInEnglishAndBulgarian() {
+        assertEquals("Ship the build today.", FillerWords.remove("Um, ship uh the build, hmm, today."))
+        assertEquals("Check the logs. Then retry.", FillerWords.remove("Check the logs, um. Uh then erm retry."))
+        assertEquals("Прати го днес.", FillerWords.remove("Ъъ, прати го ммм днес."))
+        assertEquals("Добре.\nДа тръгваме.", FillerWords.remove("Добре, ъ.\nМм, да тръгваме."))
+        assertEquals("Keep \"um\" quoted.", FillerWords.remove("Keep \"um\" quoted."))
+    }
+}

@@ -1,0 +1,65 @@
+package com.voiceflow.mobile
+
+import java.io.File
+
+sealed class QueueEvent {
+    data class Transcribed(val item: QueueItem, val text: String) : QueueEvent()
+    data class Failed(val item: QueueItem, val reason: String) : QueueEvent()
+    data class Offline(val item: QueueItem, val pendingCount: Int) : QueueEvent()
+    data class MissingKey(val pendingCount: Int) : QueueEvent()
+}
+
+object DictationProcessor {
+    fun drain(
+        repository: QueueRepository,
+        claimer: QueueClaimer,
+        config: DictationConfig?,
+        predicate: (QueueItem) -> Boolean,
+        transcribe: (File, QueueItem, DictationConfig) -> String,
+        onEvent: (QueueEvent) -> Unit,
+    ) {
+        val candidates = repository.queue().filter { it.status == QueueStatus.PENDING && predicate(it) }
+        if (candidates.isEmpty()) return
+        if (config == null) {
+            candidates.forEach { repository.markPending(it.id, "Add your OpenRouter key in Settings or sync with Mac") }
+            onEvent(QueueEvent.MissingKey(candidates.size))
+            return
+        }
+        for (snapshot in candidates) {
+            if (!claimer.tryClaim(snapshot.id)) continue
+            try {
+                val current = repository.queue().firstOrNull { it.id == snapshot.id } ?: continue
+                if (current.status != QueueStatus.PENDING) continue
+                val file = File(current.file)
+                if (!file.exists()) {
+                    repository.dequeue(current.id)
+                    continue
+                }
+                val text = try {
+                    transcribe(file, current, config)
+                } catch (e: Net.HttpError) {
+                    val reason = Transcriber.humanError(config.provider, e)
+                    repository.markFailed(current.id, reason)
+                    onEvent(QueueEvent.Failed(current, reason))
+                    if (e.code == 401 || e.code == 402 || e.code == 403 || e.code == 429) return
+                    continue
+                } catch (_: Exception) {
+                    repository.markPending(current.id, "Offline, waiting for connection")
+                    val remaining = repository.queue().count { it.status == QueueStatus.PENDING }
+                    onEvent(QueueEvent.Offline(current, remaining))
+                    return
+                }
+                if (text.isBlank()) {
+                    val reason = "Nothing heard in recording"
+                    repository.markFailed(current.id, reason)
+                    onEvent(QueueEvent.Failed(current, reason))
+                    continue
+                }
+                onEvent(QueueEvent.Transcribed(current, text))
+                repository.dequeue(current.id)
+            } finally {
+                claimer.release(snapshot.id)
+            }
+        }
+    }
+}
