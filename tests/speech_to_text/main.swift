@@ -244,13 +244,15 @@ do {
            "OpenRouter is called with the shared Assistant key")
     expect(body["model"] as? String == "openai/gpt-4o-mini-transcribe" && audio["format"] as? String == "wav"
            && Data(base64Encoded: audio["data"] as! String)?.count == 9_644
-           && body["keyterms"] as? [String] == ["Pantrella", "Flora"] && body["response_format"] as? String == "json",
-           "OpenRouter gets the default model, the WAV audio and the special words")
+           && body["keyterms"] == nil && body["response_format"] as? String == "json",
+           "OpenRouter gets the default model and the WAV audio, and no special words, which that model rejects")
     let gemini = use(.openRouter, model: "google/gemini-3.5-transcribe")
     StubHTTP.reset { _ in (200, #"{"text":"Да."}"#) }
     expect(outcome { try await gemini.transcriber.transcribe(pcm: speech(seconds: 0.3), gemini) } == .success("Да.")
            && json(String(decoding: StubHTTP.calls[0].body, as: UTF8.self))["model"] as? String
-               == "google/gemini-3.5-transcribe", "the chosen OpenRouter model is the one asked for")
+               == "google/gemini-3.5-transcribe"
+           && json(String(decoding: StubHTTP.calls[0].body, as: UTF8.self))["keyterms"] as? [String]
+               == ["Pantrella", "Flora"], "the chosen OpenRouter model is the one asked for, with the special words")
     for (status, message) in [(402, "The OpenRouter account is out of credits"), (401, "OpenRouter rejected the API key")] {
         let request = use(.openRouter)
         StubHTTP.reset { _ in (status, #"{"error":{"message":"nope"}}"#) }

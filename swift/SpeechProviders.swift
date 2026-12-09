@@ -29,6 +29,7 @@ struct SpeechModel: Equatable, Identifiable {
     let label: String
     let streams: Bool
     let dollarsPerMinute: Double?
+    var takesSpecialWords = true
 
     var priceLabel: String {
         guard let dollarsPerMinute else { return "price not published" }
@@ -76,7 +77,7 @@ enum DictationProvider: String, CaseIterable {
         case .openRouter:
             return [
                 SpeechModel(id: "openai/gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
-                            dollarsPerMinute: 0.003),
+                            dollarsPerMinute: 0.003, takesSpecialWords: false),
                 SpeechModel(id: "openai/gpt-transcribe", label: "GPT Transcribe", streams: false,
                             dollarsPerMinute: 0.0045),
                 SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: false,

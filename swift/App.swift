@@ -2793,7 +2793,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         captureRuns[id]?.phase = .awaitingTranscription
         guard case .speech(let pcm) = audio else {
             transcription?.cancel()
-            PendingAudioStore.remove(runId: id)
+            if case .silent(let quiet) = audio {
+                PendingAudioStore.save(pcm: quiet, runId: id)
+            } else {
+                PendingAudioStore.remove(runId: id)
+            }
             handleTranscriptionResult(requestId: id.uuidString, raw: "", cleaned: "")
             if audio == .noInput {
                 replyBubble.showTransient("no audio from the microphone", seconds: 8, isError: true)

@@ -8,7 +8,7 @@
 4. On release, `stopCapture` takes the marks off the screen, closes draw mode and takes the screenshot. `recordingFinished` asks the `Transcription` for the text with `text(of:)`. A live session only has to finalize. Without one, the whole recording is sent now.
 5. `Paster` pastes the words, then the picture. Pastes keep the order in which the words were spoken, and they wait while draw mode has the keyboard.
 
-`app.log` records `delivered N ms after release` for each dictation, and `live text ready N ms after release` for each live session. It does not contain the dictated words.
+`app.log` records `delivered N ms after release` for each dictation, and `live text ready N ms after release` for each live session. Each whole-recording request logs the provider, the model, the time, the number of characters and the seconds of audio, or the failure. A recording with no sample above the silence threshold logs its length and peak level. It stays in `pending-audio/` marked empty, like a recording a provider found no words in. A peak of 0 means the microphone sent only zeros, which is what macOS sends when the app may not use the microphone. The log does not contain the dictated words.
 
 ## Providers
 
@@ -25,7 +25,7 @@ The live Soniox session sends the key as `Authorization: Bearer`, then a JSON co
 
 **Languages** takes codes such as `en, bg`. Empty means the Mac's languages (`SpokenLanguages.codes(Locale.preferredLanguages)`). Soniox gets them as `language_hints` and OpenAI as `languages[]`. OpenRouter's transcription endpoint takes only `response_format` and `keyterms`, so it detects the language itself and the Languages row is hidden for it.
 
-**Special words** and the wake word go to every cloud provider: Soniox `context.terms`, OpenAI `keywords[]` and OpenRouter `keyterms`.
+**Special words** and the wake word go to every cloud provider: Soniox `context.terms`, OpenAI `keywords[]` and OpenRouter `keyterms`. OpenRouter answers HTTP 400 when `openai/gpt-4o-mini-transcribe` gets `keyterms`, so `SpeechModel.takesSpecialWords` leaves them out for that model.
 
 **Drop fillers** (`UserSettings.dictationDropFillers`, on by default) removes standalone filler words from the text of every cloud provider. `FillerWords.removed(from:)` drops um, uh, erm, hmm, ъъ, ъ, ммм and мм in any case, whole words only, and repairs the commas and capital letters around them. "which is, um, actually" becomes "which is actually", and "Um, so we" becomes "So we".
 

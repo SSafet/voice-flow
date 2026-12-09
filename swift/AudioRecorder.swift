@@ -4,7 +4,7 @@ import CoreAudio
 
 enum RecordedAudio: Equatable {
     case speech(Data)
-    case silent
+    case silent(Data)
     case noInput
 }
 
@@ -114,7 +114,9 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
             return completion(.noInput)
         }
         let trimmed = Self.trimmingTrailingSilence(audio)
-        completion(trimmed.isEmpty ? .silent : .speech(trimmed))
+        guard trimmed.isEmpty else { return completion(.speech(trimmed)) }
+        vflog("audio: \(String(format: "%.1f", Double(audio.count) / Double(Self.sampleRate * 2))) s of silence, peak \(Self.peak(audio))")
+        completion(.silent(audio))
     }
 
     private func finish() {
@@ -207,6 +209,10 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
             vflog("audio: capture setup error: \(error)")
             return nil
         }
+    }
+
+    static func peak(_ pcm: Data) -> Int {
+        pcm.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).reduce(0) { max($0, abs(Int($1))) } }
     }
 
     static func trimmingTrailingSilence(_ pcm: Data) -> Data {
