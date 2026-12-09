@@ -110,7 +110,7 @@ struct SearchablePickerList: View {
                     .focused($searching)
                     .onSubmit {
                         // Return with nothing typed keeps the current choice.
-                        guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let first = shown.first else { return }
+                        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let first = shown.first else { return }
                         onPick(first.id)
                     }
                 if !query.isEmpty {
@@ -145,7 +145,7 @@ struct SearchablePickerList: View {
             }
             .frame(maxHeight: .infinity)
             HStack {
-                Text(query.isEmpty ? "\(choices.count) choices" : "\(shown.count) of \(choices.count)")
+                Text(shown.count == choices.count ? "\(choices.count) choices" : "\(shown.count) of \(choices.count)")
                 Spacer()
             }
             .font(.system(size: 10))

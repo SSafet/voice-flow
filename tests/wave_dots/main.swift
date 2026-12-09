@@ -261,6 +261,14 @@ RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 indicator.qaAdvanceWave(seconds: 2, level: 0)
 check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
       "after the reader the glass settles on the resting pill (\(String(describing: glass())))")
+indicator.flashMessage("first receipt", seconds: 30)
+indicator.flashMessage("a second, longer receipt replaces it", seconds: 30)
+RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+indicator.collapseNow()
+RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+indicator.qaAdvanceWave(seconds: 2, level: 0)
+check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
+      "interrupted flashes still leave the glass on the resting pill (\(String(describing: glass())))")
 let glassView = indicator.qaBuildSurface().subviews.first { $0 is PillGlassView }
 check(glassView != nil && glassView?.hitTest(NSPoint(x: 10, y: 5)) == nil, "the glass never takes the pill's clicks")
 

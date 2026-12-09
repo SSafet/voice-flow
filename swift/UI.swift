@@ -405,14 +405,21 @@ class FloatingIndicator: NSObject {
         let mask = PillGlassView.capsuleMask(height: frame.height)
         if glassView.maskImage !== mask { glassView.maskImage = mask }
         let animate = !CATransaction.disableActions() && !appearing && !glassView.frame.isEmpty
-        guard animate || glassView.frame != frame || glassView.isAnimating else { return }
-        glassView.isAnimating = animate
+        guard glassView.frame != frame || glassView.runningAnimation != nil else { return }
+        if !animate, glassView.runningAnimation == nil {
+            glassView.frame = frame
+            return
+        }
+        glassView.animationGeneration += 1
+        let generation = glassView.animationGeneration
+        glassView.runningAnimation = animate ? generation : nil
         NSAnimationContext.runAnimationGroup({ context in
-            // A zero-length group also replaces an animation still running.
+            // A zero-length group replaces an animation still running.
             context.duration = animate ? CATransaction.animationDuration() : 0
             glassView.animator().frame = frame
         }, completionHandler: { [weak glassView] in
-            if animate { glassView?.isAnimating = false }
+            // A superseded animation must not clear the flag of a newer one.
+            if glassView?.runningAnimation == generation { glassView?.runningAnimation = nil }
         })
         if !animate { glassView.frame = frame }
     }
@@ -1132,7 +1139,9 @@ final class PillGlassView: NSVisualEffectView {
     static let tint = NSColor(r: 13, g: 14, b: 17, a: 105)
     static let rim = NSColor(r: 255, g: 255, b: 255, a: 62)
     private static var masks: [Int: NSImage] = [:]
-    var isAnimating = false
+    /// The generation of the frame animation still running, if any.
+    var runningAnimation: Int?
+    var animationGeneration = 0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
