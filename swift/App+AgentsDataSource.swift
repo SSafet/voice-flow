@@ -422,15 +422,12 @@ extension AppDelegate: AgentsDataSource {
                 }
             }
         case .speech:
-            do {
-                try ttsController.speak(request: TTSRequest(
-                    text: "System agent check. Speech is running on \(config.model).",
-                    voice: UserSettings.shared.ttsVoice,
-                    speed: UserSettings.shared.ttsSpeed,
-                    instructions: UserSettings.shared.ttsInstructions))
-                finish("Speaking now with \(config.model) · voice \(UserSettings.shared.ttsVoice). If you hear it, the model is live.")
-            } catch {
-                finish("\(config.model) could not speak: \(error.localizedDescription)")
+            if let failure = speakTextThroughPlayer(
+                "System agent check. Speech is running on \(config.model).",
+                source: .text(title: "Speech test"), showSettingsOnMissingKey: false) {
+                finish("\(config.model) could not speak: \(failure)")
+            } else {
+                finish("Speaking now with \(config.model). If you hear it, the model is live.")
             }
         }
     }
@@ -974,7 +971,7 @@ extension AppDelegate: AgentsDataSource {
             showSettings()
             return
         } catch {
-            replyBubble.showTransient("couldn't start speech — check the TTS settings", seconds: 5)
+            presentSpeechFailure(error.localizedDescription)
             return
         }
         playerContext = PlayerContext(
@@ -1036,11 +1033,13 @@ extension AppDelegate: AgentsDataSource {
             let message = error.localizedDescription
             chatPanel.setTTSStatus(TTSStatusSnapshot(
                 phase: .error, message: message,
-                currentTime: 0, duration: 0, hasAudio: false, isCached: false))
+                currentTime: 0, duration: 0, hasAudio: false))
             if showSettingsOnMissingKey, let ttsError = error as? TTSError,
                case .missingAPIKey = ttsError {
                 replyBubble.showTransient("add an OpenAI API key for speech — opening Settings", seconds: 5)
                 showSettings()
+            } else {
+                presentSpeechFailure(message)
             }
             return message
         }
@@ -1112,7 +1111,10 @@ extension AppDelegate: AgentsDataSource {
             onGrownSurface = false
         }
         guard let state = playerStateSnapshot(compactTitle: onGrownSurface) else {
-            indicator.setGrownPlayer(nil)
+            indicator.setGrownPlayer(speechFailureNote.map {
+                FloatingIndicator.PlayerState(title: $0, playing: false, envelope: [],
+                                              fraction: 0, speed: UserSettings.shared.ttsSpeed)
+            })
             indicator.hidePlayerStrip()
             return
         }
@@ -1166,73 +1168,84 @@ extension AppDelegate: AgentsDataSource {
         var request = chatPanel.currentTTSRequest()
         request.speed = clamped
         chatPanel.applyTTSRequest(request.normalized())
-        // Generation runs ahead of playback, so already-fetched sentences
-        // would keep the old pace (Safet QA: clicks seemed dead until a
-        // skip). Regenerate from the playhead — the change is heard NOW.
-        if !ttsController.isPaused, let chunk = ttsController.queuedChunkIndex {
-            ttsController.skipQueuedSpeech(to: chunk)
-        }
         refreshPlayerSurface()
     }
 
     // ── The transport key (ticket VF-48) ────────────────
-    // Press-count grammar users already know from their earbuds: 1 press =
-    // play/pause, 2 = skip forward a sentence, 3 = skip back, hold = stop.
     func transportPressBegan() {
         indicator.collapseNow()
-        transportHoldFired = false
+        ttsController.warm()
+        transportSettleTimer?.invalidate()
+        let reinstated = ttsController.reinstateInterrupted()
+        if reinstated != nil { playerContext = interruptedPlayerContext }
+        interruptedPlayerContext = nil
+        let playback = reinstated ?? ttsController.transportPlayback
+        vflog("transport: press while \(playback)")
+        performTransport(transportGesture.pressed(playback))
         transportHoldTimer?.invalidate()
         transportHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
-            guard let self, self.ttsController.queuedSpeechActive else { return }
-            self.transportHoldFired = true
-            self.transportPressCount = 0
-            self.transportResolveTimer?.invalidate()
-            self.playerStop()
+            guard let self else { return }
+            self.performTransport(self.transportGesture.heldDown(self.ttsController.transportPlayback))
         }
     }
 
     func transportPressEnded() {
         transportHoldTimer?.invalidate()
         transportHoldTimer = nil
-        guard !transportHoldFired else { return }
-        transportPressCount += 1
-        transportResolveTimer?.invalidate()
-        transportResolveTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
-            self?.resolveTransportPresses()
+        performTransport(transportGesture.released())
+        transportSettleTimer?.invalidate()
+        transportSettleTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.performTransport(self.transportGesture.settled())
         }
     }
 
-    private func resolveTransportPresses() {
-        let count = transportPressCount
-        transportPressCount = 0
-        guard count > 0 else { return }
-        vflog("transport: \(count) press(es), queue active=\(ttsController.queuedSpeechActive)")
-        guard ttsController.queuedSpeechActive else {
-            // No player alive: a press reads the shown stack or the shown
-            // reply, else it keeps the legacy read-selection/stop meaning.
-            // A fully-heard stack does NOT replay from here (Safet QA: a
-            // press right after a finish restarted the whole thing) — the
-            // 🔊 icon and the panel remain the explicit replay paths.
-            if indicator.isGrownVisible, let sid = currentPushSessionId {
-                speakSessionUnconsumed(sid, allowReplay: false)
-            } else if indicator.isGrownAssistantConversationVisible,
-                      let reply = lastAssistantReply, !reply.isEmpty {
-                speakTextThroughPlayer(reply,
-                                       source: .assistantReply(title: assistantPlayerTitle()),
-                                       showSettingsOnMissingKey: false)
-            } else {
-                speakSelectedTextOrStop()
-            }
+    private func performTransport(_ action: TransportGesture.Action?) {
+        switch action {
+        case .none:
+            return
+        case .read:
+            readFromTransport()
+        case .pause:
+            ttsController.pause()
+            refreshPlayerSurface()
+        case .resume:
+            if ttsController.isPaused { ttsController.togglePause() }
+            refreshPlayerSurface()
+        case .stop:
+            playerStop()
+        case .skip(let delta):
+            playerSkipSentence(delta)
+        }
+    }
+
+    private func readFromTransport() {
+        // A fully-heard stack does NOT replay from here (Safet QA: a
+        // press right after a finish restarted the whole thing) — the
+        // 🔊 icon and the panel remain the explicit replay paths.
+        if indicator.isGrownVisible, let sid = currentPushSessionId {
+            speakSessionUnconsumed(sid, allowReplay: false)
+        } else if indicator.isGrownAssistantConversationVisible,
+                  let reply = lastAssistantReply, !reply.isEmpty {
+            speakTextThroughPlayer(reply,
+                                   source: .assistantReply(title: assistantPlayerTitle()),
+                                   showSettingsOnMissingKey: false)
+        } else {
+            speakSelectedText()
+        }
+    }
+
+    func presentSpeechFailure(_ message: String) {
+        guard indicator.isGrownVisible else {
+            replyBubble.showTransient(message, seconds: 6, isError: true)
             return
         }
-        switch count {
-        case 1:
-            ttsController.togglePause()
-            refreshPlayerSurface()
-        case 2:
-            playerSkipSentence(1)
-        default:
-            playerSkipSentence(-1)
+        speechFailureNote = message
+        refreshPlayerSurface()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self, self.speechFailureNote == message else { return }
+            self.speechFailureNote = nil
+            self.refreshPlayerSurface()
         }
     }
 
@@ -1242,7 +1255,10 @@ extension AppDelegate: AgentsDataSource {
         syncPlayerSentences(context)
         let target = max(0, min(context.map.totalChunks - 1, chunk + delta))
         vflog("transport: skip \(delta > 0 ? "+" : "")\(delta) — sentence \(chunk) → \(target) of \(context.map.totalChunks)")
-        guard target != chunk else { return }
+        guard target != chunk else {
+            if ttsController.isPaused { ttsController.togglePause() }
+            return
+        }
         ttsController.skipQueuedSpeech(to: target)
     }
 
@@ -1274,7 +1290,7 @@ extension AppDelegate: AgentsDataSource {
             if ordinal < position.item {
                 if queue[index].spoken != true {
                     queue[index].spoken = true
-                    if let tick = NSSound(named: "Tink") {
+                    if let tick = Desktop.sound("Tink") {
                         tick.volume = 0.2
                         tick.play()
                     }
@@ -1300,7 +1316,7 @@ extension AppDelegate: AgentsDataSource {
                 queue[index].resumeSentence = nil
             }
             sessionPushes[sid] = queue
-            NSSound(named: "Purr")?.play()
+            Desktop.sound("Purr")?.play()
         }
         // Non-session sources end silently — a heard reply or selection
         // needs no receipt. Consumption to done history follows via

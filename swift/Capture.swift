@@ -314,6 +314,20 @@ final class CaptureStore {
         return (url.path, width, height)
     }
 
+    static func saveScreenshot(_ png: Data) -> String? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss-SSS"
+        let url = shotsDir.appendingPathComponent("shot-\(formatter.string(from: Date())).png")
+        do {
+            try png.write(to: url, options: .atomic)
+        } catch {
+            vflog("capture: screenshot write failed: \(error)")
+            return nil
+        }
+        pruneShots()
+        return url.path
+    }
+
     /// An image pasted into the composer. Same shots/ folder, but the aspect
     /// ratio is preserved and only the long edge is bounded — this is whatever
     /// the user copied, not a fixed-geometry frame of their screen.

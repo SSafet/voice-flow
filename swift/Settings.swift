@@ -223,7 +223,7 @@ final class SettingsStore: ObservableObject {
             hasOpenAIKey = true
             openAIKeyMessage = nil
         } else {
-            NSSound.beep()
+            Desktop.beep()
             openAIKeyMessage = "Couldn't save the key to your Keychain. Please try again."
         }
     }
@@ -233,7 +233,7 @@ final class SettingsStore: ObservableObject {
             hasOpenAIKey = false
             openAIKeyMessage = nil
         } else {
-            NSSound.beep()
+            Desktop.beep()
             openAIKeyMessage = "Couldn't remove the saved key."
         }
     }
@@ -246,7 +246,7 @@ final class SettingsStore: ObservableObject {
             hasAgentKey = true
             agentKeyMessage = nil
         } else {
-            NSSound.beep()
+            Desktop.beep()
             agentKeyMessage = "Couldn't save the key to your Keychain. Please try again."
         }
     }
@@ -256,7 +256,7 @@ final class SettingsStore: ObservableObject {
             hasAgentKey = false
             agentKeyMessage = nil
         } else {
-            NSSound.beep()
+            Desktop.beep()
             agentKeyMessage = "Couldn't remove the saved key."
         }
     }
@@ -1092,8 +1092,8 @@ private struct ClaudeConnectionRow: View {
     var body: some View {
         LabeledContent {
             Button(copied ? "Copied" : "Copy Setup Command") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(MCPServer.registerCommand, forType: .string)
+                Desktop.pasteboard.clearContents()
+                Desktop.pasteboard.setString(MCPServer.registerCommand, forType: .string)
                 copied = true
             }
         } label: {
@@ -1284,8 +1284,8 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func qaShowAssistant() {
         prepareForPresentation()
         tabController.selectedTabViewItemIndex = 2
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        window?.orderFront(nil)
+        Desktop.focus(window)
         window?.contentView?.layoutSubtreeIfNeeded()
     }
 
@@ -1506,8 +1506,9 @@ class PermissionsWindowController: NSWindowController, NSWindowDelegate {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override func showWindow(_ sender: Any?) {
-        super.showWindow(sender)
+    func present() {
+        window?.orderFront(nil)
+        Desktop.focus(window)
         startAutoRefresh()
     }
 

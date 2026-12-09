@@ -10,6 +10,7 @@ struct CaptureSummary {
 }
 
 struct DisplayContext {}
+struct AnnotationDrawing {}
 
 private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
     guard condition() else {
@@ -92,5 +93,35 @@ expect(GrownConversationFocus.resolve(routesToAssistant: false, sessionId: "sess
        "a grown MCP push stack must keep its session route")
 expect(GrownConversationFocus.resolve(routesToAssistant: false, sessionId: nil) == .none,
        "an unrelated grown notice must not become Assistant context")
+
+expect(!CaptureHoldPolicy.isDictation(heldFor: 0.2, pressedWithChord: false), "a tap is not a dictation")
+expect(CaptureHoldPolicy.isDictation(heldFor: 0.4, pressedWithChord: false), "one short word is a dictation")
+expect(!CaptureHoldPolicy.isDictation(heldFor: 0.5, pressedWithChord: true), "opening draw mode is not a dictation")
+expect(CaptureHoldPolicy.isDictation(heldFor: 5, pressedWithChord: true), "drawing during a dictation keeps it")
+
+func pasteRun(_ start: TimeInterval, _ phase: CaptureRunPhase) -> CaptureRun {
+    var run = CaptureRun(id: UUID(), capability: .dictate, route: .paste(paste),
+                         startedAt: Date(timeIntervalSince1970: start), snapshot: .notNeeded)
+    run.phase = phase
+    return run
+}
+let later = pasteRun(2, .ready)
+for phase in [CaptureRunPhase.recording, .awaitingTranscription, .ready] {
+    let earlier = pasteRun(1, phase)
+    expect(CaptureDeliveryOrder.mustWait(later, runs: [earlier.id: earlier, later.id: later], drawing: false),
+           "words must be pasted in the order they were spoken")
+}
+for phase in [CaptureRunPhase.delivering, .delivered, .failed] {
+    let earlier = pasteRun(1, phase)
+    expect(!CaptureDeliveryOrder.mustWait(later, runs: [earlier.id: earlier, later.id: later], drawing: false),
+           "a finished or failed dictation must not hold back the next one")
+}
+expect(CaptureDeliveryOrder.mustWait(later, runs: [later.id: later], drawing: true),
+       "a paste must wait while draw mode has the keyboard")
+var marked = CaptureRun(id: UUID(), capability: .dictate, route: .paste(paste), startedAt: Date(), snapshot: .pending)
+marked.transcript = "look here"
+expect(!marked.isReadyToDeliver, "words wait for the marked-up screenshot")
+marked.snapshot = .unavailable
+expect(marked.isReadyToDeliver, "words are still delivered when the screenshot fails")
 
 print("capture routing tests passed")

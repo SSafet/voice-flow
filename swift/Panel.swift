@@ -221,8 +221,8 @@ final class ChatPanel {
             // Explicit opens activate us so typing and clipboard-manager paste
             // reach the workspace. Passive show(focusInput: false) only orders
             // the window forward and must not take keyboard focus.
-            NSApp.activate(ignoringOtherApps: true)
-            panel.makeKey()
+            Desktop.activateSelf()
+            Desktop.focus(panel)
         }
         agentsView.refresh()
         installClickOutsideMonitor()
@@ -606,6 +606,21 @@ final class ChatPanel {
     @objc private func speechTapped() {
         speechOpen.toggle()
         applyTab(currentTab)
+    }
+
+    var onRetryRecording: ((UUID) -> Void)? {
+        get { dictationsView.onRetryRecording }
+        set { dictationsView.onRetryRecording = newValue }
+    }
+
+    var onDeleteRecording: ((UUID) -> Void)? {
+        get { dictationsView.onDeleteRecording }
+        set { dictationsView.onDeleteRecording = newValue }
+    }
+
+    func setUndeliveredRecordings(_ recordings: [PendingRecording]) {
+        dictationsView.undelivered = recordings
+        styleTabs()
     }
 
     func addDictation(text: String, time: String, timestamp: String? = nil,

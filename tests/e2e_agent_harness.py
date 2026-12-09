@@ -273,7 +273,7 @@ class SignedAppGate:
             "VOICE_FLOW_QA_SCREENSHOT_FIXTURE": str(
                 self.repo / "assets" / "icon.iconset" / "icon_16x16.png"),
             "VOICE_FLOW_QA_TTS_URL": (
-                f"http://127.0.0.1:{self.provider_port}/v1/audio/speech"),
+                f"ws://127.0.0.1:{self.provider_port}/v1/realtime"),
         })
         if self.app_log_handle:
             self.app_log_handle.close()

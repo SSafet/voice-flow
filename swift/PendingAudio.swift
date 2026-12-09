@@ -1,59 +1,94 @@
 import Foundation
 
-/// Recoverable raw-audio safety net (VF-44). A completed dictation's PCM is
-/// written here as a playable WAV *before* transcription begins and removed
-/// only after the transcript is delivered, so a transcription failure, crash,
-/// or mid-processing quit never loses recorded speech. Files are pruned to
-/// the newest `keepLimit` on each save; anything left behind is openable in
-/// any audio player.
+struct PendingRecording: Equatable {
+    enum Status: Codable, Equatable {
+        case waiting
+        case failed(String)
+        case empty
+    }
+
+    let id: UUID
+    let recordedAt: Date
+    let seconds: Double
+    let status: Status
+    let screenshot: URL?
+}
+
 enum PendingAudioStore {
-    static let keepLimit = 20
+    static let emptyLimit = 50
+    private static let wavHeaderBytes = 44
 
     static func directory(root: VoiceFlowPaths = .shared) -> URL {
         root.directory("pending-audio")
     }
 
-    /// Writes 16-bit mono PCM as a WAV. Returns the file URL, or nil when the
-    /// write fails (the capture proceeds regardless — persistence is a net,
-    /// not a gate).
-    @discardableResult
-    static func save(pcm: Data, runId: UUID, sampleRate: Int,
-                     root: VoiceFlowPaths = .shared) -> URL? {
-        let url = directory(root: root).appendingPathComponent("\(runId.uuidString).wav")
+    static func save(pcm: Data, runId: UUID, sampleRate: Int = 16_000, root: VoiceFlowPaths = .shared) {
         do {
-            try wavData(pcm: pcm, sampleRate: sampleRate).write(to: url, options: .atomic)
+            try wavData(pcm: pcm, sampleRate: sampleRate).write(to: file(runId, "wav", root), options: .atomic)
         } catch {
             vflog("pending-audio: save failed for \(runId): \(error)")
-            return nil
         }
-        prune(root: root)
-        return url
+    }
+
+    static func openForAppending(runId: UUID, root: VoiceFlowPaths = .shared) -> FileHandle? {
+        let handle = try? FileHandle(forWritingTo: file(runId, "wav", root))
+        _ = try? handle?.seekToEnd()
+        return handle
+    }
+
+    static func attach(screenshot png: Data, runId: UUID, root: VoiceFlowPaths = .shared) {
+        guard FileManager.default.fileExists(atPath: file(runId, "wav", root).path) else { return }
+        do {
+            try png.write(to: file(runId, "png", root), options: .atomic)
+        } catch {
+            vflog("pending-audio: screenshot save failed for \(runId): \(error)")
+        }
+    }
+
+    static func mark(_ status: PendingRecording.Status, runId: UUID, root: VoiceFlowPaths = .shared) {
+        do {
+            try JSONEncoder().encode(status).write(to: file(runId, "json", root), options: .atomic)
+        } catch {
+            vflog("pending-audio: status save failed for \(runId): \(error)")
+        }
+        let empties = recordings(root: root).filter { $0.status == .empty }
+        empties.dropFirst(emptyLimit).forEach { remove(runId: $0.id, root: root) }
     }
 
     static func remove(runId: UUID, root: VoiceFlowPaths = .shared) {
-        let url = directory(root: root).appendingPathComponent("\(runId.uuidString).wav")
-        try? FileManager.default.removeItem(at: url)
+        for type in ["wav", "json", "png"] {
+            try? FileManager.default.removeItem(at: file(runId, type, root))
+        }
     }
 
-    /// Pending WAVs, newest first.
-    static func pendingFiles(root: VoiceFlowPaths = .shared) -> [URL] {
+    static func recordings(root: VoiceFlowPaths = .shared) -> [PendingRecording] {
         let urls = (try? FileManager.default.contentsOfDirectory(
-            at: directory(root: root), includingPropertiesForKeys: [.contentModificationDateKey],
+            at: directory(root: root), includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
             options: .skipsHiddenFiles)) ?? []
-        return urls.filter { $0.pathExtension == "wav" }.sorted { a, b in
-            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            return da > db
-        }
+        return urls.compactMap { url in
+            guard url.pathExtension == "wav",
+                  let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
+                  let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            else { return nil }
+            let status = (try? Data(contentsOf: file(id, "json", root)))
+                .flatMap { try? JSONDecoder().decode(PendingRecording.Status.self, from: $0) }
+            let screenshot = file(id, "png", root)
+            return PendingRecording(
+                id: id, recordedAt: values.contentModificationDate ?? .distantPast,
+                seconds: Double(max(0, (values.fileSize ?? 0) - wavHeaderBytes)) / 32_000,
+                status: status ?? .waiting,
+                screenshot: FileManager.default.fileExists(atPath: screenshot.path) ? screenshot : nil)
+        }.sorted { $0.recordedAt > $1.recordedAt }
     }
 
-    private static func prune(root: VoiceFlowPaths) {
-        for stale in pendingFiles(root: root).dropFirst(keepLimit) {
-            try? FileManager.default.removeItem(at: stale)
-        }
+    static func pcm(runId: UUID, root: VoiceFlowPaths = .shared) -> Data? {
+        (try? Data(contentsOf: file(runId, "wav", root))).map { Data($0.dropFirst(wavHeaderBytes)) }
     }
 
-    /// Minimal RIFF/WAVE wrapper for 16-bit mono little-endian PCM.
+    private static func file(_ id: UUID, _ type: String, _ root: VoiceFlowPaths) -> URL {
+        directory(root: root).appendingPathComponent("\(id.uuidString).\(type)")
+    }
+
     static func wavData(pcm: Data, sampleRate: Int) -> Data {
         var data = Data()
         func append(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }

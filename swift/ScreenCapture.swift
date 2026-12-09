@@ -48,6 +48,17 @@ enum ImageUtils {
         return out as Data
     }
 
+    static func png(of screen: CGImage, under marks: CGImage?) -> Data? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: screen.width, height: screen.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let frame = CGRect(x: 0, y: 0, width: screen.width, height: screen.height)
+        context.draw(screen, in: frame)
+        if let marks { context.draw(marks, in: frame) }
+        return context.makeImage().flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
+    }
+
     /// Resize to an exact pixel size (JPEG). Used for agent screenshots so
     /// tool coordinates map 1:1 onto a known image geometry.
     static func resizeExact(_ data: Data, width: Int, height: Int, quality: CGFloat = 0.7) -> Data? {
@@ -159,10 +170,18 @@ final class ScreenCapture {
     /// and the shapes drawn by `annotate_screen`, all of which are in-process
     /// panels. Excluding them globally would silently return blank annotations.
     func captureImage(on target: DisplayContext? = nil,
-                      excludeOwnWindows: Bool = false) async throws -> CGImage {
+                      excludeOwnWindows: Bool = false,
+                      excluding windowNumbers: Set<Int> = []) async throws -> CGImage {
+#if VOICE_FLOW_QA
+        if let fixture = ProcessInfo.processInfo.environment["VOICE_FLOW_QA_SCREEN_FIXTURE"],
+           let image = NSImage(contentsOfFile: fixture)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return image
+        }
+#endif
         let display = target ?? DisplayTopology.primary
         do {
-            return try await captureWithSCKit(on: display, excludeOwnWindows: excludeOwnWindows)
+            return try await captureWithSCKit(on: display, excludeOwnWindows: excludeOwnWindows,
+                                              excluding: windowNumbers)
         } catch let error as NSError where error.code == -3801 {
             NSLog("[VF] SCKit denied, falling back to screencapture CLI")
             let data = try await captureWithCLI(on: display)
@@ -175,7 +194,8 @@ final class ScreenCapture {
     }
 
     private func captureWithSCKit(on target: DisplayContext?,
-                                  excludeOwnWindows: Bool = false) async throws -> CGImage {
+                                  excludeOwnWindows: Bool = false,
+                                  excluding windowNumbers: Set<Int> = []) async throws -> CGImage {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
 
         guard let display = target.flatMap({ wanted in
@@ -189,7 +209,7 @@ final class ScreenCapture {
         // the nightly review reads its own earlier output back as observed
         // activity. Never do this for the agent paths, whose whole subject is
         // often an in-process overlay.
-        var excluded: [SCWindow] = []
+        var excluded = content.windows.filter { windowNumbers.contains(Int($0.windowID)) }
         if excludeOwnWindows {
             let ownPID = ProcessInfo.processInfo.processIdentifier
             excluded = content.windows.filter { $0.owningApplication?.processID == ownPID }

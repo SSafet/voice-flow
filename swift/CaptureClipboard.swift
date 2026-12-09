@@ -36,7 +36,7 @@ enum CaptureClipboard {
 
     @discardableResult
     static func copy(text: String, attachmentPaths: [String],
-                     to pasteboard: NSPasteboard = .general) -> Content {
+                     to pasteboard: NSPasteboard) -> Content {
         let content = makeContent(text: text, attachmentPaths: attachmentPaths)
         let item = makePasteboardItem(content)
         pasteboard.clearContents()

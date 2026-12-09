@@ -190,7 +190,8 @@ compile_and_run inbox swift/VoiceFlowPaths.swift swift/Inbox.swift tests/inbox/m
 compile_and_run assistant_wake swift/AssistantWake.swift tests/assistant_wake/main.swift
 compile_and_run capture_routing swift/CaptureRouting.swift tests/capture_routing/main.swift
 compile_and_run display_context swift/DisplayContext.swift tests/display_context/main.swift -framework Cocoa -framework CoreGraphics
-compile_and_run annotations swift/VoiceFlowPaths.swift swift/DisplayContext.swift swift/Annotation.swift tests/annotations/main.swift -framework Cocoa
+compile_and_run desktop_isolation -D VOICE_FLOW_QA swift/Desktop.swift tests/desktop_isolation/main.swift -framework Cocoa
+compile_and_run annotations swift/Desktop.swift swift/VoiceFlowPaths.swift swift/DisplayContext.swift swift/Annotation.swift tests/annotations/main.swift -framework Cocoa
 compile_and_run window_placement swift/WindowPlacement.swift tests/window_placement/main.swift -framework Cocoa
 compile_and_run agents_navigation swift/AgentsNavigation.swift tests/agents_navigation/main.swift
 compile_and_run workspace_ui -D VOICE_FLOW_QA "${APP_SUPPORT_SOURCES[@]}" tests/workspace_ui/*.swift \
@@ -201,6 +202,10 @@ compile_and_run capture_store swift/VoiceFlowPaths.swift swift/DisplayContext.sw
     swift/ScreenCapture.swift swift/Capture.swift tests/capture_store/main.swift \
     -framework Cocoa -framework ScreenCaptureKit
 compile_and_run player swift/Player.swift tests/player/main.swift
+compile_and_run speech_playback -D VOICE_FLOW_SILENT_OUTPUT swift/VoiceFlowPaths.swift swift/AgentRuntimeTypes.swift \
+    swift/SystemAgents.swift swift/SpeechSanitizer.swift swift/Player.swift swift/SpeechStream.swift \
+    swift/SpeechOutput.swift swift/OpenAIBilling.swift swift/TTS.swift tests/speech_playback/*.swift \
+    -framework AppKit -framework AVFoundation -framework Network
 compile_and_run speech_sanitizer swift/VoiceFlowPaths.swift swift/AgentRuntimeTypes.swift \
     swift/SystemAgents.swift swift/SpeechSanitizer.swift tests/speech_sanitizer/main.swift
 compile_and_run system_agents swift/VoiceFlowPaths.swift swift/AgentRuntimeTypes.swift \

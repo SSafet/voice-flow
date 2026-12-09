@@ -464,7 +464,7 @@ final class ComposerView: NSView {
     /// Called by the text view before it pastes. Returns true when the
     /// pasteboard held images and we consumed them instead.
     fileprivate func consumePastedImages() -> Bool {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = Desktop.pasteboard
         // Text wins whenever it is on offer: copying from a rich editor puts
         // BOTH a string and a rendered image on the pasteboard, and the user
         // pressing ⌘V there means the words.

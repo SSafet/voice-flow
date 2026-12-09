@@ -1212,7 +1212,7 @@ final class ComputerControl {
     }
 
     private func post(_ event: CGEvent?) {
-        event?.post(tap: .cghidEventTap)
+        Desktop.post(event, to: nil)
     }
 
     private func modifierFlags(from text: String?) -> CGEventFlags? {
