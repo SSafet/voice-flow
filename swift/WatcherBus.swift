@@ -354,18 +354,6 @@ final class SourceScheduler {
         return slot.lastError
     }
 
-    /// One line for the menu bar.
-    func statusLine() -> String {
-        guard isRunning else { return "Off" }
-        let volume = bus.volume
-        let mb = volume.bytes / 1_048_576
-        var line = "Watching — \(volume.frames) frames today"
-        if mb > 0 { line += " (\(mb) MB)" }
-        let broken = order.filter { slots[$0]?.lastError != nil }
-        if !broken.isEmpty { line += " · \(broken.joined(separator: ", ")) failing" }
-        return line
-    }
-
     /// Written after every settings change and on a slow cadence while
     /// running, so both the Settings UI and the nightly review can see which
     /// sources actually produced anything today.

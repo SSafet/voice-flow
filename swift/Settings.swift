@@ -39,7 +39,6 @@ final class SettingsStore: ObservableObject {
     @Published var codexModel: String { didSet { commit() } }
     @Published var assistantWakeEnabled: Bool { didSet { commit() } }
     @Published var assistantWakeWord: String { didSet { commit() } }
-    @Published var doubleSelectSpeak: Bool { didSet { commit() } }
     @Published var queueEnabled: Bool { didSet { commit() } }
     @Published var assistantComputerUse: Bool { didSet { commit() } }
     @Published var agentRunCommands: Bool { didSet { commit() } }
@@ -100,7 +99,6 @@ final class SettingsStore: ObservableObject {
         codexModel = s.codexModel
         assistantWakeEnabled = s.assistantWakeEnabled
         assistantWakeWord = s.assistantWakeWord
-        doubleSelectSpeak = s.doubleSelectSpeak
         queueEnabled = s.queueEnabled
         assistantComputerUse = s.assistantComputerUse
         agentRunCommands = s.agentRunCommands
@@ -226,7 +224,6 @@ final class SettingsStore: ObservableObject {
         s.assistantWakeEnabled = assistantWakeEnabled
         let wakeWord = assistantWakeWord.trimmingCharacters(in: .whitespacesAndNewlines)
         s.assistantWakeWord = wakeWord.isEmpty ? DefaultAssistantWakeWord : wakeWord
-        s.doubleSelectSpeak = doubleSelectSpeak
         s.queueEnabled = queueEnabled
         s.assistantComputerUse = assistantComputerUse
         s.agentRunCommands = agentRunCommands
@@ -947,10 +944,6 @@ private struct AssistantSettingsView: View {
 
             Section {
                 ClaudeConnectionRow()
-                Toggle(isOn: $store.doubleSelectSpeak) {
-                    SettingRowLabel(title: "Re-select a session to hear its messages",
-                                    subtitle: "Selecting the already-active session again (⌃⌥number or the menu) reads its waiting messages aloud. Messages never auto-play on arrival.")
-                }
             } header: {
                 Text("Claude Code")
             } footer: {
