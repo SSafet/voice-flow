@@ -17,6 +17,37 @@ changing capture, transcription or paste).
 - `TTSController`, `TTSRequest`, voices/presets are the single TTS engine — drive
   it through `ChatPanel`'s TTS passthroughs, not by duplicating controls.
 
+## Read aloud
+
+`TTSController` speaks one sentence at a time through a `SpeechSource`.
+`SpeechRouter` (`swift/SpeechStream.swift`) sends each `SpeechLine` to the
+provider that the line carries. A reading takes its provider, model and voice
+from the settings when it starts, and keeps them until it ends.
+
+- **OpenAI** (`SpeechStream`) keeps one warm Realtime WebSocket. The model is
+  the speech system agent's model, and the voice is `tts_voice`. `SpeechPrompt`
+  gives the model a role prompt and examples, so that it reads the text and
+  does not answer it.
+- **Gemini** (`GeminiSpeech`, `swift/GeminiSpeech.swift`) posts each line to
+  `models/<model>:streamGenerateContent?alt=sse` and plays the `audio/l16`
+  24 kHz chunks as they arrive. The text goes in as a verbatim transcript, and
+  the style goes in `speech_metadata.style`, so the style is never spoken.
+  `warm` sends an authenticated `GET models/<model>` to open the HTTPS
+  connection. A stream that closes without a `finishReason` counts as a lost
+  connection. The model is `gemini_speech_model`, the voice is
+  `gemini_speech_voice`, and the key is the Gemini key that Gemini dictation
+  also uses. `VOICE_FLOW_QA_GEMINI_TTS_URL` replaces the base URL in QA builds.
+
+Both providers share `tts_speed` and `tts_instructions`. Speed is the local
+playback rate in `SpeechOutput`, so it costs nothing. A voice that the chosen
+provider does not have falls back to that provider's chosen voice
+(`TTSRequest.normalized`). Settings → Voice holds the provider, the key, the
+model with its price per minute, the voice with a Preview button, the speed
+and the style. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
+models, prices and voices. Failure messages name the provider
+(`SpeechFailure.message`). The proof is `--unit --only speech_playback`, which
+runs both providers against loopback fakes.
+
 ## Build & run
 
 ```bash
@@ -432,7 +463,7 @@ The deterministic checks are `--unit --only cloud_sync` and
 `--unit --only cloud_sync_bridge`; the actual Atika HTTP fixture is a separate
 synthetic integration check documented in that proof file.
 
-- `settings.json` — `UserSettings` (hotkeys, TTS voice/speed/instructions, agent model, …).
+- `settings.json` — `UserSettings` (hotkeys, read-aloud provider, voices, model, speed and instructions, agent model, …).
 - `annotations.json` — versioned annotation marks and text drafts for crash recovery.
 - `pending-audio/` — every recording until its words are delivered (`PendingAudioStore`).
 - `dictations.json` — dictation history (`[HistoryEntry]`, JSON), written by
