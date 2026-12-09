@@ -1,20 +1,5 @@
 import Cocoa
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Agents tab — every agent talking to you, in one place
-//  (panel redesign, ticket #15; spec: design/panel-redesign.html)
-//
-//  Root: a minimal latest-first list — a new-Assistant action, durable local
-//  Assistant sessions wearing the VoiceFlow waveform mark, then every
-//  connected/ghost MCP session with a plain muted number (≡ the pill picker
-//  ⌃⌥1–6). Empty Assistant drafts are hidden. Unread rows read bright.
-//  Clicking a row pushes its flat thread over the list: no cards, no
-//  timestamps, no repeated names. The composer attaches to an unanswered
-//  ask; answers attach beneath (↳); otherwise one composer at the bottom.
-//  The pill's ⌃⌥ flow stays the primary notification surface — this tab is
-//  the browsable archive of the same per-session stacks.
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
 enum AgentSessionKind: Equatable {
     case assistant
     case mcp
@@ -241,12 +226,7 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     /// lifecycle instead of being forced through MCP push semantics.
     var onNewAssistant: (() -> Void)?
     var onOpenAssistantSession: ((String) -> Void)?
-    /// Preferred Agents content height. ChatPanel adds its shared chrome and
-    /// clamps the whole panel to its 520pt maximum.
-    var onPreferredHeightChanged: ((CGFloat) -> Void)?
-    /// A concrete session row was chosen. ChatPanel/AppDelegate use this to
-    /// align visible conversation focus with overlay/picker targeting.
-    var onOpenSession: ((String) -> Void)?
+    var onThreadOpened: ((AgentsThreadID) -> Void)?
     /// Fired after every rebuild — the mode (list, thread, form…) may have
     /// changed and the panel's chrome scopes itself to what is showing.
     var onModeChanged: (() -> Void)?
@@ -266,7 +246,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
 
     private enum Mode: Equatable {
         case destination(AgentsDestination)
-        case search
         case thread(AgentsThreadID)
         case job(String)
         case automationCreate
@@ -313,7 +292,7 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         case memory = "Memory & Skills"
         case settings = "Settings"
     }
-    private var mode: Mode = .destination(.now)
+    private var mode: Mode = .destination(.assistants)
     /// Everything a read surface (destination, thread, search) renders from.
     /// refresh() is called from ~20 sites, often several times per event,
     /// and every call used to tear down and rebuild the whole hierarchy.
@@ -324,14 +303,11 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         let jobs: [AgentJobRow]
         let assistants: [AgentAssistantRow]
         let system: [AgentSystemAgentRow]
-        let threadFilter: AgentsThreadFilter
-        let searchQuery: String
         let streamingThreads: [String]
         let sourceReviewOnly: Bool?
     }
     private var lastRefreshInputs: RefreshInputs?
-    private var currentDestination: AgentsDestination = .now
-    private var threadFilter: AgentsThreadFilter = .open
+    private var currentDestination: AgentsDestination = .assistants
 
     var openSessionId: String? {
         if case .thread(let id) = mode, id.source == .mcp,
@@ -357,15 +333,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     /// scrolling content — the way a session bar stays put.
     private var composerHost: NSView!
     private var composerHostHeight: NSLayoutConstraint!
-    /// The open thread's header (‹ title · state · ✓ 🔊 🗑) lives here,
-    /// fixed above the scrolling messages, matching the pinned bar below.
-    private var headerHost: NSView!
-    private var headerHostHeight: NSLayoutConstraint!
-    private var navigationBar: NSView!
-    private var workspaceNavigation = false
-    private var navigationHeight: NSLayoutConstraint!
-    private var contentTop: NSLayoutConstraint!
-    private var workspaceCombinedSetup = false
     var onWorkspaceOriginBack: (() -> Void)?
     private var workspaceExternalOrigin: AgentsObjectID?
 
@@ -381,13 +348,11 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             currentDestination = .automations
             mode = .automationEdit(id)
         case .thread(let id):
-            currentDestination = .threads
             mode = .thread(id)
         }
         rebuild()
     }
 
-    private var workspaceRoutes: [String: Mode] = [:]
     private enum WorkspaceDraftValue: Equatable {
         case text(String), choice(String), checked(Bool)
     }
@@ -575,65 +540,17 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     }
 
 
-    var workspaceDestination: WorkspaceDestination {
-        switch mode {
-        case .assistantWorkspace, .assistantCreate, .systemAgent: return .assistants
-        case .job, .automationCreate, .automationEdit: return .automations
-        case .thread: return currentDestination == .now ? .now : .threads
-        default:
-            switch currentDestination {
-            case .now: return .now
-            case .threads: return .threads
-            case .assistants: return .assistants
-            case .automations: return .automations
-            }
-        }
-    }
-
-    var workspaceAttentionCount: Int { nowSnapshot().attentionCount }
-
-    func useWorkspaceNavigation() {
-        workspaceNavigation = true
-        navigationBar.isHidden = true
-        // Remove the old strip's fixed-height children before collapsing its
-        // container; hidden NSViews still participate in Auto Layout.
-        navigationBar.subviews.forEach { $0.removeFromSuperview() }
-        navigationHeight.constant = 0
-        contentTop.constant = 0
-        rebuild()
-    }
-
-    /// Sidebar hops retain the selected object in each workspace section.
-    func showWorkspaceRoot(_ destination: AgentsDestination) {
+    func showRoot(_ destination: AgentsDestination) {
         workspaceExternalOrigin = nil
-        let previous = workspaceDestination.rawValue
-        workspaceRoutes[previous] = mode
         stashComposerDraft()
-        workspaceCombinedSetup = false
         currentDestination = destination
-        let key: String
-        switch destination {
-        case .now: key = "now"
-        case .threads: key = "threads"
-        case .assistants: key = "assistants"
-        case .automations: key = "automations"
-        }
-        // Reselecting the active section returns to its root; returning from
-        // another section restores its current detail.
-        mode = previous == key ? .destination(destination)
-            : workspaceRoutes[key] ?? .destination(destination)
+        mode = .destination(destination)
         pushedOrigin = nil
         inlineError = nil
         threadInlineError = nil
         rebuild()
     }
 
-    private var navigationButtons: [AgentsDestination: NSButton] = [:]
-    private var navigationBadges: [AgentsDestination: NSTextField] = [:]
-    private var navigationUnderlines: [AgentsDestination: NSView] = [:]
-    private var searchButton: NSButton!
-    private var searchField: NSTextField?
-    private var searchQuery = ""
     private var automationSearchField: NSTextField?
     private var automationSearchQuery = ""
     private var automationFilter: AutomationFilter = .all
@@ -670,8 +587,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     private var assistantSources: SourceSelectionView?
     private var automationSources: SourceSelectionView?
     private var assistantDeleteConfirmationSlug: String?
-    private var threadDeleteConfirmationID: AgentsThreadID?
-    private var threadCompleteConfirmationID: AgentsThreadID?
     private var threadDrafts: [AgentsThreadID: String] = [:]
     /// Attached image paths, kept per thread across rebuilds like the draft.
     private var threadAttachments: [AgentsThreadID: [String]] = [:]
@@ -696,48 +611,57 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     private var threadRowCacheThread: AgentsThreadID?
 
     private final class ThreadMessageRow: NSView {
-        let role = NSTextField(labelWithString: "")
         let body = NSTextField(wrappingLabelWithString: "")
-        let dividerHeight: NSLayoutConstraint
-        var contentKey = ""
+        private let bubble = NSView()
+        private var contentKey = ""
+        private var userLayout: [NSLayoutConstraint] = []
+        private var flatLayout: [NSLayoutConstraint] = []
 
         init() {
-            let divider = NSView()
-            dividerHeight = divider.heightAnchor.constraint(equalToConstant: 1)
             super.init(frame: .zero)
-            role.font = .systemFont(ofSize: 9.5, weight: .semibold)
-            body.font = .systemFont(ofSize: 12.5)
+            body.font = .systemFont(ofSize: 13)
             body.maximumNumberOfLines = 0
             body.isSelectable = true
-            divider.wantsLayer = true
-            divider.layer?.backgroundColor = Theme.border.cgColor
-            for view in [role, body, divider] {
+            body.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            bubble.wantsLayer = true
+            bubble.layer?.cornerRadius = 10
+            bubble.layer?.borderWidth = 1
+            for view in [bubble, body] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 addSubview(view)
             }
             NSLayoutConstraint.activate([
-                role.topAnchor.constraint(equalTo: topAnchor, constant: 9),
-                role.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-                body.topAnchor.constraint(equalTo: role.bottomAnchor, constant: 4),
-                body.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-                body.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-                body.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
-                divider.leadingAnchor.constraint(equalTo: leadingAnchor),
-                divider.trailingAnchor.constraint(equalTo: trailingAnchor),
-                divider.bottomAnchor.constraint(equalTo: bottomAnchor),
-                dividerHeight,
+                bubble.topAnchor.constraint(equalTo: topAnchor),
+                bubble.bottomAnchor.constraint(equalTo: bottomAnchor),
+                body.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 8),
+                body.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -8),
+                body.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 12),
+                body.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -12),
             ])
+            userLayout = [
+                bubble.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+                bubble.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 56),
+            ]
+            flatLayout = [
+                bubble.leadingAnchor.constraint(equalTo: leadingAnchor, constant: -10),
+                bubble.trailingAnchor.constraint(equalTo: trailingAnchor, constant: 10),
+            ]
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-        func apply(roleText: String, roleColor: NSColor, bodyText: String, bodyColor: NSColor, key: String) {
+        func apply(role: AgentThreadMessageRole, text: String) {
+            let key = "\(role)\u{1}\(text)"
             guard key != contentKey else { return }
             contentKey = key
-            role.stringValue = roleText
-            role.textColor = roleColor
-            body.stringValue = bodyText
-            body.textColor = bodyColor
+            body.stringValue = text
+            let user = role == .user
+            NSLayoutConstraint.deactivate(user ? flatLayout : userLayout)
+            NSLayoutConstraint.activate(user ? userLayout : flatLayout)
+            bubble.layer?.backgroundColor = user ? Theme.card.cgColor : NSColor.clear.cgColor
+            bubble.layer?.borderColor = user ? Theme.border.cgColor : NSColor.clear.cgColor
+            body.font = .systemFont(ofSize: role == .note ? 11.5 : 13)
+            body.textColor = role == .note ? Theme.text3 : Theme.text
         }
     }
     /// Live turn state for the open assistant thread — updated in place
@@ -795,29 +719,13 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             self?.refreshHoverStatesForPointer()
         }
 
-        navigationBar = buildNavigationBar()
         composerHost = NSView()
         composerHost.translatesAutoresizingMaskIntoConstraints = false
-        headerHost = NSView()
-        headerHost.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(navigationBar)
-        addSubview(headerHost)
         addSubview(scrollView)
         addSubview(composerHost)
-        navigationHeight = navigationBar.heightAnchor.constraint(equalToConstant: 36)
-        contentTop = headerHost.topAnchor.constraint(equalTo: navigationBar.bottomAnchor, constant: 2)
-        headerHostHeight = headerHost.heightAnchor.constraint(equalToConstant: 0)
         composerHostHeight = composerHost.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
-            navigationBar.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            navigationBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            navigationBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            navigationHeight,
-            contentTop,
-            headerHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            headerHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            headerHostHeight,
-            scrollView.topAnchor.constraint(equalTo: headerHost.bottomAnchor),
+            scrollView.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             scrollView.bottomAnchor.constraint(equalTo: composerHost.topAnchor, constant: -8),
@@ -850,182 +758,17 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         composerHostHeight.isActive = true
     }
 
-    private func installThreadHeader(_ header: NSView) {
-        headerHost.subviews.forEach { $0.removeFromSuperview() }
-        header.translatesAutoresizingMaskIntoConstraints = false
-        headerHost.addSubview(header)
-        headerHostHeight.isActive = false
-        NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: headerHost.topAnchor),
-            header.bottomAnchor.constraint(equalTo: headerHost.bottomAnchor),
-            header.leadingAnchor.constraint(equalTo: headerHost.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: headerHost.trailingAnchor),
-        ])
-    }
-
-    private func clearHeaderHost() {
-        headerHost.subviews.forEach { $0.removeFromSuperview() }
-        headerHostHeight.isActive = true
-    }
-
-    private func buildNavigationBar() -> NSView {
-        let bar = NSView()
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        // The mock spreads the destinations evenly across the full width;
-        // .fill dumped all the slack into one gap.
-        stack.distribution = .equalCentering
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        bar.addSubview(stack)
-
-        for destination in AgentsDestination.navigation {
-            let item = NSView()
-            let button = NSButton(
-                title: destination.label, target: self,
-                action: #selector(destinationTapped(_:)))
-            button.isBordered = false
-            button.font = .systemFont(ofSize: 13, weight: .medium)
-            button.identifier = NSUserInterfaceItemIdentifier(destination.rawValue)
-            button.setAccessibilityLabel("Open \(destination.label)")
-            navigationButtons[destination] = button
-
-            let badge = NSTextField(labelWithString: "")
-            badge.font = .systemFont(ofSize: 10.5, weight: .semibold)
-            badge.textColor = Theme.accent
-            badge.alignment = .center
-            badge.wantsLayer = true
-            badge.layer?.backgroundColor = Theme.cardHover.cgColor
-            badge.layer?.cornerRadius = 7
-            badge.isHidden = true
-            navigationBadges[destination] = badge
-
-            let underline = NSView()
-            underline.wantsLayer = true
-            underline.layer?.backgroundColor = Theme.accent.cgColor
-            underline.layer?.cornerRadius = 1
-            underline.isHidden = true
-            navigationUnderlines[destination] = underline
-
-            // The visible label is small; the hit target must not be. An
-            // invisible overlay button spans the whole 44pt item, so the
-            // label, badge, underline, and surrounding air all take the tap.
-            let hitArea = NSButton(title: "", target: self,
-                                   action: #selector(destinationTapped(_:)))
-            hitArea.isBordered = false
-            hitArea.isTransparent = true
-            hitArea.identifier = NSUserInterfaceItemIdentifier(destination.rawValue)
-            hitArea.setAccessibilityElement(false)
-            for subview in [button, badge, underline, hitArea] {
-                subview.translatesAutoresizingMaskIntoConstraints = false
-                item.addSubview(subview)
-            }
-            NSLayoutConstraint.activate([
-                item.heightAnchor.constraint(equalToConstant: 44),
-                button.leadingAnchor.constraint(equalTo: item.leadingAnchor),
-                button.centerYAnchor.constraint(equalTo: item.centerYAnchor, constant: -3),
-                badge.leadingAnchor.constraint(equalTo: button.trailingAnchor, constant: 3),
-                badge.trailingAnchor.constraint(equalTo: item.trailingAnchor),
-                badge.centerYAnchor.constraint(equalTo: button.centerYAnchor),
-                badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 18),
-                badge.heightAnchor.constraint(equalToConstant: 15),
-                underline.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-                underline.trailingAnchor.constraint(equalTo: button.trailingAnchor),
-                underline.heightAnchor.constraint(equalToConstant: 2),
-                underline.bottomAnchor.constraint(equalTo: item.bottomAnchor, constant: -4),
-                hitArea.leadingAnchor.constraint(equalTo: item.leadingAnchor, constant: -6),
-                hitArea.trailingAnchor.constraint(equalTo: item.trailingAnchor, constant: 6),
-                hitArea.topAnchor.constraint(equalTo: item.topAnchor),
-                hitArea.bottomAnchor.constraint(equalTo: item.bottomAnchor),
-            ])
-            stack.addArrangedSubview(item)
-        }
-
-        searchButton = NSButton(
-            image: NSImage(systemSymbolName: "magnifyingglass",
-                           accessibilityDescription: "Search agents") ?? NSImage(),
-            target: self, action: #selector(searchTapped))
-        searchButton.isBordered = false
-        searchButton.contentTintColor = Theme.text3
-        searchButton.toolTip = "Search assistants, automations, and threads"
-        searchButton.setAccessibilityLabel("Search agents")
-        searchButton.translatesAutoresizingMaskIntoConstraints = false
-        searchButton.widthAnchor.constraint(equalToConstant: 40).isActive = true
-        searchButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        stack.addArrangedSubview(searchButton)
-
-        let line = NSView()
-        line.wantsLayer = true
-        line.layer?.backgroundColor = Theme.border.cgColor
-        line.translatesAutoresizingMaskIntoConstraints = false
-        bar.addSubview(line)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 2),
-            stack.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -2),
-            stack.topAnchor.constraint(equalTo: bar.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: line.topAnchor, constant: -6),
-            line.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
-            line.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
-            line.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
-            line.heightAnchor.constraint(equalToConstant: 1),
-        ])
-        return bar
-    }
-
     // ── Public surface ──────────────────────────────────
-
-    func showList() {
-        currentDestination = .now
-        mode = .destination(.now)
-        rebuild()
-    }
-
-    @discardableResult
-    func handleMissionControlCommand(_ key: String) -> Bool {
-        if let index = Int(key), (1...AgentsDestination.navigation.count).contains(index) {
-            let destination = AgentsDestination.navigation[index - 1]
-            workspaceCombinedSetup = destination == .assistants
-            currentDestination = destination
-            mode = .destination(destination)
-            pushedOrigin = nil
-            threadInlineError = nil
-            inlineError = nil
-            rebuild()
-            return true
-        }
-        if key.lowercased() == "k" {
-            if case .search = mode {
-                searchField?.window?.makeFirstResponder(searchField)
-            } else {
-                mode = .search
-                rebuild()
-            }
-            return true
-        }
-        if key == "[" {
-            return handleMissionControlEscape()
-        }
-        return false
-    }
 
     /// Search/detail consumes Escape before the panel's ordinary dismissal.
     /// Root destinations deliberately return false so the global safety path
     /// can close the panel exactly as before.
     @discardableResult
     func handleMissionControlEscape() -> Bool {
-        if threadDeleteConfirmationID != nil || threadCompleteConfirmationID != nil {
-            threadDeleteConfirmationID = nil
-            threadCompleteConfirmationID = nil
-            threadInlineError = nil
-            rebuild()
-            return true
-        }
         switch mode {
         case .destination:
             return false
-        case .search, .thread, .job, .automationCreate, .automationEdit,
+        case .thread, .job, .automationCreate, .automationEdit,
              .assistantWorkspace, .assistantCreate, .systemAgent:
             backTapped()
             return true
@@ -1035,7 +778,7 @@ final class AgentsView: NSView, NSTextFieldDelegate {
 #if VOICE_FLOW_QA
     func qaNavigate(destination: String, automationAction: String?, jobID: String?,
                     threadSource: String?, threadID: String?,
-                    threadFilter: String?, systemAgent: String? = nil) -> Bool {
+                    systemAgent: String? = nil) -> Bool {
         if destination == "assistants", let systemAgent {
             currentDestination = .assistants
             mode = .systemAgent(systemAgent)
@@ -1058,21 +801,9 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             rebuild()
             return true
         }
-        if destination == "threads" {
-            currentDestination = .threads
-            if let threadFilter,
-               let index = AgentsThreadFilter.allCases.firstIndex(where: {
-                   $0.label.lowercased() == threadFilter.lowercased()
-               }) {
-                self.threadFilter = AgentsThreadFilter(rawValue: index) ?? .open
-            }
-            if let threadID, let rawSource = threadSource,
-               let source = AgentsThreadSource(rawValue: rawSource) {
-                openThread(AgentsThreadID(source: source, value: threadID))
-            } else {
-                mode = .destination(.threads)
-                rebuild()
-            }
+        if let threadID, let rawSource = threadSource,
+           let source = AgentsThreadSource(rawValue: rawSource) {
+            openThread(AgentsThreadID(source: source, value: threadID))
             return true
         }
         guard let target = AgentsDestination(rawValue: destination) else { return false }
@@ -1134,9 +865,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
 
     func qaThreadUIAction(_ action: String) -> Bool {
         switch action {
-        case "lifecycle_tapped": threadLifecycleTapped(); return true
-        case "confirm_complete": confirmCompleteThreadTapped(); return true
-        case "cancel_complete": cancelCompleteThreadTapped(); return true
         case "attach_probe":
             // Open the real picker, record its level against the panel's, close it.
             pickAttachments()
@@ -1172,8 +900,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     var qaNavigationState: [String: Any] {
         var state: [String: Any] = [
             "destination": currentDestination.rawValue,
-            "thread_filter": threadFilter.label.lowercased(),
-            "complete_confirmation_pending": threadCompleteConfirmationID != nil,
         ]
         switch mode {
         case .thread(let id):
@@ -1181,7 +907,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             state["thread_source"] = id.source.rawValue
             state["thread_id"] = id.value
             state["draft"] = composerField?.text ?? threadDrafts[id] ?? ""
-        case .search: state["mode"] = "search"
         case .destination: state["mode"] = "destination"
         case .job: state["mode"] = "automation_detail"
         case .automationCreate: state["mode"] = "automation_create"
@@ -1196,24 +921,19 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     }
 #endif
 
-    func openThread(_ sessionId: String) {
-        openThread(AgentsThreadID(source: .mcp, value: sessionId))
-    }
-
     func openThread(_ id: AgentsThreadID) {
         if case .thread = mode {} else { pushedOrigin = mode }
-        currentDestination = .threads
         if id.source == .assistant { _ = dataSource?.activateThread(id) }
         mode = .thread(id)
         threadInlineError = nil
         rebuild()
+        onThreadOpened?(id)
         // Selection is navigation, not consumption. Flip seen only after the
         // exact typed detail has actually attached to a visible window.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.window?.isVisible == true,
                   case .thread(let visible) = self.mode, visible == id else { return }
             self.dataSource?.markThreadSeen(id)
-            self.styleNavigation()
         }
     }
 
@@ -1261,7 +981,7 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         }
         let readSurface: Bool = {
             switch mode {
-            case .destination, .thread, .search: return true
+            case .destination, .thread: return true
             default: return false
             }
         }()
@@ -1271,8 +991,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             jobs: dataSource?.agentJobRows() ?? [],
             assistants: dataSource?.agentAssistantRows() ?? [],
             system: dataSource?.agentSystemAgentRows() ?? [],
-            threadFilter: threadFilter,
-            searchQuery: searchQuery,
             streamingThreads: assistantThreadStreams.keys.sorted(),
             sourceReviewOnly: openThreadID.flatMap { dataSource?.agentThreadDetail(for: $0)?.sourceReviewOnly })
         if readSurface, inputs == lastRefreshInputs {
@@ -1522,7 +1240,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             composerField = nil
             composerThreadID = nil
         }
-        clearHeaderHost()
         automationSearchField = nil
         automationNameField = nil
         automationInstructionsView = nil
@@ -1548,7 +1265,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         systemAgentInstructionsView = nil
         switch mode {
         case .destination(let destination): buildDestination(destination)
-        case .search: buildSearch()
         case .thread(let sid):
 #if VOICE_FLOW_QA
             let started = Date()
@@ -1584,17 +1300,7 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         renderedInlineFormError = inlineFormErrorView == nil ? nil : inlineError
         revealInlineFormError = false
         renderedWorkspaceMode = mode
-        styleNavigation()
         onModeChanged?()
-        // Content-fit height, the way the mocks are framed: every screen
-        // measures its real content and the panel ends just after the last
-        // card, clamped by the panel's own floor/ceiling.
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.contentStack.layoutSubtreeIfNeeded()
-            self.onPreferredHeightChanged?(self.contentStack.frame.height)
-        }
-
         DispatchQueue.main.async { [weak self] in self?.refreshHoverStatesForPointer() }
     }
 
@@ -1619,55 +1325,11 @@ final class AgentsView: NSView, NSTextFieldDelegate {
     private func buildDestination(_ destination: AgentsDestination) {
         currentDestination = destination
         switch destination {
-        case .now: buildNow()
         case .assistants: buildSetup()
         case .automations:
-            if workspaceNavigation {
-                var top = contentStack.topAnchor
-                placeAutomations(below: &top)
-                finishContent(top)
-            } else { buildSetup() }
-        case .threads: buildThreads()
-        }
-    }
-
-    private func styleNavigation() {
-        let threadAttention = AgentsThreadProjection.attentionCount(threadProjectionInputs())
-        let attention = nowSnapshot().attentionCount
-        for destination in AgentsDestination.navigation {
-            guard let button = navigationButtons[destination] else { continue }
-            let count: Int
-            switch destination {
-            case .now: count = attention
-            case .threads: count = threadAttention
-            case .assistants, .automations: count = 0
-            }
-            let selected = destination == currentDestination.navigationItem
-            button.attributedTitle = NSAttributedString(
-                string: destination.label, attributes: [
-                    .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .medium),
-                    .foregroundColor: selected ? Theme.text : Theme.text3,
-                ])
-            navigationBadges[destination]?.stringValue = " \(count) "
-            navigationBadges[destination]?.isHidden = count == 0
-            navigationUnderlines[destination]?.isHidden = !selected
-        }
-        searchButton.contentTintColor = {
-            if case .search = mode { return Theme.accent }
-            return Theme.text3
-        }()
-    }
-
-    private func threadProjectionInputs() -> [AgentsThreadProjectionInput] {
-        (dataSource?.agentSessionRows() ?? []).map { row in
-            AgentsThreadProjectionInput(
-                id: AgentsThreadID(
-                    source: row.kind == .assistant ? .assistant : .mcp,
-                    value: row.id),
-                title: row.name, owner: row.owner, preview: row.preview,
-                updatedAt: row.updatedAt, unread: row.unread,
-                pendingAsk: row.pendingAsk, live: row.live,
-                archived: row.archived, running: row.running)
+            var top = contentStack.topAnchor
+            placeAutomations(below: &top)
+            finishContent(top)
         }
     }
 
@@ -1679,37 +1341,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
                 updatedAt: row.updatedAt, state: state,
                 isEnabled: row.isEnabled)
         }
-    }
-
-    private func nowSnapshot() -> AgentsNowSnapshot {
-        AgentsNowProjection.snapshot(
-            threads: threadProjectionInputs(), automations: automationProjectionInputs())
-    }
-
-    private func buildNow() {
-        var top = contentStack.topAnchor
-        let snapshot = nowSnapshot()
-        if snapshot.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: "All clear\nNothing needs you, nothing is unread, and no agent is running.")
-            empty.font = .systemFont(ofSize: 12.5, weight: .medium)
-            empty.textColor = Theme.text2
-            empty.alignment = .center
-            place(empty, below: &top, gap: 34)
-        } else {
-            if !snapshot.needsYou.isEmpty {
-                place(sectionHeader("NEEDS YOU", count: snapshot.needsYou.count), below: &top, gap: 8)
-                for item in snapshot.needsYou { place(makeNowRow(item), below: &top, gap: 6) }
-            }
-            if !snapshot.running.isEmpty {
-                place(sectionHeader("RUNNING NOW", count: snapshot.running.count), below: &top, gap: 14)
-                for item in snapshot.running { place(makeNowRow(item), below: &top, gap: 6) }
-            }
-            if !snapshot.unread.isEmpty {
-                place(sectionHeader("UNREAD", count: snapshot.unread.count), below: &top, gap: 14)
-                for item in snapshot.unread { place(makeNowRow(item), below: &top, gap: 6) }
-            }
-        }
-        finishContent(top)
     }
 
     /// Setup = assistants, the three system agents, and automations on one
@@ -1766,7 +1397,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
                 place(view, below: &top, gap: 6)
             }
         }
-        if !workspaceNavigation || workspaceCombinedSetup { placeAutomations(below: &top) }
         finishContent(top)
     }
 
@@ -2796,143 +2426,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         automationDailyTimeField?.isEnabled = trigger == AgentJobTriggerKind.daily.rawValue
     }
 
-    private func buildThreads() {
-        var top = contentStack.topAnchor
-        let tools = NSView()
-        let filter = makeFilterStrip(
-            labels: AgentsThreadFilter.allCases.map(\.label),
-            selected: threadFilter.rawValue,
-            action: #selector(threadFilterChanged(_:)))
-        filter.setAccessibilityLabel("Filter threads")
-        let create = NSButton(title: "+", target: self,
-                              action: #selector(newThreadTapped))
-        create.bezelStyle = .rounded
-        create.controlSize = .small
-        create.setAccessibilityLabel("New conversation")
-        for view in [filter, create] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            tools.addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            filter.leadingAnchor.constraint(equalTo: tools.leadingAnchor),
-            filter.topAnchor.constraint(equalTo: tools.topAnchor),
-            filter.bottomAnchor.constraint(equalTo: tools.bottomAnchor),
-            create.leadingAnchor.constraint(equalTo: filter.trailingAnchor, constant: 7),
-            create.trailingAnchor.constraint(equalTo: tools.trailingAnchor),
-            create.centerYAnchor.constraint(equalTo: filter.centerYAnchor),
-            create.widthAnchor.constraint(equalToConstant: 32),
-        ])
-        place(tools, below: &top, gap: 7)
-
-        let rows = dataSource?.agentSessionRows() ?? []
-        let sections = AgentsThreadProjection.sections(
-            threadProjectionInputs(), for: threadFilter)
-        for section in sections {
-            let ids = Set(section.rows.map(\.id))
-            let members = rows.filter { row in
-                ids.contains(AgentsThreadID(
-                    source: row.kind == .assistant ? .assistant : .mcp,
-                    value: row.id))
-            }.sorted { lhs, rhs in
-                let lhsID = AgentsThreadID(
-                    source: lhs.kind == .assistant ? .assistant : .mcp, value: lhs.id)
-                let rhsID = AgentsThreadID(
-                    source: rhs.kind == .assistant ? .assistant : .mcp, value: rhs.id)
-                return (section.rows.firstIndex { $0.id == lhsID } ?? .max)
-                    < (section.rows.firstIndex { $0.id == rhsID } ?? .max)
-            }
-            guard !members.isEmpty else { continue }
-            place(sectionHeader(section.group.label.uppercased(), count: members.count),
-                  below: &top, gap: 12)
-            for row in members {
-                let id = AgentsThreadID(
-                    source: row.kind == .assistant ? .assistant : .mcp,
-                    value: row.id)
-                let parts = (row.owner == row.name ? [] : [row.owner])
-                    + [threadEvidence(row), row.preview]
-                let view = makeRow(
-                    leading: leadingIcon(for: row), name: row.name,
-                    unread: row.unread || row.pendingAsk,
-                    preview: parts.filter { !$0.isEmpty }.joined(separator: " · "),
-                    time: row.updatedAt == .distantPast
-                        ? row.time : Self.relativeTime(row.updatedAt),
-                    action: row.pendingAsk && !row.archived ? "Reply" : nil)
-                view.rowAction = .thread(id)
-                place(view, below: &top, gap: 6)
-            }
-        }
-        if sections.isEmpty {
-            let copy: String
-            switch threadFilter {
-            case .open: copy = "No open threads\nStart a conversation"
-            case .needs: copy = "Nothing needs you"
-            case .unread: copy = "You're caught up"
-            case .live: copy = "Nothing live"
-            case .done: copy = "No completed threads"
-            }
-            let empty = NSTextField(wrappingLabelWithString: copy)
-            empty.font = .systemFont(ofSize: 12.5, weight: .medium)
-            empty.textColor = Theme.text3
-            empty.alignment = .center
-            place(empty, below: &top, gap: 28)
-        }
-        finishContent(top)
-    }
-
-    private func threadEvidence(_ row: AgentSessionRow) -> String {
-        if row.archived { return "completed" }
-        if row.pendingAsk { return "needs your reply" }
-        if row.unread { return "unread" }
-        if row.live { return row.kind == .assistant ? "working" : "live" }
-        if row.ghost { return "ended" }
-        return "recent"
-    }
-
-    private func makeNowRow(_ item: AgentsNowItem) -> AgentListRowView {
-        let leading: NSView
-        switch item.objectID {
-        case .thread(let id):
-            if let row = dataSource?.agentSessionRows().first(where: {
-                $0.id == id.value
-                    && ($0.kind == .assistant) == (id.source == .assistant)
-            }) {
-                leading = leadingIcon(for: row)
-            } else {
-                leading = circled(symbolIcon("text.bubble", description: "thread",
-                                             pointSize: 12))
-            }
-        case .automation(let id):
-            let state = dataSource?.agentJobRows().first(where: { $0.id == id })?.state ?? .failed
-            leading = jobStateIcon(state)
-        case .assistant:
-            leading = circled(WaveformIconView())
-        }
-        // A session's label doubles as its owner — repeating it reads as
-        // "tickets — VF53 · tickets — VF53".
-        var parts = item.owner == item.title ? [item.summary]
-            : [item.owner, item.summary]
-        parts.append(Self.relativeTime(item.updatedAt))
-        let verb: String?
-        switch item.kind {
-        case .pendingAsk: verb = "Reply"
-        case .blockedAutomation, .failedAutomation: verb = "Review"
-        case .runningAutomation, .runningThread: verb = nil
-        case .unreadThread: verb = "Read"
-        }
-        var progress: Double?
-        if case .automation(let jobID) = item.objectID, item.kind == .runningAutomation,
-           let job = dataSource?.agentJobRows().first(where: { $0.id == jobID }) {
-            progress = jobProgress(job)
-        }
-        let view = makeRow(
-            leading: leading, name: item.title,
-            unread: item.needsAttention || item.kind == .unreadThread,
-            preview: parts.filter { !$0.isEmpty }.joined(separator: " · "),
-            time: "", action: verb, progress: progress)
-        view.rowAction = .object(item.objectID)
-        return view
-    }
-
     private func sectionHeader(_ title: String, count: Int?) -> NSView {
         let value = count.map { "\(title)  \($0)" } ?? title
         let text = NSTextField(labelWithString: value)
@@ -2990,111 +2483,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         let bottom = top.constraint(equalTo: contentStack.bottomAnchor, constant: -12)
         bottom.priority = .defaultLow
         bottom.isActive = true
-    }
-
-    private func buildSearch() {
-        var top = contentStack.topAnchor
-        let field = NSTextField()
-        field.placeholderString = "Search assistants, automations, and threads"
-        field.stringValue = searchQuery
-        applyPaddedCell(field, fontSize: 12.5)
-        field.wantsLayer = true
-        field.layer?.backgroundColor = NSColor(r: 255, g: 245, b: 230, a: 10).cgColor
-        field.layer?.cornerRadius = 8
-        field.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        field.delegate = self
-        field.setAccessibilityLabel("Search assistants, automations, and threads")
-        searchField = field
-        place(field, below: &top, gap: 8)
-
-        let documents = searchDocuments()
-        if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let hint = emptyLabel("Type to search every Agents destination")
-            place(hint, below: &top, gap: 24)
-        } else {
-            let results = AgentsSearchIndex.search(searchQuery, in: documents)
-            if results.isEmpty {
-                place(emptyLabel("No results for “\(searchQuery)”"), below: &top, gap: 24)
-            } else {
-                for result in results {
-                    let icon: NSView
-                    switch result.objectID {
-                    case .assistant: icon = WaveformIconView()
-                    case .automation: icon = symbolIcon("clock.arrow.circlepath", description: "automation")
-                    case .thread(let id):
-                        if id.source == .assistant { icon = WaveformIconView() }
-                        else { icon = symbolIcon("text.bubble", description: "thread") }
-                    }
-                    let row = makeRow(
-                        leading: icon, name: result.primaryText, unread: false,
-                        preview: "\(result.destination.label) · \(result.secondaryText)", time: "")
-                    row.rowAction = .object(result.objectID)
-                    place(row, below: &top, gap: 6)
-                }
-            }
-        }
-        finishContent(top)
-        DispatchQueue.main.async { [weak self, weak field] in
-            guard let self, let field, case .search = self.mode else { return }
-            self.window?.makeFirstResponder(field)
-            field.currentEditor()?.selectedRange = NSRange(location: field.stringValue.count, length: 0)
-        }
-    }
-
-    private func searchDocuments() -> [AgentsSearchDocument] {
-        var documents: [AgentsSearchDocument] = []
-        for assistant in dataSource?.agentAssistantRows() ?? [] {
-            documents.append(AgentsSearchDocument(
-                objectID: .assistant(slug: assistant.slug), primaryText: assistant.name,
-                secondaryText: assistant.description, indexText: assistant.description,
-                updatedAt: assistant.updatedAt ?? .distantPast))
-        }
-        for job in dataSource?.agentJobRows() ?? [] {
-            documents.append(AgentsSearchDocument(
-                objectID: .automation(jobID: job.id), primaryText: job.name,
-                secondaryText: job.assistantName, indexText: job.prompt,
-                updatedAt: job.updatedAt))
-        }
-        for row in dataSource?.agentSessionRows() ?? [] {
-            let id = AgentsThreadID(
-                source: row.kind == .assistant ? .assistant : .mcp,
-                value: row.id)
-            let messageText = dataSource?.agentThreadDetail(for: id)?.messages
-                .map { [$0.text, $0.hint].compactMap { $0 }.joined(separator: " ") }
-                .joined(separator: " ") ?? ""
-            documents.append(AgentsSearchDocument(
-                objectID: .thread(id),
-                primaryText: row.name, secondaryText: row.owner,
-                indexText: "\(row.preview) \(messageText)", updatedAt: row.updatedAt))
-        }
-        return documents
-    }
-
-    /// The leading slot carries the session's state (design/agent-row-icons
-    /// option A): connected = ⌃⌥ number in an amber ring, ghost = bare
-    /// muted number, completed = quiet outlined check. No text suffixes.
-    private func leadingIcon(for row: AgentSessionRow) -> NSView {
-        if row.kind == .assistant {
-            if let number = row.number { return RingNumberView(number: number, side: 24) }
-            return circled(WaveformIconView())
-        }
-        if row.pendingAsk {
-            let ask = symbolIcon("questionmark.bubble", description: "waiting question",
-                                 pointSize: 12)
-            (ask as? NSImageView)?.contentTintColor = Theme.accent
-            return circled(ask)
-        }
-        guard let number = row.number else {
-            return circled(symbolIcon("checkmark.circle", description: "completed",
-                                      pointSize: 12))
-        }
-        if row.ghost {
-            let label = NSTextField(labelWithString: "\(number)")
-            label.font = .systemFont(ofSize: 13, weight: .semibold)
-            label.textColor = Theme.text3
-            return circled(label)
-        }
-        return RingNumberView(number: number, side: 24)
     }
 
     private func makeRow(leading: NSView, name: String, unread: Bool,
@@ -3238,10 +2626,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             rebuild()
         case .assistant(let id):
             openThread(AgentsThreadID(source: .assistant, value: id))
-        case .mcp(let id):
-            openThread(AgentsThreadID(source: .mcp, value: id))
-        case .thread(let id):
-            openThread(id)
         case .job(let id):
             currentDestination = .automations
             mode = .job(id)
@@ -3257,25 +2641,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             inlineError = nil
             systemAgentTestResult = nil
             rebuild()
-        case .object(let objectID):
-            open(objectID)
-        }
-    }
-
-    private func open(_ objectID: AgentsObjectID) {
-        pushedOrigin = mode
-        switch objectID {
-        case .assistant(let slug):
-            currentDestination = .assistants
-            mode = .assistantWorkspace(slug, .overview)
-            rebuild()
-        case .automation(let id):
-            currentDestination = .automations
-            mode = .job(id)
-            rebuild()
-        case .thread(let id):
-            currentDestination = .threads
-            openThread(id)
         }
     }
 
@@ -3337,134 +2702,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         }
         var top = contentStack.topAnchor
 
-        let header = NSView()
-        let back = NSButton(title: "‹", target: self, action: #selector(backTapped))
-        back.isBordered = false
-        back.font = .systemFont(ofSize: 16, weight: .medium)
-        back.contentTintColor = Theme.text2
-        let title = NSTextField(labelWithString: detail.title)
-        title.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        title.textColor = Theme.text
-        title.lineBreakMode = .byTruncatingTail
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let state = NSTextField(labelWithString: detail.owner == detail.title
-            ? detail.state : "\(detail.owner) · \(detail.state)")
-        state.font = .systemFont(ofSize: 10.5)
-        state.textColor = detail.live ? Theme.accent : Theme.text3
-        state.lineBreakMode = .byTruncatingTail
-        state.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let labels = NSStackView(views: [title, state])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 1
-
-        let lifecycle = NSButton(
-            image: NSImage(systemSymbolName: detail.archived ? "arrow.uturn.backward.circle" : "checkmark.circle",
-                           accessibilityDescription: detail.archived ? "Reopen thread" : "Complete thread") ?? NSImage(),
-            target: self, action: #selector(threadLifecycleTapped))
-        lifecycle.isBordered = false
-        lifecycle.contentTintColor = Theme.text3
-        lifecycle.isEnabled = detail.archived || detail.canComplete
-        lifecycle.toolTip = detail.archived ? "Reopen thread" : "Complete thread"
-
-        let speak = NSButton(
-            image: NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Read thread aloud") ?? NSImage(),
-            target: self, action: #selector(speakTapped))
-        speak.isBordered = false
-        speak.contentTintColor = Theme.text3
-        speak.isHidden = !detail.canSpeak
-
-        let delete = NSButton(
-            image: NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete thread") ?? NSImage(),
-            target: self, action: #selector(deleteThreadTapped))
-        delete.isBordered = false
-        delete.contentTintColor = Theme.text3
-        delete.isEnabled = detail.canDelete
-        delete.toolTip = detail.linkedAutomationCount > 0
-            ? "Used by \(detail.linkedAutomationCount) automation\(detail.linkedAutomationCount == 1 ? "" : "s")"
-            : "Delete thread permanently"
-
-        let line = NSView()
-        line.wantsLayer = true
-        line.layer?.backgroundColor = Theme.border.cgColor
-        for view in [back, labels, lifecycle, speak, delete, line] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            header.addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            back.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 2),
-            back.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: -3),
-            labels.leadingAnchor.constraint(equalTo: back.trailingAnchor, constant: 7),
-            labels.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: -3),
-            labels.trailingAnchor.constraint(lessThanOrEqualTo: lifecycle.leadingAnchor, constant: -7),
-            lifecycle.trailingAnchor.constraint(equalTo: speak.leadingAnchor, constant: -6),
-            lifecycle.centerYAnchor.constraint(equalTo: labels.centerYAnchor),
-            speak.trailingAnchor.constraint(equalTo: delete.leadingAnchor, constant: -6),
-            speak.centerYAnchor.constraint(equalTo: labels.centerYAnchor),
-            delete.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -3),
-            delete.centerYAnchor.constraint(equalTo: labels.centerYAnchor),
-            line.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            line.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            line.bottomAnchor.constraint(equalTo: header.bottomAnchor),
-            line.heightAnchor.constraint(equalToConstant: 1),
-            header.heightAnchor.constraint(equalToConstant: 48),
-        ])
-        installThreadHeader(header)
-
-        if threadCompleteConfirmationID == id {
-            let confirmation = NSView()
-            let copy = NSTextField(labelWithString: "Completing cancels its waiting question.")
-            copy.font = .systemFont(ofSize: 11.5, weight: .medium)
-            copy.textColor = Theme.text
-            let cancel = NSButton(title: "Cancel", target: self,
-                                  action: #selector(cancelCompleteThreadTapped))
-            let confirm = NSButton(title: "Complete", target: self,
-                                   action: #selector(confirmCompleteThreadTapped))
-            confirm.contentTintColor = Theme.accent
-            for view in [copy, cancel, confirm] {
-                view.translatesAutoresizingMaskIntoConstraints = false
-                confirmation.addSubview(view)
-            }
-            NSLayoutConstraint.activate([
-                copy.leadingAnchor.constraint(equalTo: confirmation.leadingAnchor, constant: 4),
-                copy.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
-                cancel.leadingAnchor.constraint(greaterThanOrEqualTo: copy.trailingAnchor, constant: 8),
-                confirm.leadingAnchor.constraint(equalTo: cancel.trailingAnchor, constant: 6),
-                confirm.trailingAnchor.constraint(equalTo: confirmation.trailingAnchor),
-                cancel.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
-                confirm.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
-                confirmation.heightAnchor.constraint(equalToConstant: 34),
-            ])
-            place(confirmation, below: &top, gap: 6)
-        }
-
-        if threadDeleteConfirmationID == id {
-            let confirmation = NSView()
-            let copy = NSTextField(labelWithString: "Delete permanently?")
-            copy.font = .systemFont(ofSize: 11.5, weight: .medium)
-            copy.textColor = Theme.text
-            let cancel = NSButton(title: "Cancel", target: self,
-                                  action: #selector(cancelDeleteThreadTapped))
-            let confirm = NSButton(title: "Delete", target: self,
-                                   action: #selector(confirmDeleteThreadTapped))
-            confirm.contentTintColor = Theme.accent
-            for view in [copy, cancel, confirm] {
-                view.translatesAutoresizingMaskIntoConstraints = false
-                confirmation.addSubview(view)
-            }
-            NSLayoutConstraint.activate([
-                copy.leadingAnchor.constraint(equalTo: confirmation.leadingAnchor, constant: 4),
-                copy.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
-                cancel.leadingAnchor.constraint(greaterThanOrEqualTo: copy.trailingAnchor, constant: 8),
-                confirm.leadingAnchor.constraint(equalTo: cancel.trailingAnchor, constant: 6),
-                confirm.trailingAnchor.constraint(equalTo: confirmation.trailingAnchor),
-                cancel.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
-                confirm.centerYAnchor.constraint(equalTo: confirmation.centerYAnchor),
-                confirmation.heightAnchor.constraint(equalToConstant: 34),
-            ])
-            place(confirmation, below: &top, gap: 6)
-        }
-
         if let error = threadInlineError {
             place(errorLabel(error), below: &top, gap: 8)
         }
@@ -3481,14 +2718,7 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             threadRowCacheThread = id
         }
         var liveRowIDs = Set<String>()
-        for (index, message) in renderedMessages.enumerated() {
-            let roleText: String = {
-                switch message.role {
-                case .assistant: return detail.owner.uppercased()
-                case .user: return "YOU"
-                case .note: return "NOTE"
-                }
-            }()
+        for message in renderedMessages {
             let bodyText = [message.text, message.hint]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -3497,14 +2727,9 @@ final class AgentsView: NSView, NSTextFieldDelegate {
             let row = threadRowCache[message.id] ?? ThreadMessageRow()
             threadRowCache[message.id] = row
             liveRowIDs.insert(message.id)
-            row.apply(roleText: roleText,
-                      roleColor: message.role == .user ? Theme.accent : Theme.text3,
-                      bodyText: shownBody,
-                      bodyColor: message.role == .note ? Theme.text3 : Theme.text2,
-                      key: "\(message.role)\u{1}\(roleText)\u{1}\(shownBody)")
-            row.dividerHeight.constant = index == renderedMessages.count - 1 ? 0 : 1
+            row.apply(role: message.role, text: shownBody)
             if message.id.hasPrefix("stream:") { assistantThreadStreamingLabel = row.body }
-            place(row, below: &top, gap: 0)
+            place(row, below: &top, gap: message.role == .user ? 10 : 4)
         }
         threadRowCache = threadRowCache.filter { liveRowIDs.contains($0.key) }
 
@@ -3514,7 +2739,12 @@ final class AgentsView: NSView, NSTextFieldDelegate {
 
         let assistantThread = id.source == .assistant
         if detail.archived {
-            place(emptyLabel("Reopen this thread to reply"), below: &top, gap: 14)
+            let reopen = PaddedInlineButton(title: "Reopen to reply", target: self,
+                                            action: #selector(reopenThreadTapped))
+            reopen.isBordered = false
+            reopen.font = .systemFont(ofSize: 12, weight: .medium)
+            reopen.contentTintColor = Theme.accent
+            place(reopen, below: &top, gap: 14)
         } else if detail.canReply || (assistantThread && detail.live) {
             let composer: ComposerView
             if let existing = composerField, composerThreadID == id {
@@ -3789,42 +3019,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
 
     // ── Actions ─────────────────────────────────────────
 
-    @objc private func destinationTapped(_ sender: NSButton) {
-        guard let raw = sender.identifier?.rawValue,
-              let destination = AgentsDestination(rawValue: raw) else { return }
-        currentDestination = destination
-        mode = .destination(destination)
-        inlineError = nil
-        assistantDeleteConfirmationSlug = nil
-        automationDeleteConfirmationID = nil
-        threadDeleteConfirmationID = nil
-        threadCompleteConfirmationID = nil
-        threadInlineError = nil
-        pushedOrigin = nil
-        rebuild()
-    }
-
-    @objc private func newThreadTapped() {
-        if let slug = dataSource?.agentAssistantRows().first(where: \.isDefault)?.slug {
-            do {
-                if let id = try dataSource?.createAgentAssistantConversation(slug: slug) {
-                    openThread(AgentsThreadID(source: .assistant, value: id))
-                }
-            } catch {
-                threadInlineError = error.localizedDescription
-                rebuild()
-            }
-        } else {
-            onNewAssistant?()
-        }
-    }
-
-    @objc private func threadFilterChanged(_ sender: NSButton) {
-        threadFilter = AgentsThreadFilter(rawValue: sender.tag) ?? .open
-        threadInlineError = nil
-        rebuild()
-    }
-
     @objc private func newAutomationTapped() {
         currentDestination = .automations
         mode = .automationCreate
@@ -3915,11 +3109,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         }
     }
 
-    @objc private func searchTapped() {
-        mode = .search
-        rebuild()
-    }
-
     @objc private func backTapped() {
         if let origin = workspaceExternalOrigin {
             let returnsToSource: Bool
@@ -3944,8 +3133,6 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         inlineError = nil
         assistantDeleteConfirmationSlug = nil
         automationDeleteConfirmationID = nil
-        threadDeleteConfirmationID = nil
-        threadCompleteConfirmationID = nil
         threadInlineError = nil
         systemAgentTestResult = nil
         rebuild()
@@ -4170,109 +3357,20 @@ final class AgentsView: NSView, NSTextFieldDelegate {
         DispatchQueue.main.async { self.refresh() }
     }
 
-    @objc private func speakTapped(_ sender: NSButton) {
+    @objc private func reopenThreadTapped() {
         guard case .thread(let id) = mode else { return }
-        dataSource?.speakThread(id)
-    }
-
-    @objc private func threadLifecycleTapped() {
-        guard let dataSource, case .thread(let id) = mode,
-              let detail = dataSource.agentThreadDetail(for: id) else { return }
-        // Completing cancels a waiting question — that must never ride on a
-        // single click. A second ✓ press while the confirmation shows confirms.
-        if !detail.archived, detail.pendingAsk, threadCompleteConfirmationID != id {
-            threadCompleteConfirmationID = id
-            threadDeleteConfirmationID = nil
-            threadInlineError = nil
-            rebuild()
-            return
-        }
         do {
-            if detail.archived { try dataSource.reopenThread(id) }
-            else { try dataSource.completeThread(id) }
+            try dataSource?.reopenThread(id)
             threadInlineError = nil
-            threadDeleteConfirmationID = nil
-            threadCompleteConfirmationID = nil
-            threadFilter = detail.archived ? .open : .done
-            mode = .destination(.threads)
-            pushedOrigin = nil
-            rebuild()
         } catch {
             threadInlineError = error.localizedDescription
-            rebuild()
         }
-    }
-
-    @objc private func cancelCompleteThreadTapped() {
-        threadCompleteConfirmationID = nil
-        threadInlineError = nil
         rebuild()
-    }
-
-    @objc private func confirmCompleteThreadTapped() {
-        guard let dataSource, case .thread(let id) = mode,
-              threadCompleteConfirmationID == id else { return }
-        do {
-            try dataSource.completeThread(id)
-            threadCompleteConfirmationID = nil
-            threadInlineError = nil
-            threadFilter = .done
-            mode = .destination(.threads)
-            pushedOrigin = nil
-            rebuild()
-        } catch {
-            threadCompleteConfirmationID = nil
-            threadInlineError = error.localizedDescription
-            rebuild()
-        }
-    }
-
-    @objc private func deleteThreadTapped() {
-        guard case .thread(let id) = mode else { return }
-        threadDeleteConfirmationID = id
-        threadCompleteConfirmationID = nil
-        threadInlineError = nil
-        rebuild()
-    }
-
-    @objc private func cancelDeleteThreadTapped() {
-        threadDeleteConfirmationID = nil
-        threadInlineError = nil
-        rebuild()
-    }
-
-    @objc private func confirmDeleteThreadTapped() {
-        guard let dataSource, case .thread(let id) = mode,
-              threadDeleteConfirmationID == id else { return }
-        do {
-            try dataSource.deleteThread(id)
-            threadDeleteConfirmationID = nil
-            threadInlineError = nil
-            threadDrafts.removeValue(forKey: id)
-            // Drop the field reference first or the rebuild-entry stash
-            // resurrects the deleted thread's draft.
-            composerField = nil
-            composerThreadID = nil
-            mode = .destination(.threads)
-            pushedOrigin = nil
-            rebuild()
-        } catch {
-            threadInlineError = error.localizedDescription
-            rebuild()
-        }
     }
 
     func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField else { return }
-        if field === searchField {
-            let value = field.stringValue
-            guard value != searchQuery else { return }
-            searchQuery = value
-            DispatchQueue.main.async { [weak self] in
-                guard let self, case .search = self.mode else { return }
-                self.rebuild()
-            }
-        } else if field === automationSearchField {
+        if field === automationSearchField {
             let value = field.stringValue
             guard value != automationSearchQuery else { return }
             automationSearchQuery = value
@@ -4314,12 +3412,9 @@ private enum AgentListRowAction {
     case newAssistantConversation(String)
     case newJob
     case assistant(String)
-    case mcp(String)
-    case thread(AgentsThreadID)
     case job(String)
     case assistantWorkspace(String)
     case systemAgent(String)
-    case object(AgentsObjectID)
 }
 
 private final class AgentListRowView: HoverRowView {
@@ -4419,37 +3514,6 @@ final class PaddedTextFieldCell: NSTextFieldCell {
     }
 }
 
-final class RingNumberView: NSView {
-    private let number: Int
-    private let side: CGFloat
-    init(number: Int, side: CGFloat = 16) {
-        self.number = number
-        self.side = side
-        super.init(frame: .zero)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-    override var intrinsicContentSize: NSSize { NSSize(width: side, height: side) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let side: CGFloat = min(bounds.width, bounds.height, self.side)
-        let square = NSRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2,
-                            width: side, height: side).insetBy(dx: 0.75, dy: 0.75)
-        let ring = NSBezierPath(ovalIn: square)
-        ring.lineWidth = 1.3
-        Theme.accent.setStroke()
-        ring.stroke()
-
-        let text = NSAttributedString(
-            string: "\(number)",
-            attributes: [.font: NSFont.systemFont(
-                            ofSize: max(8.5, side * 0.36), weight: .semibold),
-                         .foregroundColor: Theme.accent])
-        let size = text.size()
-        text.draw(at: NSPoint(x: bounds.midX - size.width / 2,
-                              y: bounds.midY - size.height / 2))
-    }
-}
-
 /// List row hover: quiet by default, card tint under the pointer.
 class HoverRowView: NSView {
     override func updateTrackingAreas() {
@@ -4471,13 +3535,12 @@ class HoverRowView: NSView {
     }
 }
 
-/// The VoiceFlow waveform mark — a dot, a wave, a dot. Marks the assistant,
-/// which is not a session and never wears a number.
 final class WaveformIconView: NSView {
+    var tint = Theme.text2 { didSet { needsDisplay = true } }
     override var intrinsicContentSize: NSSize { NSSize(width: 18, height: 12) }
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = Theme.text2
+        let color = tint
         color.setStroke()
         color.setFill()
 
