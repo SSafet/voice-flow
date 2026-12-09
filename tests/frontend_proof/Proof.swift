@@ -15,7 +15,7 @@ enum ProofRenderer {
         let view = shot.view
         view.wantsLayer = true
         let host = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: view.bounds.width, height: view.bounds.height),
-                            styleMask: [.borderless], backing: .buffered, defer: true)
+                            styleMask: [.borderless], backing: .buffered, defer: false)
         host.isReleasedWhenClosed = false
         host.contentView = view
         defer { host.contentView = nil }
