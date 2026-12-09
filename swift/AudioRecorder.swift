@@ -30,6 +30,25 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     private var file: FileHandle?
     private var onSamples: ((Data) -> Void)?
     private var failureObservers: [NSObjectProtocol] = []
+    private let meterLock = NSLock()
+    private var meter: Float = 0
+
+    var level: Float {
+        meterLock.lock()
+        defer { meterLock.unlock() }
+        return meter
+    }
+
+    static func meterLevel(rms: Float) -> Float {
+        guard rms > 0 else { return 0 }
+        return min(1, max(0, (20 * log10(rms) + 50) / 40))
+    }
+
+    private func setMeter(_ value: Float) {
+        meterLock.lock()
+        meter = value
+        meterLock.unlock()
+    }
 
     func start(microphone: String = UserSettings.shared.micDeviceUID) {
 #if VOICE_FLOW_QA
@@ -121,6 +140,7 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
 
     private func finish() {
         phase = .finished
+        setMeter(0)
         failureObservers.forEach(NotificationCenter.default.removeObserver)
         failureObservers = []
         if let session { Self.setupQueue.async { session.stopRunning() } }
@@ -144,6 +164,9 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
               let samples = buffer.floatChannelData?[0] else { return }
         let count = Int(frames)
         highPass.apply(to: samples, count: count)
+        var rms: Float = 0
+        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(count))
+        setMeter(Self.meterLevel(rms: rms))
         var scale: Float = 32767
         var scaled = [Float](repeating: 0, count: count)
         var converted = [Int16](repeating: 0, count: count)
