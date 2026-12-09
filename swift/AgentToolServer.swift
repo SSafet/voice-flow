@@ -5,6 +5,61 @@ import Security
 struct AgentToolServerConnection {
     let endpoint: URL
     let token: String
+
+    var mcpEndpoint: URL { endpoint.deletingLastPathComponent().appendingPathComponent("mcp") }
+}
+
+struct AgentToolMCPServer: Equatable {
+    struct Header: Equatable {
+        let name: String
+        let value: String
+    }
+
+    let name: String
+    let url: URL
+    let headers: [Header]
+}
+
+struct AgentToolGrant {
+    static let serverName = "voiceflow"
+    static let capabilityHeader = "X-VoiceFlow-Capability"
+
+    let connection: AgentToolServerConnection
+    let conversationID: String
+    let runID: UUID
+    let directory: URL
+    let assistant: AssistantDefinition?
+    let policy: AgentPermissionPolicy
+    let environment: AgentToolEnvironment
+
+    static func prepare(turnID: UUID, conversationID: String, assistant: AssistantDefinition?,
+                        directory: URL, trustProfile: AgentTrustProfile,
+                        server: AgentToolServer = .shared) throws -> AgentToolGrant {
+        let prepared = AgentToolSessionRegistry.shared.takePrepared(turnID: turnID)
+        return AgentToolGrant(
+            connection: try server.start(), conversationID: conversationID, runID: turnID,
+            directory: directory, assistant: assistant,
+            policy: AgentPermissionPolicy(
+                profile: trustProfile, overrides: prepared.overrides, dial: prepared.dial),
+            environment: prepared.environment)
+    }
+
+    static func newCapability() throws -> String { try AgentToolServer.randomSecret() }
+
+    func mcpServer(capability: String) -> AgentToolMCPServer {
+        AgentToolMCPServer(name: Self.serverName, url: connection.mcpEndpoint, headers: [
+            .init(name: "Authorization", value: "Bearer \(connection.token)"),
+            .init(name: Self.capabilityHeader, value: capability),
+        ])
+    }
+
+    func session(capability: String, lifetime: TimeInterval = 3_600) -> AgentToolSession {
+        AgentToolSession(
+            conversationID: conversationID, runID: runID,
+            runtimeSessionID: AgentToolSessionRegistry.capabilitySessionID(capability),
+            runtimeMessageID: nil, directory: directory, assistant: assistant, policy: policy,
+            expiresAt: Date().addingTimeInterval(lifetime), environment: environment)
+    }
 }
 
 enum AgentToolServerError: LocalizedError {
@@ -23,7 +78,10 @@ enum AgentToolServerError: LocalizedError {
 /// from public MCP: calls here never create MCP sessions, picker slots, pushes,
 /// or external overlay ownership.
 final class AgentToolServer {
+    static let shared = AgentToolServer()
     private static let maxRequestBytes = 96 * 1_024
+    private static let maxImageBytes = 4 * 1_024 * 1_024
+    private let startLock = NSLock()
     private let queue = DispatchQueue(label: "voiceflow.agent-tools", qos: .userInitiated)
     private let clients = DispatchQueue(
         label: "voiceflow.agent-tools.clients", qos: .userInitiated, attributes: .concurrent)
@@ -37,6 +95,8 @@ final class AgentToolServer {
     }
 
     func start() throws -> AgentToolServerConnection {
+        startLock.lock()
+        defer { startLock.unlock() }
         if let connection { return connection }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AgentToolServerError.socket(String(cString: strerror(errno))) }
@@ -86,6 +146,8 @@ final class AgentToolServer {
     }
 
     func stop() {
+        startLock.lock()
+        defer { startLock.unlock() }
         connection = nil
         source?.cancel()
         source = nil
@@ -114,7 +176,7 @@ final class AgentToolServer {
             Self.writeError(fd, status: 400, code: "invalid_request", message: "Malformed request.")
             return
         }
-        guard request.path == "/internal/tools", request.method == "POST" else {
+        guard ["/internal/tools", "/internal/mcp"].contains(request.path), request.method == "POST" else {
             Self.writeError(fd, status: 404, code: "not_found", message: "Unknown private route.")
             return
         }
@@ -122,6 +184,10 @@ final class AgentToolServer {
               let supplied = request.authorization,
               Self.constantTimeEqual(supplied, active) else {
             Self.writeError(fd, status: 401, code: "invalid_capability", message: "Invalid tool capability.")
+            return
+        }
+        if request.path == "/internal/mcp" {
+            await handleMCP(fd, request)
             return
         }
         guard let object = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
@@ -169,10 +235,99 @@ final class AgentToolServer {
         }
     }
 
+    private func handleMCP(_ fd: Int32, _ request: Request) async {
+        guard let object = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+              let method = object["method"] as? String else {
+            Self.writeRPC(fd, id: NSNull(), error: (-32700, "Expected one JSON-RPC message."))
+            return
+        }
+        guard let id = object["id"], !(id is NSNull) else {
+            Self.write(fd, status: 202, body: Data())
+            return
+        }
+        let params = object["params"] as? [String: Any] ?? [:]
+        switch method {
+        case "initialize":
+            Self.writeRPC(fd, id: id, result: [
+                "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
+                "capabilities": ["tools": ["listChanged": false]],
+                "serverInfo": ["name": AgentToolGrant.serverName, "version": "1"],
+            ])
+        case "ping":
+            Self.writeRPC(fd, id: id, result: [:])
+        case "tools/list":
+            Self.writeRPC(fd, id: id, result: ["tools": AgentToolCatalog.tools.map(\.mcpDefinition)])
+        case "tools/call":
+            guard let tool = params["name"] as? String else {
+                Self.writeRPC(fd, id: id, error: (-32602, "tools/call needs a tool name."))
+                return
+            }
+            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            Self.writeRPC(fd, id: id, result: await callTool(
+                tool, arguments: arguments, capability: request.capability ?? ""))
+        default:
+            Self.writeRPC(fd, id: id, error: (-32601, "Unknown method \(method)."))
+        }
+    }
+
+    private func callTool(_ tool: String, arguments: [String: Any],
+                          capability: String) async -> [String: Any] {
+        do {
+            let session = try AgentToolSessionRegistry.shared.authorize(capability: capability)
+            let output = try await AgentToolDispatcher.execute(
+                tool: tool, arguments: arguments, session: session)
+            audit.append(
+                conversationID: session.conversationID, runID: session.runID.uuidString,
+                action: tool, decision: .allow, detail: "transport=mcp")
+            var content: [[String: Any]] = [["type": "text", "text": output.json()]]
+            if let image = output.imagePath.flatMap(Self.imageBlock) { content.append(image) }
+            return ["content": content]
+        } catch let error as AgentToolError {
+            audit.append(
+                conversationID: "rejected", runID: "mcp", action: tool, decision: .deny,
+                detail: error.localizedDescription)
+            return Self.toolError(error.localizedDescription)
+        } catch {
+            return Self.toolError(error.localizedDescription)
+        }
+    }
+
+    private static func toolError(_ message: String) -> [String: Any] {
+        ["content": [["type": "text", "text": String(AgentSecretPolicy.redacted(message).prefix(2_048))]],
+         "isError": true]
+    }
+
+    private static func imageBlock(_ path: String) -> [String: Any]? {
+        let url = URL(fileURLWithPath: path)
+        let mimeType: String
+        switch url.pathExtension.lowercased() {
+        case "jpg", "jpeg": mimeType = "image/jpeg"
+        case "png": mimeType = "image/png"
+        default: return nil
+        }
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              size <= maxImageBytes, let data = try? Data(contentsOf: url) else { return nil }
+        return ["type": "image", "data": data.base64EncodedString(), "mimeType": mimeType]
+    }
+
+    private static func writeRPC(_ fd: Int32, id: Any, result: [String: Any]? = nil,
+                                 error: (code: Int, message: String)? = nil) {
+        var message: [String: Any] = ["jsonrpc": "2.0", "id": id]
+        if let error {
+            message["error"] = ["code": error.code, "message": error.message]
+        } else {
+            message["result"] = result ?? [:]
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: message, options: [.sortedKeys]))
+            ?? Data(#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"encoding"}}"#.utf8)
+        write(fd, status: 200, body: data)
+    }
+
     private struct Request {
         let method: String
         let path: String
         let authorization: String?
+        let capability: String?
         let body: Data
     }
 
@@ -213,7 +368,8 @@ final class AgentToolServer {
         }
         return Request(
             method: String(requestLine[0]), path: String(requestLine[1]),
-            authorization: auth, body: Data(body.prefix(length)))
+            authorization: auth, capability: values[AgentToolGrant.capabilityHeader.lowercased()],
+            body: Data(body.prefix(length)))
     }
 
     private static func writeError(_ fd: Int32, status: Int, code: String, message: String) {
@@ -225,7 +381,7 @@ final class AgentToolServer {
     }
 
     private static func write(_ fd: Int32, status: Int, body: Data) {
-        let reason = status == 200 ? "OK" : "Error"
+        let reason = status == 200 ? "OK" : status == 202 ? "Accepted" : "Error"
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         _ = writeAll(fd, Data(header.utf8) + body)
     }
@@ -253,7 +409,7 @@ final class AgentToolServer {
         return difference == 0
     }
 
-    private static func randomSecret() throws -> String {
+    static func randomSecret() throws -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw AgentToolServerError.credential

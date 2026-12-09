@@ -10,6 +10,7 @@
         "agent_permissions",
         "agent_prompt",
         "agent_supervisor",
+        "agent_tool_mcp",
         "agent_tools",
         "agents_navigation",
         "annotations",
@@ -1281,6 +1282,13 @@
       "runner": "unit",
       "suites": [
         "cloud_sync_bridge"
+      ]
+    },
+    {
+      "id": "tests/agent_tool_mcp/main.swift",
+      "runner": "unit",
+      "suites": [
+        "agent_tool_mcp"
       ]
     }
   ]

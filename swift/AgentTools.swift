@@ -238,12 +238,16 @@ final class AgentToolSessionRegistry {
     struct Prepared {
         let environment: AgentToolEnvironment
         let overrides: [AgentCapabilityAction: AgentPermissionDecision]
+        var dial = AgentCapabilityDial()
     }
     private var prepared: [UUID: Prepared] = [:]
 
     func prepare(turnID: UUID, environment: AgentToolEnvironment,
-                 overrides: [AgentCapabilityAction: AgentPermissionDecision] = [:]) {
-        lock.withLock { prepared[turnID] = Prepared(environment: environment, overrides: overrides) }
+                 overrides: [AgentCapabilityAction: AgentPermissionDecision] = [:],
+                 dial: AgentCapabilityDial = AgentCapabilityDial()) {
+        lock.withLock {
+            prepared[turnID] = Prepared(environment: environment, overrides: overrides, dial: dial)
+        }
     }
 
     func takePrepared(turnID: UUID) -> Prepared {
@@ -257,6 +261,27 @@ final class AgentToolSessionRegistry {
 
     func remove(runtimeSessionID: String) {
         lock.withLock { sessions.removeValue(forKey: runtimeSessionID) }
+    }
+
+    func withSession<T>(_ session: AgentToolSession,
+                        _ body: () async throws -> T) async rethrows -> T {
+        register(session)
+        defer { remove(runtimeSessionID: session.runtimeSessionID) }
+        return try await body()
+    }
+
+    static func capabilitySessionID(_ capability: String) -> String { "mcp:" + capability }
+
+    func authorize(capability: String, now: Date = Date()) throws -> AgentToolSession {
+        guard !capability.isEmpty,
+              let session = lock.withLock({ sessions[Self.capabilitySessionID(capability)] }),
+              session.runtimeMessageID == nil else {
+            throw AgentToolError.unauthorized("unknown or ended tool capability")
+        }
+        guard now < session.expiresAt else {
+            throw AgentToolError.unauthorized("run capability expired")
+        }
+        return session
     }
 
     func authorize(runtimeSessionID: String, runtimeMessageID: String,

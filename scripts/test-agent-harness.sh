@@ -261,6 +261,9 @@ compile_and_run qa_control -D VOICE_FLOW_QA swift/VoiceFlowPaths.swift \
 compile_and_run agent_tools swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
     swift/AgentRuntimeTypes.swift swift/AgentCapabilities.swift swift/AgentPermissionPolicy.swift \
     swift/AgentTools.swift tests/agent_tools/main.swift
+compile_and_run agent_tool_mcp swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
+    swift/AgentRuntimeTypes.swift swift/AgentCapabilities.swift swift/AgentPermissionPolicy.swift \
+    swift/AgentTools.swift swift/AgentToolServer.swift tests/agent_tool_mcp/main.swift -framework Security
 compile_and_run agent_jobs swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
     swift/AgentRuntimeTypes.swift swift/AgentCapabilities.swift swift/AgentJobStore.swift \
     tests/agent_jobs/main.swift -lsqlite3

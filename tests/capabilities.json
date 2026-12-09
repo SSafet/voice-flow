@@ -1269,6 +1269,16 @@
       ]
     },
     {
+      "id": "TOL-11",
+      "area": "tools",
+      "name": "Codex and Claude Code reach the Voice Flow tools through a per-turn private MCP capability",
+      "kind": "new",
+      "risk": "critical",
+      "tests": [
+        "tests/agent_tool_mcp/main.swift"
+      ]
+    },
+    {
       "id": "TTS-01",
       "area": "tts",
       "name": "Speak selected or pasted text through the unified player",
