@@ -16,9 +16,9 @@
 
 | Provider | Model | While you speak | Whole recording | Key (Keychain account) |
 | --- | --- | --- | --- | --- |
-| Soniox (default) | `stt-rt-v6` | `SonioxLiveTranscription`, the real-time WebSocket | Async REST API with `stt-async-v6` | `soniox_api_key` |
+| Soniox | `stt-rt-v6` | `SonioxLiveTranscription`, the real-time WebSocket | Async REST API with `stt-async-v6` | `soniox_api_key` |
 | OpenAI | `gpt-transcribe`, `gpt-4o-mini-transcribe` | No | `OpenAITranscriber`, pieces of at most four minutes | `openai_api_key` |
-| Gemini (OpenRouter) | `google/gemini-3.5-transcribe`, `openai/gpt-transcribe`, `openai/gpt-4o-mini-transcribe` | No | `OpenRouterTranscriber`, one inline WAV | `agent_api_key`, the Assistant's OpenRouter key |
+| OpenRouter (default) | `openai/gpt-4o-mini-transcribe` (default), `openai/gpt-transcribe`, `google/gemini-3.5-transcribe` | No | `OpenRouterTranscriber`, one inline WAV | `agent_api_key`, the Assistant's OpenRouter key |
 | On this Mac | On-device | No | The Python backend | None |
 
 The live Soniox session sends the key as `Authorization: Bearer`, then a JSON config, then raw 16 kHz PCM frames. On release it sends `{"type":"finalize"}` and keeps the final tokens until the `<fin>` token arrives. It then ends the stream with an empty text frame. The whole-recording path uploads a WAV file, starts an async job, polls it every 100 ms and reads the transcript. It deletes the job and the file afterwards, also when the job fails. Feeding the real-time socket faster than real time does not help, because Soniox processes it at about real-time speed.

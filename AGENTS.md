@@ -2,8 +2,8 @@
 
 A native macOS menu-bar app for **voice dictation**, **text-to-speech**, and an
 **on-device screen agent**. The UI is hand-built AppKit (with a couple of SwiftUI
-windows). Dictation streams to Soniox from Swift while the user speaks (OpenAI and
-OpenRouter are after-release options in Settings); the optional on-device models run
+windows). Dictation sends each recording to OpenRouter on release (Soniox, which
+streams while the user speaks, and OpenAI are options in Settings); the optional on-device models run
 in a bundled Python backend driven over a subprocess pipe. How a dictation is
 recorded, sent, pasted and recovered: docs/architecture/dictation.md (read before
 changing capture, transcription or paste).
