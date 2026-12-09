@@ -17,11 +17,22 @@ enum DictationsView {
     static var entries: [Entry] = []
     static func recentEntries(limit: Int) -> [Entry] { Array(entries.prefix(limit)) }
 }
+enum DictationProvider: String { case openrouter, openai, soniox, local }
+enum SpeechProvider: String { case openai, gemini }
+struct SpeechModel { let id: String }
 final class UserSettings {
     static let shared = UserSettings()
     var customVocabulary: [String] = []
     var agentModel = "test"
     var llmCleanupEnabled = false
+    var dictationProvider: DictationProvider = .openrouter
+    var dictationDropFillers = true
+    var speechProvider: SpeechProvider = .gemini
+    var geminiSpeechModel = "google/gemini-3.8-flash-tts"
+    var geminiSpeechVoice = "Kore"
+    func dictationModel(for provider: DictationProvider) -> SpeechModel {
+        SpeechModel(id: provider == .openai ? "gpt-transcribe" : "openai/gpt-transcribe")
+    }
 }
 final class KeychainStore {
     static let shared = KeychainStore()

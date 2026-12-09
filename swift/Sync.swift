@@ -294,6 +294,12 @@ final class SyncServer: NSObject {
             "vocabulary": settings.customVocabulary,
             "agent_model": settings.agentModel,
             "cleanup_enabled": settings.llmCleanupEnabled,
+            "dictation_provider": settings.dictationProvider.rawValue,
+            "dictation_model": settings.dictationModel(for: settings.dictationProvider).id,
+            "dictation_drop_fillers": settings.dictationDropFillers,
+            "speech_provider": settings.speechProvider.rawValue,
+            "gemini_speech_model": settings.geminiSpeechModel,
+            "gemini_speech_voice": settings.geminiSpeechVoice,
             "keys": keys,
         ]
         write(fd: fd, status: 200, json: response)
