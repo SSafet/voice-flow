@@ -1030,9 +1030,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         assistantWorkspaceCoordinator = AssistantWorkspaceCoordinator(
             agent: agent,
             jobStore: { [weak self] in self?.agentJobStore })
-        agent.onEmbeddedOverlayTool = { [weak self] arguments, conversationID in
+        agent.onEmbeddedOverlayTool = { [weak self] arguments, conversationID, foreground in
             guard let self else { throw AgentToolError.unavailable("Voice Flow ended") }
-            return try await self.handleEmbeddedOverlayTool(arguments, conversationID: conversationID)
+            return try await self.handleEmbeddedOverlayTool(
+                arguments, conversationID: conversationID, foreground: foreground)
         }
         agent.onEmbeddedUserTool = { [weak self] arguments, conversationID in
             guard let self else { throw AgentToolError.unavailable("Voice Flow ended") }
@@ -1182,7 +1183,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 store: store,
                 executor: AgentRuntimeJobExecutor(
                     environmentProvider: { [weak agent] conversationID in
-                        agent?.embeddedToolEnvironment(conversationID: conversationID)
+                        agent?.embeddedToolEnvironment(conversationID: conversationID, foreground: false)
                             ?? AgentToolEnvironment()
                     }))
             agentJobStore = store

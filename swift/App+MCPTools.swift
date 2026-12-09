@@ -70,7 +70,7 @@ extension AppDelegate {
     // Embedded OpenCode tools use this private bridge rather than public MCP,
     // so they never engage MCPSessionRegistry or create external picker state.
     func handleEmbeddedOverlayTool(
-        _ args: [String: Any], conversationID: String
+        _ args: [String: Any], conversationID: String, foreground: Bool
     ) async throws -> AgentToolOutput {
         let operation = try AgentToolDispatcher.requiredString("operation", in: args)
         let owner = assistantPickerSessionId ?? "assistant:\(conversationID)"
@@ -100,6 +100,7 @@ extension AppDelegate {
             guard let path = overlayManager.write(id: id, dict: current) else {
                 throw AgentToolError.unavailable("overlay file could not be written")
             }
+            if foreground { await showOverlays(of: owner) }
             return AgentToolOutput(data: ["id": id, "path": path, "updated": true])
         case "show_guide", "show_panel", "annotate":
             var payload = args["payload"] as? [String: Any] ?? [:]
@@ -114,9 +115,19 @@ extension AppDelegate {
             guard let path = overlayManager.write(id: id, dict: payload) else {
                 throw AgentToolError.unavailable("overlay file could not be written")
             }
+            if foreground { await showOverlays(of: owner) }
             return AgentToolOutput(data: ["id": id, "path": path, "owner": owner])
         default:
             throw AgentToolError.invalidArguments("unsupported overlay operation")
+        }
+    }
+
+    @MainActor
+    private func showOverlays(of owner: String) {
+        if isAssistantPickerSession(owner) {
+            if targetSessionId != owner { setTargetSession(owner, announce: false) }
+        } else {
+            overlayManager.setActiveSession(owner)
         }
     }
 

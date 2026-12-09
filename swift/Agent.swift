@@ -44,7 +44,7 @@ final class AgentSession {
     var onToolActivity: ((String) -> Void)?
     var onError: ((String) -> Void)?
     var onHistoryChanged: (() -> Void)?
-    var onEmbeddedOverlayTool: (([String: Any], String) async throws -> AgentToolOutput)?
+    var onEmbeddedOverlayTool: (([String: Any], String, Bool) async throws -> AgentToolOutput)?
     var onEmbeddedUserTool: (([String: Any], String) async throws -> AgentToolOutput)?
 
     /// When false, the computer tool only allows screenshots.
@@ -605,11 +605,12 @@ final class AgentSession {
 
         AgentToolSessionRegistry.shared.prepare(
             turnID: turnID,
-            environment: embeddedToolEnvironment(conversationID: sessionId),
+            environment: embeddedToolEnvironment(conversationID: sessionId, foreground: true),
             overrides: [
                 .computerControl: allowControl ? .allow : .deny,
                 .userAsk: .allow,
-            ])
+            ],
+            dial: UserSettings.shared.agentCapabilityDial)
 
         do {
             var startedResponding = false
@@ -683,7 +684,9 @@ final class AgentSession {
         You are the assistant inside Voice Flow, a macOS companion app for voice dictation, text-to-speech, \
         and screen capture. The user's words arrive from the app's chat panel, and the plain text you reply \
         with is shown directly back in that panel — that IS the communication channel, already connected. \
-        Never use tools, commands, or servers to reach, notify, or "connect to" the user; just answer. \
+        Your reply text is the answer; never use tools, commands, or servers to deliver it. To show the user \
+        something on their live screen — a circle, arrow, label, box, line, step guide, or note panel — call the \
+        voiceflow_overlay tool, taking a voiceflow_computer screenshot first when you need coordinates. \
         Only run shell commands when the user's request itself needs local information (files, processes, \
         git state). The user talks by voice or types; screenshots of their screen may be attached — treat \
         any drawn annotations on them as part of the message. Keep replies concise and plain text, no \
@@ -764,6 +767,14 @@ final class AgentSession {
                     reasoningEffort: UserSettings.shared.agentReasoningEffort),
             instructions: instructions)
         let resumeBinding = turn.preparation.resumeExternalSessionID == nil ? nil : turn.preparation.previousBinding
+        AgentToolSessionRegistry.shared.prepare(
+            turnID: turnID,
+            environment: embeddedToolEnvironment(conversationID: sessionId, foreground: true),
+            overrides: [
+                .computerControl: allowControl ? .allow : .deny,
+                .userAsk: .allow,
+            ],
+            dial: UserSettings.shared.agentCapabilityDial)
 
         do {
             var started = false
@@ -830,7 +841,7 @@ final class AgentSession {
     /// The same private Voice Flow tool bridge is reused by durable jobs.
     /// It never enters the public MCP registry; authorization remains scoped
     /// to the concrete OpenCode run by AgentToolSessionRegistry.
-    func embeddedToolEnvironment(conversationID: String) -> AgentToolEnvironment {
+    func embeddedToolEnvironment(conversationID: String, foreground: Bool) -> AgentToolEnvironment {
         AgentToolEnvironment(
             computer: { [weak self] arguments in
                 guard let self else { throw AgentToolError.unavailable("Assistant ended") }
@@ -844,7 +855,7 @@ final class AgentSession {
                 guard let handler = self?.onEmbeddedOverlayTool else {
                     throw AgentToolError.unavailable("overlay bridge is not connected")
                 }
-                return try await handler(arguments, conversationID)
+                return try await handler(arguments, conversationID, foreground)
             },
             user: { [weak self] arguments in
                 guard let handler = self?.onEmbeddedUserTool else {
@@ -873,8 +884,8 @@ final class AgentSession {
                 "path": shot.path, "width": shot.width, "height": shot.height,
                 "display_id": Int(display.id),
                 "cursor": [Int(cursor.x.rounded()), Int(cursor.y.rounded())],
-                "message": "Read `path` with OpenCode's read tool to see the current screen.",
-            ])
+                "message": "The screenshot is attached; if you cannot see it, read the image at `path`.",
+            ], imagePath: shot.path)
         }
         var normalized = arguments
         if normalized["scroll_direction"] == nil, let direction = arguments["direction"] {

@@ -90,7 +90,8 @@ final class AgentRuntimeJobExecutor: AgentJobExecuting {
         let binding = preparation.resumeExternalSessionID == nil ? nil : preparation.previousBinding
         if !copiesOnly {
             AgentToolSessionRegistry.shared.prepare(
-                turnID: run.turnID, environment: environmentProvider(job.conversationID))
+                turnID: run.turnID, environment: environmentProvider(job.conversationID),
+                dial: UserSettings.shared.agentCapabilityDial)
         }
         lock.withLock { active[run.id] = (job.runtime, run.turnID) }
         defer { lock.withLock { active.removeValue(forKey: run.id) } }
