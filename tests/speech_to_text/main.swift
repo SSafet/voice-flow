@@ -48,17 +48,17 @@ do {
         loaded.load()
         return loaded
     }
-    expect(UserSettings().dictationProvider == .soniox, "a new install dictates with Soniox")
+    expect(UserSettings().dictationProvider == .openRouter, "a new install dictates through OpenRouter")
     expect(UserSettings().dictationDropFillers, "fillers are dropped unless turned off")
     expect(saved(#"{"dictation_provider":"openai"}"#).dictationProvider == .openai,
            "someone who chose OpenAI keeps OpenAI after the update")
     expect(saved(#"{"dictation_provider":"local"}"#).dictationProvider == .local,
            "someone who chose on-device keeps it after the update")
-    expect(saved(#"{"dictation_provider":"gemini"}"#).dictationProvider == .soniox,
-           "a provider that no longer exists falls back to Soniox")
+    expect(saved(#"{"dictation_provider":"gemini"}"#).dictationProvider == .openRouter,
+           "a provider that no longer exists falls back to OpenRouter")
     let unknown = saved(#"{"dictation_provider":"openrouter","dictation_models":{"openrouter":"retired-model"}}"#)
     expect(unknown.dictationProvider == .openRouter
-           && unknown.dictationModel(for: .openRouter).id == "google/gemini-3.5-transcribe",
+           && unknown.dictationModel(for: .openRouter).id == "openai/gpt-4o-mini-transcribe",
            "an unknown saved model falls back to the provider's first model")
     let chosen = saved(#"{"dictation_models":{"openrouter":"openai/gpt-transcribe"},"dictation_drop_fillers":false}"#)
     expect(chosen.dictationModel(for: .openRouter).id == "openai/gpt-transcribe" && !chosen.dictationDropFillers,
@@ -242,15 +242,15 @@ do {
     let audio = body["input_audio"] as! [String: Any]
     expect(call.path == "/audio/transcriptions" && call.headers["Authorization"] == "Bearer agent_api_key-secret",
            "OpenRouter is called with the shared Assistant key")
-    expect(body["model"] as? String == "google/gemini-3.5-transcribe" && audio["format"] as? String == "wav"
+    expect(body["model"] as? String == "openai/gpt-4o-mini-transcribe" && audio["format"] as? String == "wav"
            && Data(base64Encoded: audio["data"] as! String)?.count == 9_644
            && body["keyterms"] as? [String] == ["Pantrella", "Flora"] && body["response_format"] as? String == "json",
-           "OpenRouter gets the default Gemini model, the WAV audio and the special words")
-    let gpt = use(.openRouter, model: "openai/gpt-4o-mini-transcribe")
+           "OpenRouter gets the default model, the WAV audio and the special words")
+    let gemini = use(.openRouter, model: "google/gemini-3.5-transcribe")
     StubHTTP.reset { _ in (200, #"{"text":"Да."}"#) }
-    expect(outcome { try await gpt.transcriber.transcribe(pcm: speech(seconds: 0.3), gpt) } == .success("Да.")
+    expect(outcome { try await gemini.transcriber.transcribe(pcm: speech(seconds: 0.3), gemini) } == .success("Да.")
            && json(String(decoding: StubHTTP.calls[0].body, as: UTF8.self))["model"] as? String
-               == "openai/gpt-4o-mini-transcribe", "the chosen OpenRouter model is the one asked for")
+               == "google/gemini-3.5-transcribe", "the chosen OpenRouter model is the one asked for")
     for (status, message) in [(402, "The OpenRouter account is out of credits"), (401, "OpenRouter rejected the API key")] {
         let request = use(.openRouter)
         StubHTTP.reset { _ in (status, #"{"error":{"message":"nope"}}"#) }

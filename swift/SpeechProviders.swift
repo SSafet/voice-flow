@@ -43,13 +43,13 @@ enum DictationProvider: String, CaseIterable {
     case openRouter = "openrouter"
     case local
 
-    static let preferred = DictationProvider.soniox
+    static let preferred = DictationProvider.openRouter
 
     var label: String {
         switch self {
         case .soniox: return "Soniox"
         case .openai: return "OpenAI"
-        case .openRouter: return "Gemini (OpenRouter)"
+        case .openRouter: return "OpenRouter"
         case .local: return "On this Mac"
         }
     }
@@ -75,12 +75,12 @@ enum DictationProvider: String, CaseIterable {
             ]
         case .openRouter:
             return [
-                SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: false,
-                            dollarsPerMinute: 0.006),
-                SpeechModel(id: "openai/gpt-transcribe", label: "GPT Transcribe", streams: false,
-                            dollarsPerMinute: 0.0045),
                 SpeechModel(id: "openai/gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
                             dollarsPerMinute: 0.003),
+                SpeechModel(id: "openai/gpt-transcribe", label: "GPT Transcribe", streams: false,
+                            dollarsPerMinute: 0.0045),
+                SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: false,
+                            dollarsPerMinute: 0.006),
             ]
         case .local:
             return [SpeechModel(id: "on-device", label: "On-device", streams: false, dollarsPerMinute: 0)]
