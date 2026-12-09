@@ -574,7 +574,7 @@ extension AppDelegate: AgentsDataSource {
             if preview.count > 120 { preview = String(preview.prefix(120)) + "…" }
             let archived = !queue.isEmpty && queue.allSatisfy { $0.done == true }
             let connected = mcpServer?.sessions.session(session.id)?.engaged == true
-            let listening = inbox.hasWaiter(exactSession: session.id)
+            let listening = inbox?.hasWaiter(exactSession: session.id) ?? false
             let row = AgentSessionRow(
                 id: session.id,
                 kind: .mcp,

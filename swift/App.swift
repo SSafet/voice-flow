@@ -298,7 +298,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
         setupCore()
         setupAgent()
-        chatPanel.refreshAgents()
+        chatPanel.agentsDataSource = self
         setupHotkeys()
 
         requestInitialPermissionsIfNeeded()
@@ -541,7 +541,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // must not keep routing trash/replies (interaction audit).
             self?.currentPushSessionId = nil
         }
-        chatPanel.agentsDataSource = self
         chatPanel.onNewAssistant = { [weak self] in
             guard let self, !self.agent.isRunning else {
                 self?.replyBubble.showTransient("wait for the Assistant to finish first", seconds: 4)
@@ -1602,7 +1601,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // fully consumed (Safet QA: he couldn't answer a heard message
             // without hunting in the panel) — only dead sessions retire.
             return sessionPushes[session.id]?.isEmpty == false
-                || inbox.hasWaiter(for: session.id)
+                || (inbox?.hasWaiter(for: session.id) ?? false)
                 || pendingInteraction?.sessionId == session.id
                 || overlayOwners.contains(session.id)
                 || session.id == targetSessionId
