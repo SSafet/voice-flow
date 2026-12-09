@@ -217,8 +217,10 @@ final class TranscriptionsInFlight {
     }
 
     func stopAll() -> Int {
-        tasks.values.forEach { $0.cancel() }
-        return tasks.count
+        let active = Array(tasks.values)
+        tasks.removeAll()
+        active.forEach { $0.cancel() }
+        return active.count
     }
 }
 

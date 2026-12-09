@@ -1872,12 +1872,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             annotationOverlay.endEditing()
             return
         }
-        if stopTranscriptions() { return }
+        let stoppedTranscription = stopTranscriptions()
         if agent?.activity == .acting {
             agent.interrupt()
             stopSpeechPlayback()
             chatPanel.addNote("Stopped by Escape")
         }
+        if stoppedTranscription { return }
         if chatPanel?.handleMissionControlEscape() == true { return }
         if chatPanel?.isVisible == true { chatPanel.hide() }
         if indicator?.isGrownVisible == true {

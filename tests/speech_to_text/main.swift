@@ -484,6 +484,43 @@ do {
 }
 
 do {
+    let request = use(.openRouter)
+    StubHTTP.reset { call in heardSegments(call) == [1] ? (401, #"{"error":{"message":"nope"}}"#) : wordsReply(call) }
+    StubHTTP.delay = { call in heardSegments(call) == [1] ? 0.5 : nil }
+    let pcm = spoken(Array(segmentSeconds.prefix(3))).pcm
+    let transcription = Transcription(request, live: true)
+    feed(transcription, pcm)
+    waitFor("two pieces in flight") { StubHTTP.calls.count == 2 }
+    let released = Date()
+    let result = outcome { try await transcription.text(of: pcm) }
+    expect(result == .failure("OpenRouter rejected the API key") && Date().timeIntervalSince(released) < 2,
+           "a refused piece ends the dictation at once instead of waiting for a stalled one: \(result)")
+    waitFor("the stalled pieces to be aborted") { StubHTTP.stopped == 2 }
+}
+
+do {
+    let request = use(.openRouter)
+    StubHTTP.reset(wordsReply)
+    let pcm = spoken([3]).pcm
+    let transcription = Transcription(request, live: true)
+    feed(transcription, pcm)
+    transcription.cancel()
+    let result = outcome { try await transcription.text(of: pcm) }
+    expect(result != .success("Alpha."), "a stopped dictation is not transcribed: \(result)")
+    settle(0.3)
+    expect(StubHTTP.calls.isEmpty, "a dictation stopped before release sends nothing")
+}
+
+do {
+    let flights = TranscriptionsInFlight()
+    var outcomes: [TranscriptionsInFlight.Outcome] = []
+    flights.start(UUID(), { try await Task.sleep(for: .seconds(30)); return "" }) { outcomes.append($0) }
+    expect(flights.stopAll() == 1 && flights.stopAll() == 0,
+           "a second Escape after a stop is not swallowed by the transcription already stopping")
+    waitFor("the stop to settle") { outcomes == [.failed(TranscriptionsInFlight.stoppedMessage)] }
+}
+
+do {
     let recorder = AudioRecorder()
     recorder.start()
     var tapped = Data()

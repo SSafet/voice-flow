@@ -96,6 +96,7 @@ final class PieceByPieceTranscription: LiveTranscription {
     private var checkedAt = 0
     private var sent: [Piece] = []
     private var accepting = true
+    private var cancelled = false
 
     var resendsFailedAudio: Bool { true }
 
@@ -126,8 +127,13 @@ final class PieceByPieceTranscription: LiveTranscription {
     }
 
     func finish(_ recording: Data) async throws -> String {
-        let started: [Piece] = queue.sync {
+        let started: [Piece] = try queue.sync {
             accepting = false
+            if cancelled || Task.isCancelled { throw CancellationError() }
+            if let refused = sent.compactMap(\.failure).first(where: { !$0.allowsRetry }) {
+                sent.forEach { $0.task.cancel() }
+                throw refused
+            }
             let total = recording.count / 2
             if total > cutAt { dispatch(cutAt..<total, of: recording) }
             return sent
@@ -136,7 +142,10 @@ final class PieceByPieceTranscription: LiveTranscription {
             for (index, piece) in started.enumerated() {
                 let audio = SpeechPieces.piece(piece.range, of: recording)
                 group.addTask { [send] in
-                    guard let failure = piece.failure else { return (index, try await piece.task.value) }
+                    guard let failure = piece.failure else {
+                        return (index, try await withTaskCancellationHandler { try await piece.task.value }
+                                onCancel: { piece.task.cancel() })
+                    }
                     guard failure.allowsRetry else { throw failure }
                     return (index, try await send(audio))
                 }
@@ -150,6 +159,7 @@ final class PieceByPieceTranscription: LiveTranscription {
     func cancel() {
         queue.async { [self] in
             accepting = false
+            cancelled = true
             sent.forEach { $0.task.cancel() }
         }
     }
