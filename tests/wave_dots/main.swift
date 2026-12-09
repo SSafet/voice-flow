@@ -240,9 +240,29 @@ check(pillSize() == (52, 18) && indicator.qaState["wave_mode"] as? String == "ma
 indicator.setAnnotating(false)
 indicator.showGrown(FloatingIndicator.GrownSpec(title: "t", text: "a grown card"))
 check(glass() == nil, "the grown card keeps its own solid surface, no glass")
+indicator.flashMessage("FLORA · new reply", seconds: 30)
+RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+check(glass().map { $0.height == 26 && $0.minX == 0 } == true,
+      "a flash over an open card settles its glass on the flash capsule (\(String(describing: glass())))")
+indicator.collapseNow()
+RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+indicator.showGrown(FloatingIndicator.GrownSpec(title: "t", text: "a grown card"))
 indicator.hideGrown()
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-check(glass() != nil, "the glass returns when the card folds back into the pill")
+check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
+      "the glass settles on the resting pill after the card folds back (\(String(describing: glass())))")
+indicator.showReader(ReaderState(reading: 1, title: "FLORA", paragraphs: [["One sentence."]], current: 0,
+                                 playback: .speaking, speed: 1.1))
+check(glass() == nil, "the reader keeps its own surface, no glass")
+indicator.hideReader()
+check(glass().map { $0.minX > 10 && (abs($0.width - 52) < 0.5 || abs($0.width - 84) < 0.5) } == true,
+      "the glass reappears on the capsule at once, without sliding in (\(String(describing: glass())))")
+RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+indicator.qaAdvanceWave(seconds: 2, level: 0)
+check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
+      "after the reader the glass settles on the resting pill (\(String(describing: glass())))")
+let glassView = indicator.qaBuildSurface().subviews.first { $0 is PillGlassView }
+check(glassView != nil && glassView?.hitTest(NSPoint(x: 10, y: 5)) == nil, "the glass never takes the pill's clicks")
 
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("wave_dots: all checks passed")

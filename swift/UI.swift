@@ -363,13 +363,13 @@ class FloatingIndicator: NSObject {
             let seedX = (shellW - previousWindowW) / 2 + previousCapsule.origin.x
             capsuleLayer.frame = CGRect(x: seedX, y: previousCapsule.origin.y,
                                         width: previousCapsule.width, height: previousCapsule.height)
-            syncGlass()
             grownBackdropLayer.isHidden = true
             hideGrownChrome()
             waveView.isHidden = true
             recordingLayer.isHidden = true
             pillLayer.isHidden = false
             watcherRingLayer.isHidden = false
+            syncGlass()
         }
 
         capsuleLayer.frame = CGRect(x: 0, y: 0, width: shellW, height: shellH)
@@ -392,7 +392,9 @@ class FloatingIndicator: NSObject {
     }
 
     /// The frosted backdrop follows the capsule in pill and flash modes. The
-    /// grown card and the reader keep their own solid surfaces.
+    /// grown card and the reader keep their own solid surfaces. It eases with
+    /// the capsule's implicit animation, except when it reappears: then its
+    /// old frame is stale, so it snaps to the capsule.
     private func syncGlass() {
         guard let glassView, let capsuleLayer, let pillLayer else { return }
         let shown = (mode == .pill || mode == .flash) && !capsuleLayer.isHidden && !pillLayer.isHidden
@@ -400,18 +402,19 @@ class FloatingIndicator: NSObject {
         glassView.isHidden = !shown
         guard shown else { return }
         let frame = capsuleLayer.frame
-        if glassView.frame.height != frame.height || glassView.maskImage == nil {
-            glassView.maskImage = PillGlassView.capsuleMask(height: frame.height)
-        }
-        if CATransaction.disableActions() || glassView.frame.isEmpty {
-            glassView.frame = frame
-        } else {
-            if appearing { glassView.frame = capsuleLayer.presentation()?.frame ?? frame }
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = CATransaction.animationDuration()
-                glassView.animator().frame = frame
-            }
-        }
+        let mask = PillGlassView.capsuleMask(height: frame.height)
+        if glassView.maskImage !== mask { glassView.maskImage = mask }
+        let animate = !CATransaction.disableActions() && !appearing && !glassView.frame.isEmpty
+        guard animate || glassView.frame != frame || glassView.isAnimating else { return }
+        glassView.isAnimating = animate
+        NSAnimationContext.runAnimationGroup({ context in
+            // A zero-length group also replaces an animation still running.
+            context.duration = animate ? CATransaction.animationDuration() : 0
+            glassView.animator().frame = frame
+        }, completionHandler: { [weak glassView] in
+            if animate { glassView?.isAnimating = false }
+        })
+        if !animate { glassView.frame = frame }
     }
 
     private func paintPillSkin() {
@@ -1128,6 +1131,8 @@ extension FloatingIndicator: NSTextFieldDelegate {
 final class PillGlassView: NSVisualEffectView {
     static let tint = NSColor(r: 13, g: 14, b: 17, a: 105)
     static let rim = NSColor(r: 255, g: 255, b: 255, a: 62)
+    private static var masks: [Int: NSImage] = [:]
+    var isAnimating = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1143,8 +1148,12 @@ final class PillGlassView: NSVisualEffectView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    /// One stretchable capsule mask per half-point height, cached, because the
+    /// pill's height eases every frame while it grows.
     static func capsuleMask(height: CGFloat) -> NSImage {
-        let radius = max(1, height / 2)
+        let key = Int((height * 2).rounded())
+        if let cached = masks[key] { return cached }
+        let radius = max(1, CGFloat(key) / 4)
         let image = NSImage(size: NSSize(width: radius * 2 + 1, height: radius * 2), flipped: false) { rect in
             NSColor.black.setFill()
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
@@ -1152,6 +1161,7 @@ final class PillGlassView: NSVisualEffectView {
         }
         image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
         image.resizingMode = .stretch
+        masks[key] = image
         return image
     }
 

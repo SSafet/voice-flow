@@ -75,7 +75,7 @@ func glassComposite(_ indicator: FloatingIndicator, _ view: NSView, wallpaper: P
         context.fill(glass)
         context.restoreGState()
     }
-    let glassViews = view.subviews.filter { $0 is PillGlassView }
+    let glassViews = view.subviews.filter { $0 is PillGlassView && !$0.isHidden }
     glassViews.forEach { $0.layer?.isHidden = true }
     context.translateBy(x: offset.x, y: offset.y)
     view.layer!.render(in: context)

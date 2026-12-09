@@ -108,7 +108,11 @@ struct SearchablePickerList: View {
                 TextField(prompt, text: $query)
                     .textFieldStyle(.plain)
                     .focused($searching)
-                    .onSubmit { if let first = shown.first { onPick(first.id) } }
+                    .onSubmit {
+                        // Return with nothing typed keeps the current choice.
+                        guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let first = shown.first else { return }
+                        onPick(first.id)
+                    }
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(Color(nsColor: Theme.text3))
