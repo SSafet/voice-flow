@@ -604,6 +604,8 @@ do {
                "a refresh missing \(missing) keeps the cached catalog, special words included")
     }
     try? FileManager.default.removeItem(at: cache)
+    StubHTTP.reset { _ in (200, "") }
+    StubHTTP.failure = URLError(.notConnectedToInternet)
     let neverFetched = catalog()
     _ = outcome { await neverFetched.refreshIfStale(); return "" }
     expect(neverFetched.models.map(\.id) == OpenRouterTranscriptionCatalog.models([]).map(\.id),
