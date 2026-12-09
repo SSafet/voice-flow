@@ -201,6 +201,29 @@ reader.stopButton.performClick(nil)
 check(speeds == [-0.1, 0.1] && toggles == 1 && stops == 1, "speed, pause and stop controls reach the player")
 check(reader.titleLabel.stringValue == "FLORA", "the strip names the source")
 
+reader.apply(state(20, reading: 3))
+spin(0.5)
+check(reader.model.scroll == .following, "a fresh reading follows")
+let clip = reader.scrollView.contentView
+clip.setBoundsOrigin(NSPoint(x: 0, y: max(0, reader.scrollTop - ReaderView.lineHeight * 6)))
+reader.scrollView.reflectScrolledClipView(clip)
+check(reader.model.scroll == .browsing, "dragging the scroller pauses following like a wheel")
+check(reader.isCurrentControlVisible == !reader.isSentenceVisible(20), "Current appears at once after a scroller drag")
+
+wheel(-120)
+if reader.isCurrentControlVisible { reader.currentButton.performClick(nil) }
+spin(0.6)
+check(reader.model.scroll == .following && reader.isSentenceVisible(20),
+      "Current right after a wheel is not undone by the line settle")
+
+let tall = [[(1...12).map { "word\($0) of one very long sentence" }.joined(separator: " ") + "."]]
+reader.apply(state(0, reading: 4, paragraphs: tall))
+check(reader.isSentenceVisible(0), "a sentence taller than the viewport counts as visible")
+wheel(-Int32(ReaderView.lineHeight))
+spin(0.5)
+check(reader.isSentenceVisible(0) && !reader.isCurrentControlVisible,
+      "scrolling inside a tall sentence keeps it visible and Current hidden")
+
 if failures > 0 {
     print("reader tests: \(failures) failed")
     exit(1)

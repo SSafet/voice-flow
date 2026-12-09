@@ -592,10 +592,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             UserSettings.shared.save()
         }
         chatPanel.onRetryRecording = { [weak self] id in
-            guard let self, let recording = PendingAudioStore.recordings().first(where: { $0.id == id }) else { return }
+            guard let self else { return }
+            if self.playingRecording == id { self.stopRecordingPlayback() }
+            guard let recording = PendingAudioStore.recordings().first(where: { $0.id == id }) else { return }
             Task { @MainActor in await self.recoverRecording(recording) }
         }
         chatPanel.onDeleteRecording = { [weak self] id in
+            if self?.playingRecording == id { self?.stopRecordingPlayback() }
             PendingAudioStore.remove(runId: id)
             self?.showUndeliveredRecordings()
         }
@@ -1624,38 +1627,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static func senderLabel(_ queue: [SessionPush]) -> String {
         let title = queue.last?.title ?? "Claude"
         return title.hasSuffix(" asks") ? String(title.dropLast(5)) : title
-    }
-
-    static let maxSessionSlots = 9
-    private static var slotsURL: URL {
-        VoiceFlowPaths.shared.file("slots.json")
-    }
-    var sessionSlots: [String: Int] = {
-        guard let data = try? Data(contentsOf: AppDelegate.slotsURL),
-              let slots = try? JSONDecoder().decode([String: Int].self, from: data) else { return [:] }
-        return slots
-    }() {
-        didSet {
-            if let data = try? JSONEncoder().encode(sessionSlots) {
-                try? data.write(to: Self.slotsURL, options: .atomic)
-            }
-        }
-    }
-
-    func slottedSessions() -> [(slot: Int, id: String, label: String)] {
-        let eligible = pickerSessions()
-        let eligibleIds = Set(eligible.map { $0.id })
-        var slots = sessionSlots.filter { eligibleIds.contains($0.key) }
-        var used = Set(slots.values)
-        for session in eligible where slots[session.id] == nil {
-            guard let free = (1...Self.maxSessionSlots).first(where: { !used.contains($0) }) else { continue }
-            slots[session.id] = free
-            used.insert(free)
-        }
-        if slots != sessionSlots { sessionSlots = slots }
-        return eligible
-            .compactMap { session in slots[session.id].map { (slot: $0, id: session.id, label: session.label) } }
-            .sorted { $0.slot < $1.slot }
     }
 
     private func showAssistantPreview() {

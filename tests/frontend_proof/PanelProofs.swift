@@ -43,7 +43,7 @@ final class ProofAgentsSource: AgentsDataSource {
     func addChat(_ id: String, _ title: String, minutesAgo: Double, unread: Bool = false,
                  running: Bool = false, pendingAsk: Bool = false, kind: AgentSessionKind = .assistant) {
         sessions.append(AgentSessionRow(
-            id: id, kind: kind, number: nil, name: title, preview: "", time: "",
+            id: id, kind: kind, name: title, preview: "", time: "",
             updatedAt: Date().addingTimeInterval(-minutesAgo * 60), owner: kind == .assistant ? "FLORA" : "Claude",
             unread: unread, pendingAsk: pendingAsk, live: kind == .mcp, running: running,
             archived: false, completed: false, ghost: false))

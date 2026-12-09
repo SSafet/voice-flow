@@ -135,6 +135,15 @@ final class PlayerContext {
 
     var map: PlaybackQueueMap { PlaybackQueueMap(counts: sentences.map { $0.count }) }
 
+    /// Appends sentences the live TTS queue has beyond the known ones to the
+    /// last item, so a growing reply keeps its earlier paragraphs.
+    func absorb(live: [String]) {
+        let known = map.totalChunks
+        guard live.count > known else { return }
+        let tail = Array(live[known...])
+        if sentences.isEmpty { sentences = [tail] } else { sentences[sentences.count - 1] += tail }
+    }
+
     var sessionId: String? {
         if case .sessionStack(let id, _) = source { return id }
         return nil

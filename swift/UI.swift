@@ -440,6 +440,7 @@ class FloatingIndicator: NSObject {
                 grownBackdropLayer.isHidden = true
                 expandTitleLayer.isHidden = true
                 capsuleLayer.isHidden = true
+                waveView.isHidden = true
             }
             expandedSize = reader.preferredSize
             recenter()
@@ -460,6 +461,7 @@ class FloatingIndicator: NSObject {
         withoutAnimation {
             capsuleLayer.frame = CGRect(x: (panelSize.width - W) / 2, y: 0, width: W, height: H)
             capsuleLayer.isHidden = false
+            waveView.isHidden = false
         }
         collapseToPill()
     }

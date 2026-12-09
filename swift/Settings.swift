@@ -1257,6 +1257,7 @@ final class MicLevelMonitor: ObservableObject {
     @Published var level: Float = 0
     private var recorder: AudioRecorder?
     private var restart: Timer?
+    var isRunning: Bool { recorder != nil }
 
     func start(microphone: String) {
         stop()
@@ -1382,6 +1383,7 @@ struct PanelSettingsView: View {
                     set: { picked in
                         store.micDeviceUID = picked
                         store.micDeviceName = mics.first(where: { $0.id == picked })?.name ?? ""
+                        if mic.isRunning { mic.start(microphone: picked) }
                     })) {
                     Text("System default").tag("")
                     ForEach(mics, id: \.id) { Text($0.name).tag($0.id) }

@@ -194,6 +194,7 @@ final class ReaderView: NSView {
     private let divider = NSView()
     private var glide: Timer?
     private var settle: Timer?
+    private var programmatic = 0
     private var observers: [NSObjectProtocol] = []
     private(set) var lines = 1
     var preferredSize: NSSize { Self.size(lines: lines) }
@@ -288,6 +289,9 @@ final class ReaderView: NSView {
     func isSentenceVisible(_ index: Int) -> Bool {
         guard let rect = rect(ofSentence: index) else { return false }
         let visible = scrollView.contentView.bounds
+        if rect.height > visible.height + 0.5 {
+            return rect.minY < visible.maxY && rect.maxY > visible.minY
+        }
         return rect.minY >= visible.minY - 0.5 && rect.maxY <= visible.maxY + 0.5
     }
 
@@ -341,8 +345,10 @@ final class ReaderView: NSView {
         let clip = scrollView.contentView
         let start = clip.bounds.origin.y
         guard animated, abs(target - start) > 0.5 else {
+            programmatic += 1
             clip.setBoundsOrigin(NSPoint(x: 0, y: target))
             scrollView.reflectScrolledClipView(clip)
+            programmatic -= 1
             refreshCurrentControl()
             return
         }
@@ -352,8 +358,10 @@ final class ReaderView: NSView {
             guard let self else { return timer.invalidate() }
             let t = min(1, (CACurrentMediaTime() - began) / duration)
             let eased = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
+            self.programmatic += 1
             clip.setBoundsOrigin(NSPoint(x: 0, y: start + (target - start) * CGFloat(eased)))
             self.scrollView.reflectScrolledClipView(clip)
+            self.programmatic -= 1
             if t >= 1 {
                 self.stopGlide()
                 self.refreshCurrentControl()
@@ -366,6 +374,8 @@ final class ReaderView: NSView {
     private func stopGlide() {
         glide?.invalidate()
         glide = nil
+        settle?.invalidate()
+        settle = nil
     }
 
     private func userScrolled() {
@@ -375,6 +385,11 @@ final class ReaderView: NSView {
         let timer = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in self?.settleOnLine() }
         RunLoop.main.add(timer, forMode: .common)
         settle = timer
+    }
+
+    private func clipMoved() {
+        guard programmatic == 0 else { return }
+        if model.scroll != .browsing { handle(.userScrolled) } else { refreshCurrentControl() }
     }
 
     private func settleOnLine() {
@@ -398,11 +413,16 @@ final class ReaderView: NSView {
     }
 
     private func setText(_ text: String) {
+        programmatic += 1
+        defer { programmatic -= 1 }
         textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: Self.restingAttributes))
         fitText()
     }
 
+    /// Resizing the text or viewport can move the clip; that is layout, not the user scrolling.
     private func fitText() {
+        programmatic += 1
+        defer { programmatic -= 1 }
         guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return }
         layoutManager.ensureLayout(for: container)
         let used = ceil(layoutManager.usedRect(for: container).height)
@@ -482,6 +502,10 @@ final class ReaderView: NSView {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main
         ) { [weak self] _ in self?.userScrolled() })
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
+        ) { [weak self] _ in self?.clipMoved() })
         addSubview(scrollView)
 
         currentButton.isBordered = false

@@ -8,8 +8,6 @@ enum AgentSessionKind: Equatable {
 struct AgentSessionRow: Equatable {
     let id: String
     let kind: AgentSessionKind
-    let number: Int?         // ≡ pill picker / ⌃⌥ numbering; nil = consumed
-                             // thread kept as history, no ⌃⌥ slot (ticket #17)
     let name: String
     let preview: String      // newest push, one line ("asks: …" when waiting)
     let time: String         // the only timestamps in the whole panel

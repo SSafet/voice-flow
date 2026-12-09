@@ -6,7 +6,7 @@ private func descendants(of view: NSView) -> [NSView] {
 
 private func session(_ id: String, _ name: String, minutesAgo: Double, unread: Bool = false,
                      kind: AgentSessionKind = .assistant) -> AgentSessionRow {
-    AgentSessionRow(id: id, kind: kind, number: kind == .mcp ? 1 : nil, name: name, preview: "", time: "",
+    AgentSessionRow(id: id, kind: kind, name: name, preview: "", time: "",
                     updatedAt: Date().addingTimeInterval(-minutesAgo * 60), owner: "FLORA", unread: unread,
                     pendingAsk: false, live: false, running: false, archived: false, completed: false, ghost: false)
 }

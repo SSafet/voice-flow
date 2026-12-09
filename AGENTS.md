@@ -45,8 +45,9 @@ Both providers share `tts_speed` and `tts_instructions`. Speed is the local
 playback rate in `SpeechOutput`, so it costs nothing. A voice that the chosen
 provider does not have falls back to that provider's chosen voice
 (`TTSRequest.normalized`). The panel's Settings → Read aloud group holds the
-provider, the key, the model with its price per minute, the voice with a
-Preview button, the speed and the style. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
+provider, the key, the voice with a Preview button, the speed and the style;
+the model with its price per minute is under Settings → Advanced → Read aloud
+details. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
 models, prices and voices. Failure messages name the provider, and a key
 failure names the service that issued the key (`SpeechFailure.message`). The proof is `--unit --only speech_playback`, which
 runs both providers against loopback fakes.

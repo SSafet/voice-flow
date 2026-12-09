@@ -159,4 +159,16 @@ expect(SpeechSentencer.paragraphs(of: "\n\n  \n").isEmpty, "blank text has no pa
 expect(SpeechSentencer.paragraphs(of: "One line only, long enough to stand.") == [["One line only, long enough to stand."]],
        "text without blank lines is one paragraph")
 
+let essayContext = PlayerContext(source: .text(title: "Read aloud"), reading: 1,
+                                 sentences: [["A one.", "A two."], ["B one."]])
+essayContext.absorb(live: ["A one.", "A two.", "B one."])
+expect(essayContext.sentences == [["A one.", "A two."], ["B one."]], "a full live queue keeps the paragraphs")
+essayContext.absorb(live: ["A one.", "A two.", "B one.", "B two."])
+expect(essayContext.sentences == [["A one.", "A two."], ["B one.", "B two."]],
+       "live growth joins the last paragraph and keeps the earlier ones")
+expect(essayContext.map.position(ofChunk: 2) == (item: 1, sentence: 0), "chunks still map onto their paragraph")
+let emptyContext = PlayerContext(source: .assistantReply(title: "FLORA"), reading: 2, sentences: [])
+emptyContext.absorb(live: ["First streamed line."])
+expect(emptyContext.sentences == [["First streamed line."]], "an empty reply takes its first streamed line")
+
 print("transport gesture tests passed")

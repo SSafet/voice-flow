@@ -256,7 +256,7 @@ extension AppDelegate {
                 }
                 self.playSound("Glass")
             }
-            var reply = "Delivered: the user got a one-line receipt and reads the full report when they click the pill or open your thread in the panel; audio plays only on their demand."
+            var reply = "Delivered: the user got a one-line receipt and reads the full report when they click the pill; audio plays only on their demand."
             if let sessionId {
                 reply += """
                  If they might reply, start the reply listener as a background Bash task NOW — whether you keep working or are about to finish:

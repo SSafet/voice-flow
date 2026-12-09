@@ -183,13 +183,17 @@ final class WaveDotsView: NSView {
         render()
     }
 
+    override var isHidden: Bool {
+        didSet { updateTimer() }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateTimer()
     }
 
     private func updateTimer() {
-        let wanted = window != nil && model.animates
+        let wanted = window != nil && !isHidden && model.animates
         if wanted, timer == nil {
             lastTick = CACurrentMediaTime()
             let tick = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }

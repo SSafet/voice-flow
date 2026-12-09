@@ -523,19 +523,14 @@ extension AppDelegate: AgentsDataSource {
 
     func agentSessionRows() -> [AgentSessionRow] {
         let activeAssistantConversationId = agent?.currentSessionId
-        let assistantNumber = assistantPickerSessionId.flatMap { id in
-            slottedSessions().first { $0.id == id }?.slot
-        }
         let assistantRows: [AgentSessionRow] = (agent?.conversations ?? [])
             .filter { !$0.messages.isEmpty || $0.codexThreadId != nil || $0.turnState != .idle }
             .map { conversation in
-            let isActive = conversation.id == activeAssistantConversationId && assistantPickerEligible
             var preview = conversation.preview
             if preview.count > 120 { preview = String(preview.prefix(120)) + "…" }
             return AgentSessionRow(
                 id: conversation.id,
                 kind: .assistant,
-                number: isActive ? assistantNumber : nil,
                 name: conversation.title,
                 preview: preview,
                 time: Self.pushTimeFormatter.string(from: conversation.updatedAt),
@@ -551,29 +546,17 @@ extension AppDelegate: AgentsDataSource {
                 completed: conversation.completedAt != nil,
                 ghost: false)
         }
-        // Numbers stay ≡ the pill picker (⌃⌥N identity); the LIST order is
-        // latest activity first, per the mock. No-push sessions trail in
-        // picker order.
         let picker = pickerSessions().filter { !isAssistantPickerSession($0.id) }
         let pickerIds = Set(picker.map { $0.id })
-        // Consumed threads (every push done) have left the pill but stay
-        // browsable here until ✓-completed — numberless: they hold no
-        // ⌃⌥ slot anymore (ticket #17).
         let history = sessionPushes
             .filter { !pickerIds.contains($0.key) && !$0.value.isEmpty }
             .sorted { ($0.value.last?.at ?? .distantPast) > ($1.value.last?.at ?? .distantPast) }
             .map { (id: $0.key,
                     label: mcpServer.sessions.session($0.key)?.label
                         ?? sessionLabels[$0.key] ?? Self.senderLabel($0.value)) }
-        let slotted = slottedSessions().filter { !isAssistantPickerSession($0.id) }
-        let slottedIds = Set(slotted.map { $0.id })
-        // Eligible but unnumbered = the queue waiting for a freed slot
-        // (ticket VF-48: nine sticky numbers, overflow waits).
-        let queued = picker.filter { !slottedIds.contains($0.id) }
-        let entries: [(id: String, label: String, number: Int?)] =
-            slotted.map { ($0.id, $0.label, $0.slot) }
-            + queued.map { ($0.id, $0.label, nil) }
-            + history.map { ($0.id, $0.label, nil) }
+        let entries: [(id: String, label: String, eligible: Bool)] =
+            picker.map { ($0.id, $0.label, true) }
+            + history.map { ($0.id, $0.label, false) }
         let rows = entries.map { session -> (row: AgentSessionRow, at: Date?) in
             let queue = sessionPushes[session.id] ?? []
             let newest = queue.last
@@ -595,7 +578,6 @@ extension AppDelegate: AgentsDataSource {
             let row = AgentSessionRow(
                 id: session.id,
                 kind: .mcp,
-                number: session.number,
                 name: session.label,
                 preview: preview,
                 time: newest.map { Self.pushTimeFormatter.string(from: $0.at) } ?? "",
@@ -607,7 +589,7 @@ extension AppDelegate: AgentsDataSource {
                 running: false,
                 archived: archived,
                 completed: archived,
-                ghost: session.number != nil && mcpServer.sessions.session(session.id) == nil)
+                ghost: session.eligible && mcpServer.sessions.session(session.id) == nil)
             return (row, newest?.at)
         }
         let mcpRows = rows.sorted {
@@ -615,7 +597,7 @@ extension AppDelegate: AgentsDataSource {
             case let (a?, b?): return a > b
             case (_?, nil): return true
             case (nil, _?): return false
-            case (nil, nil): return ($0.row.number ?? .max) < ($1.row.number ?? .max)
+            case (nil, nil): return $0.row.name < $1.row.name
             }
         }.map { $0.row }
         return assistantRows + mcpRows
@@ -892,7 +874,6 @@ extension AppDelegate: AgentsDataSource {
             if playerContext?.sessionId == id.value { stopSpeechPlayback() }
             sessionPushes.removeValue(forKey: id.value)
             sessionLabels.removeValue(forKey: id.value)
-            sessionSlots.removeValue(forKey: id.value)
             _ = inbox.removeQueued(exactSession: id.value)
             _ = inbox.terminateWait(exactSession: id.value)
             overlayManager.removeAll(forSession: id.value)
@@ -1054,14 +1035,9 @@ extension AppDelegate: AgentsDataSource {
         agent.activeAssistant?.name ?? "Assistant"
     }
 
-    /// Live sources (a streaming reply) grow their queue after the context
-    /// is created — mirror the engine's queue into the context. Sentences
-    /// only ever append, so a count check is enough.
     private func syncPlayerSentences(_ context: PlayerContext) {
         guard context.sessionId == nil else { return }
-        let live = ttsController.queuedSentences
-        guard !live.isEmpty, context.sentences.first?.count != live.count else { return }
-        context.sentences = [live]
+        context.absorb(live: ttsController.queuedSentences)
     }
 
     private func readerState() -> ReaderState? {
