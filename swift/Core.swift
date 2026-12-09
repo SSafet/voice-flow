@@ -143,9 +143,9 @@ class UserSettings {
     static let shared = UserSettings()
     var dictationProvider: DictationProvider = .preferred
     var dictationModels: [String: String] = [:]
-    var dictationLanguages: [String] = SpokenLanguages.codes(Locale.preferredLanguages)
+    var dictationLanguages: [String] = []
     var sonioxRegion: SonioxRegion = .us
-    var geminiTranscriptionMode: GeminiTranscriptionMode = .verbatim
+    var dictationDropFillers = true
     var speechProvider: SpeechProvider = .openai
     var geminiSpeechModel: String = SpeechProvider.gemini.models[0].id
     var geminiSpeechVoice: String = SpeechProvider.gemini.defaultVoice
@@ -265,9 +265,7 @@ class UserSettings {
         if let v = dict["dictation_models"] as? [String: String] { dictationModels = v }
         if let v = dict["dictation_languages"] as? [String] { dictationLanguages = SpokenLanguages.codes(v) }
         if let v = (dict["soniox_region"] as? String).flatMap(SonioxRegion.init) { sonioxRegion = v }
-        if let v = (dict["gemini_transcription_mode"] as? String).flatMap(GeminiTranscriptionMode.init) {
-            geminiTranscriptionMode = v
-        }
+        if let v = dict["dictation_drop_fillers"] as? Bool { dictationDropFillers = v }
         if let v = (dict["speech_provider"] as? String).flatMap(SpeechProvider.init) { speechProvider = v }
         if let v = dict["gemini_speech_model"] as? String { geminiSpeechModel = SpeechProvider.gemini.model(v).id }
         if let v = dict["gemini_speech_voice"] as? String { geminiSpeechVoice = SpeechProvider.gemini.voice(v) }
@@ -367,7 +365,7 @@ class UserSettings {
             "dictation_models": dictationModels,
             "dictation_languages": dictationLanguages,
             "soniox_region": sonioxRegion.rawValue,
-            "gemini_transcription_mode": geminiTranscriptionMode.rawValue,
+            "dictation_drop_fillers": dictationDropFillers,
             "speech_provider": speechProvider.rawValue,
             "gemini_speech_model": geminiSpeechModel,
             "gemini_speech_voice": geminiSpeechVoice,

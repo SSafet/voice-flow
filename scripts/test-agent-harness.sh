@@ -232,6 +232,9 @@ compile_and_run speech_speed "${APP_SUPPORT_SOURCES[@]}" tests/speech_speed/main
 compile_and_run audio_recorder -D VOICE_FLOW_QA "${APP_SUPPORT_SOURCES[@]}" tests/audio_recorder/main.swift \
     -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework ApplicationServices \
     -framework Accelerate -framework Security -framework ScreenCaptureKit -lsqlite3
+compile_and_run speech_to_text -D VOICE_FLOW_QA "${APP_SUPPORT_SOURCES[@]}" tests/speech_to_text/*.swift \
+    -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework ApplicationServices \
+    -framework Accelerate -framework Security -framework ScreenCaptureKit -framework Network -lsqlite3
 compile_and_run overlay_contracts "${APP_SUPPORT_SOURCES[@]}" tests/overlay_contracts/main.swift \
     -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework ApplicationServices \
     -framework Accelerate -framework Security -framework ScreenCaptureKit -lsqlite3

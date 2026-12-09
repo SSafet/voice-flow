@@ -28,6 +28,7 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     private var pcm = Data()
     private var highPass = HighPassFilter()
     private var file: FileHandle?
+    private var onSamples: ((Data) -> Void)?
     private var failureObservers: [NSObjectProtocol] = []
 
     func start(microphone: String = UserSettings.shared.micDeviceUID) {
@@ -67,6 +68,14 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         queue.async {
             self.finish()
             completion()
+        }
+    }
+
+    func tap(_ handler: @escaping (Data) -> Void) {
+        queue.async {
+            guard case .recording = self.phase else { return }
+            handler(self.pcm)
+            self.onSamples = handler
         }
     }
 
@@ -116,6 +125,7 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         session = nil
         try? file?.close()
         file = nil
+        onSamples = nil
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
@@ -143,6 +153,7 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
 
     private func append(_ samples: Data) {
         pcm.append(samples)
+        onSamples?(samples)
         do {
             try file?.write(contentsOf: samples)
         } catch {

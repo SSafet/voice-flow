@@ -43,7 +43,6 @@ struct SpeechModel: Equatable, Identifiable {
 enum DictationProvider: String, CaseIterable {
     case soniox
     case openai
-    case gemini
     case openRouter = "openrouter"
     case local
 
@@ -53,8 +52,7 @@ enum DictationProvider: String, CaseIterable {
         switch self {
         case .soniox: return "Soniox"
         case .openai: return "OpenAI"
-        case .gemini: return "Gemini"
-        case .openRouter: return "Gemini through OpenRouter"
+        case .openRouter: return "Gemini (OpenRouter)"
         case .local: return "On this Mac"
         }
     }
@@ -63,7 +61,6 @@ enum DictationProvider: String, CaseIterable {
         switch self {
         case .soniox: return .soniox
         case .openai: return .openAI
-        case .gemini: return .gemini
         case .openRouter: return .openRouter
         case .local: return nil
         }
@@ -79,15 +76,15 @@ enum DictationProvider: String, CaseIterable {
                 SpeechModel(id: "gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
                             dollarsPerMinute: 0.003),
             ]
-        case .gemini:
-            return [
-                SpeechModel(id: "gemini-3.5-transcribe-live", label: "Transcribe Live", streams: true,
-                            dollarsPerMinute: 0.009),
-                SpeechModel(id: "gemini-3.5-transcribe", label: "Transcribe", streams: false, dollarsPerMinute: 0.005),
-            ]
         case .openRouter:
-            return [SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: false,
-                                dollarsPerMinute: 0.006)]
+            return [
+                SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: false,
+                            dollarsPerMinute: 0.006),
+                SpeechModel(id: "openai/gpt-transcribe", label: "GPT Transcribe", streams: false,
+                            dollarsPerMinute: 0.0045),
+                SpeechModel(id: "openai/gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
+                            dollarsPerMinute: 0.003),
+            ]
         case .local:
             return [SpeechModel(id: "on-device", label: "On-device", streams: false, dollarsPerMinute: 0)]
         }
@@ -111,18 +108,7 @@ enum SonioxRegion: String, CaseIterable {
     }
 
     var realtimeHost: String { self == .us ? "stt-rt.soniox.com" : "stt-rt.\(rawValue).soniox.com" }
-}
-
-enum GeminiTranscriptionMode: String, CaseIterable {
-    case verbatim
-    case smart
-
-    var label: String {
-        switch self {
-        case .verbatim: return "Every word"
-        case .smart: return "Drop fillers and false starts"
-        }
-    }
+    var apiHost: String { self == .us ? "api.soniox.com" : "api.\(rawValue).soniox.com" }
 }
 
 enum SpeechProvider: String, CaseIterable {
