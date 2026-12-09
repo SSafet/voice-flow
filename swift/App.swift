@@ -262,7 +262,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingAssistantWakeTurns: [PendingAssistantWakeTurn] = []
     private var processingAssistantWakeTurns = false
     private var assistantWakeInFlight = false
-    private var assistantPickerDismissed = false
+    var assistantPickerDismissed = false
     /// True only for an automatically routed wake turn whose full reply must
     /// not take over the closed-panel grown surface (VF-54).
     var assistantTurnUsesReceiptPresentation = false
@@ -421,6 +421,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let label = self.pickerSessions().first { $0.id == id }?.label ?? "session"
             if self.isAssistantPickerSession(id) {
                 self.assistantPickerDismissed = true
+                self.overlayManager.removeAll(forSession: id)
                 self.agent.markCurrentAssistantRepliesSeen()
                 if self.targetSessionId == id {
                     self.setTargetSession(self.firstAvailableTarget(excluding: id), announce: false)
@@ -513,6 +514,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let removed = self.assistantPickerLabel
                 let id = self.targetSessionId
                 self.assistantPickerDismissed = true
+                if let id { self.overlayManager.removeAll(forSession: id) }
                 self.agent.markCurrentAssistantRepliesSeen()
                 self.replyBubble.hide()
                 self.setTargetSession(self.firstAvailableTarget(excluding: id), announce: false)
@@ -1030,9 +1032,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         assistantWorkspaceCoordinator = AssistantWorkspaceCoordinator(
             agent: agent,
             jobStore: { [weak self] in self?.agentJobStore })
-        agent.onEmbeddedOverlayTool = { [weak self] arguments, conversationID in
+        agent.onEmbeddedOverlayTool = { [weak self] arguments, conversationID, foreground in
             guard let self else { throw AgentToolError.unavailable("Voice Flow ended") }
-            return try await self.handleEmbeddedOverlayTool(arguments, conversationID: conversationID)
+            return try await self.handleEmbeddedOverlayTool(
+                arguments, conversationID: conversationID, foreground: foreground)
         }
         agent.onEmbeddedUserTool = { [weak self] arguments, conversationID in
             guard let self else { throw AgentToolError.unavailable("Voice Flow ended") }
@@ -1182,7 +1185,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 store: store,
                 executor: AgentRuntimeJobExecutor(
                     environmentProvider: { [weak agent] conversationID in
-                        agent?.embeddedToolEnvironment(conversationID: conversationID)
+                        agent?.embeddedToolEnvironment(conversationID: conversationID, foreground: false)
                             ?? AgentToolEnvironment()
                     }))
             agentJobStore = store
@@ -3636,11 +3639,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Overlays whose owning session no longer exists are orphans the
             // user has no affordance to clear — sweep them (ticket #14).
             let known = Set(self.mcpServer.sessions.ordered().map { $0.id })
+            let activeSlug = self.agent?.activeAssistant?.slug
+            let conversationIDs = Set(self.agent?.conversations.map(\.id) ?? [])
             // Sticky labels leave with the stacks (and sessions) they name.
             self.sessionLabels = self.sessionLabels.filter {
                 self.sessionPushes[$0.key] != nil || known.contains($0.key)
             }
-            for owner in self.overlayManager.sessionsWithOverlays() where !known.contains(owner) {
+            for owner in self.overlayManager.sessionsWithOverlays() where !known.contains(owner)
+                && !LocalAssistantSessionAdapter.ownsLiveOverlays(
+                    owner, activeSlug: activeSlug, conversationIDs: conversationIDs) {
                 self.overlayManager.removeAll(forSession: owner)
             }
             if self.targetSessionId != nil,

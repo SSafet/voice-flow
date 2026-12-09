@@ -10,6 +10,7 @@
         "agent_permissions",
         "agent_prompt",
         "agent_supervisor",
+        "agent_tool_mcp",
         "agent_tools",
         "agents_navigation",
         "annotations",
@@ -26,7 +27,7 @@
         "claude_code_runtime",
         "cloud_sync",
         "cloud_sync_bridge",
-        "codex_appserver",
+        "codex_acp",
         "codex_runtime",
         "daily_focus",
         "data_sources",
@@ -763,6 +764,13 @@
       ]
     },
     {
+      "id": "live:codex_acp_screen_tool",
+      "runner": "live",
+      "suites": [
+        "codex_live_turn"
+      ]
+    },
+    {
       "id": "live:opencode_image_read",
       "runner": "live",
       "suites": [
@@ -1228,10 +1236,10 @@
       ]
     },
     {
-      "id": "tests/codex_appserver/main.swift",
+      "id": "tests/codex_acp/main.swift",
       "runner": "unit",
       "suites": [
-        "codex_appserver"
+        "codex_acp"
       ]
     },
     {
@@ -1281,6 +1289,13 @@
       "runner": "unit",
       "suites": [
         "cloud_sync_bridge"
+      ]
+    },
+    {
+      "id": "tests/agent_tool_mcp/main.swift",
+      "runner": "unit",
+      "suites": [
+        "agent_tool_mcp"
       ]
     }
   ]

@@ -21,7 +21,7 @@ Run one unit suite while developing:
 ./scripts/test-agent-harness.sh --unit --only backend_protocol
 ./scripts/test-agent-harness.sh --unit --only data_sources
 ./scripts/test-agent-harness.sh --unit --only capture_store
-./scripts/test-agent-harness.sh --unit --only codex_appserver
+./scripts/test-agent-harness.sh --unit --only codex_acp
 ./scripts/test-agent-harness.sh --unit --only opencode_http
 ./scripts/test-agent-harness.sh --unit --only workspace_ui
 ```

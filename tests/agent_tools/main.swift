@@ -154,11 +154,32 @@ for (arguments, label) in [
 let projection = AgentToolProjection(
     endpoint: URL(string: "http://127.0.0.1:1234/internal/tools")!, token: "token-canary")
 try projection.project(into: assistant)
-for name in AgentToolDispatcher.names {
-    let text = try String(contentsOf: root.appendingPathComponent(".opencode/tools/\(name).ts"))
+for spec in AgentToolCatalog.tools {
+    let text = try String(contentsOf: root.appendingPathComponent(".opencode/tools/\(spec.name).ts"))
     expect(text.contains("@opencode-ai/plugin") && text.contains("token-canary"),
-           "missing custom tool projection \(name)")
+           "missing custom tool projection \(spec.name)")
+    let description = String(
+        data: try JSONSerialization.data(withJSONObject: spec.description, options: [.fragmentsAllowed]),
+        encoding: .utf8)!
+    expect(text.contains("description: \(description)"),
+           "OpenCode projection of \(spec.name) drifted from the catalog description")
+    let schema = spec.mcpDefinition["inputSchema"] as? [String: Any]
+    let properties = schema?["properties"] as? [String: Any] ?? [:]
+    expect(Set(properties.keys) == Set(spec.parameters.map(\.name))
+           && spec.parameters.allSatisfy { text.contains("\($0.name): tool.schema") },
+           "MCP and OpenCode views of \(spec.name) list different parameters")
 }
+expect(AgentToolDispatcher.names == AgentToolCatalog.tools.map(\.name)
+       && AgentToolDispatcher.names.contains("voiceflow_overlay"),
+       "the dispatcher must serve exactly the catalog's tools")
+let overlaySpec = AgentToolCatalog.tools.first { $0.name == "voiceflow_overlay" }!
+expect(["circle", "arrow", "label", "rect", "line", "show_guide", "show_panel", "steps", "blocks"]
+        .allSatisfy(overlaySpec.description.contains),
+       "the overlay description must teach the annotate, guide, and panel payloads")
+let overlayRequired = (overlaySpec.mcpDefinition["inputSchema"] as? [String: Any])?["required"] as? [String]
+expect(overlayRequired == ["operation"], "overlay operation must be the one required argument")
+expect(JSONSerialization.isValidJSONObject(AgentToolCatalog.tools.map(\.mcpDefinition)),
+       "MCP tool definitions must serialize")
 let toolProjectionGroup = DispatchGroup()
 let toolProjectionQueue = DispatchQueue(
     label: "agent-tools-projection-race", attributes: .concurrent)

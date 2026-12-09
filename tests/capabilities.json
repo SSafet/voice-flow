@@ -784,14 +784,14 @@
     {
       "id": "RUN-02",
       "area": "runtime",
-      "name": "Codex starts and resumes sessions (app-server, exec fallback)",
+      "name": "Codex starts, resumes, and cancels sessions over ACP",
       "kind": "existing",
       "risk": "critical",
       "tests": [
         "tests/test_backend_protocol.py",
         "tests/codex_runtime/main.swift",
         "live:codex_new_resume",
-        "tests/codex_appserver/main.swift"
+        "tests/codex_acp/main.swift"
       ]
     },
     {
@@ -1266,6 +1266,18 @@
       "risk": "critical",
       "tests": [
         "security:tool_token_replay"
+      ]
+    },
+    {
+      "id": "TOL-11",
+      "area": "tools",
+      "name": "Codex and Claude Code reach the Voice Flow tools through a per-turn private MCP capability",
+      "kind": "new",
+      "risk": "critical",
+      "tests": [
+        "tests/agent_tool_mcp/main.swift",
+        "tests/codex_acp/main.swift",
+        "live:codex_acp_screen_tool"
       ]
     },
     {

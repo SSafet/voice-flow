@@ -108,7 +108,7 @@ enum ClaudeCodeProtocol {
     static func arguments(resumeSessionID: String?, newSessionID: String,
                           trustProfile: AgentTrustProfile, model: String?,
                           reasoningEffort: String?, extraDirectories: [String],
-                          instructions: String = "") -> [String] {
+                          instructions: String = "", mcpConfigPath: String? = nil) -> [String] {
         var args = [
             "-p",
             "--input-format", "stream-json",
@@ -116,12 +116,13 @@ enum ClaudeCodeProtocol {
             "--verbose",
             "--include-partial-messages",
             "--permission-mode", permissionMode(for: trustProfile),
-            // The user's own global settings and instructions apply; MCP
-            // servers do not — the assistant answers in the panel, it does
-            // not reach the user through tools.
             "--setting-sources", "user",
             "--strict-mcp-config",
         ]
+        if let mcpConfigPath {
+            args.append(contentsOf: ["--mcp-config", mcpConfigPath,
+                                     "--allowedTools", "mcp__\(AgentToolGrant.serverName)"])
+        }
         if trustProfile == .unattended { args.append("--dangerously-skip-permissions") }
         if !instructions.isEmpty {
             args.append(contentsOf: ["--append-system-prompt", instructions])
@@ -142,6 +143,16 @@ enum ClaudeCodeProtocol {
             args.append(contentsOf: extraDirectories)
         }
         return args
+    }
+
+    static func mcpConfig(_ server: AgentToolMCPServer) -> Data {
+        let entry: [String: Any] = [
+            "type": "http",
+            "url": server.url.absoluteString,
+            "headers": Dictionary(server.headers.map { ($0.name, $0.value) }, uniquingKeysWith: { $1 }),
+        ]
+        return (try? JSONSerialization.data(
+            withJSONObject: ["mcpServers": [server.name: entry]], options: [.sortedKeys])) ?? Data()
     }
 
     /// One stream-json user message: the prompt plus screenshots as base64
@@ -204,6 +215,11 @@ final class ClaudeCodeAgentRuntime: AgentRuntime {
 
     private let lock = NSLock()
     private var active: [UUID: Process] = [:]
+    private let toolServer: AgentToolServer
+
+    init(toolServer: AgentToolServer = .shared) {
+        self.toolServer = toolServer
+    }
 
     static func findBinary() -> String? {
         var candidates = [
@@ -277,6 +293,37 @@ final class ClaudeCodeAgentRuntime: AgentRuntime {
             emit(.failed(failure))
             throw failure
         }
+        let capability: String
+        let tools: AgentToolGrant
+        let configURL = VoiceFlowPaths.shared.directory("runtime/claude-code")
+            .appendingPathComponent("\(request.turnID.uuidString.lowercased()).mcp.json")
+        do {
+            tools = try AgentToolGrant.prepare(
+                turnID: request.turnID, conversationID: request.conversationID,
+                assistant: request.assistant, directory: request.workingDirectory,
+                trustProfile: request.trustProfile, server: toolServer)
+            capability = try AgentToolGrant.newCapability()
+            guard FileManager.default.createFile(
+                atPath: configURL.path, contents: ClaudeCodeProtocol.mcpConfig(tools.mcpServer(capability: capability)),
+                attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        } catch {
+            let failure = AgentRuntimeFailure(
+                code: "claude_tools_unavailable", message: error.localizedDescription, retryable: true)
+            emit(.failed(failure))
+            throw failure
+        }
+        defer { try? FileManager.default.removeItem(at: configURL) }
+        return try await AgentToolSessionRegistry.shared.withSession(tools.session(capability: capability)) {
+            try await runProcess(request, binary: binary, binding: binding,
+                                 mcpConfigPath: configURL.path, emit: emit)
+        }
+    }
+
+    private func runProcess(_ request: AgentTurnRequest, binary: String, binding: RuntimeBinding?,
+                            mcpConfigPath: String,
+                            emit: @escaping (AgentRuntimeEvent) -> Void) async throws -> AgentTurnResult {
         let newSessionID = UUID().uuidString.lowercased()
         let sessionID = binding?.externalSessionID ?? newSessionID
         let proc = Process()
@@ -287,7 +334,8 @@ final class ClaudeCodeAgentRuntime: AgentRuntime {
             model: request.model?.model,
             reasoningEffort: request.model?.reasoningEffort,
             extraDirectories: request.extraWritableRoots,
-            instructions: request.instructions)
+            instructions: request.instructions,
+            mcpConfigPath: mcpConfigPath)
         proc.environment = Self.sanitizedEnvironment()
         proc.currentDirectoryURL = request.workingDirectory
         let stdin = Pipe()
