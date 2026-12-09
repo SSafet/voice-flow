@@ -329,8 +329,8 @@ final class Rig {
             },
             outputPatience: outputPatience, interruptionGrace: interruptionGrace)
         tts.onFailure = { [weak self] in self?.failures.append($0) }
-        tts.onQueuedSpeechFinished = { [weak self] in self?.finishes += 1 }
-        tts.onQueuedChunkChanged = { [weak self] chunk, _ in self?.chunks.append(chunk) }
+        tts.onQueuedSpeechFinished = { [weak self] _ in self?.finishes += 1 }
+        tts.onQueuedChunkChanged = { [weak self] _, chunk, _ in self?.chunks.append(chunk) }
     }
 
     func read(_ sentences: [String], speed: Double = 1, voice: String = "marin") {
@@ -356,6 +356,8 @@ final class Rig {
         return heard
     }
 }
+
+func near(_ value: Double, _ target: Double, _ tolerance: Double) -> Bool { abs(value - target) <= tolerance }
 
 func audibleSeconds(_ samples: [Float]) -> Double {
     Double(stride(from: 0, to: samples.count, by: 240).filter { start in

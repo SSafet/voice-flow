@@ -660,8 +660,6 @@ final class WorkflowWatcher {
 
     func applySettings() { scheduler.applySettings() }
 
-    func statusLine() -> String { scheduler.statusLine() }
-
 #if VOICE_FLOW_QA
     /// Exercise the same watcher-bus callback used by coalesced desktop
     /// actions without collecting the user's real screen archive.

@@ -48,6 +48,7 @@
         "player",
         "qa_control",
         "queue_editor",
+        "reader",
         "sandbox_containment",
         "source_review",
         "source_review_transport",
@@ -58,6 +59,7 @@
         "system_agents",
         "voice_flow_paths",
         "watcher_bus",
+        "wave_dots",
         "window_placement",
         "workspace_ui"
       ]
@@ -525,7 +527,7 @@
       ]
     },
     {
-      "id": "e2e:double_select_speech",
+      "id": "e2e:grown_speaker_speech",
       "runner": "e2e",
       "suites": [
         "signed_e2e"
@@ -686,7 +688,7 @@
       ]
     },
     {
-      "id": "e2e:session_slots",
+      "id": "e2e:pill_click_unread",
       "runner": "e2e",
       "suites": [
         "signed_e2e"
@@ -714,7 +716,7 @@
       ]
     },
     {
-      "id": "e2e:unread_ring",
+      "id": "e2e:unread_dot",
       "runner": "e2e",
       "suites": [
         "signed_e2e"
@@ -1296,6 +1298,20 @@
       "runner": "unit",
       "suites": [
         "agent_tool_mcp"
+      ]
+    },
+    {
+      "id": "tests/reader/main.swift",
+      "runner": "unit",
+      "suites": [
+        "reader"
+      ]
+    },
+    {
+      "id": "tests/wave_dots/main.swift",
+      "runner": "unit",
+      "suites": [
+        "wave_dots"
       ]
     }
   ]

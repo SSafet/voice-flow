@@ -523,19 +523,14 @@ extension AppDelegate: AgentsDataSource {
 
     func agentSessionRows() -> [AgentSessionRow] {
         let activeAssistantConversationId = agent?.currentSessionId
-        let assistantNumber = assistantPickerSessionId.flatMap { id in
-            slottedSessions().first { $0.id == id }?.slot
-        }
         let assistantRows: [AgentSessionRow] = (agent?.conversations ?? [])
             .filter { !$0.messages.isEmpty || $0.codexThreadId != nil || $0.turnState != .idle }
             .map { conversation in
-            let isActive = conversation.id == activeAssistantConversationId && assistantPickerEligible
             var preview = conversation.preview
             if preview.count > 120 { preview = String(preview.prefix(120)) + "…" }
             return AgentSessionRow(
                 id: conversation.id,
                 kind: .assistant,
-                number: isActive ? assistantNumber : nil,
                 name: conversation.title,
                 preview: preview,
                 time: Self.pushTimeFormatter.string(from: conversation.updatedAt),
@@ -551,29 +546,17 @@ extension AppDelegate: AgentsDataSource {
                 completed: conversation.completedAt != nil,
                 ghost: false)
         }
-        // Numbers stay ≡ the pill picker (⌃⌥N identity); the LIST order is
-        // latest activity first, per the mock. No-push sessions trail in
-        // picker order.
         let picker = pickerSessions().filter { !isAssistantPickerSession($0.id) }
         let pickerIds = Set(picker.map { $0.id })
-        // Consumed threads (every push done) have left the pill but stay
-        // browsable here until ✓-completed — numberless: they hold no
-        // ⌃⌥ slot anymore (ticket #17).
         let history = sessionPushes
             .filter { !pickerIds.contains($0.key) && !$0.value.isEmpty }
             .sorted { ($0.value.last?.at ?? .distantPast) > ($1.value.last?.at ?? .distantPast) }
             .map { (id: $0.key,
                     label: mcpServer.sessions.session($0.key)?.label
                         ?? sessionLabels[$0.key] ?? Self.senderLabel($0.value)) }
-        let slotted = slottedSessions().filter { !isAssistantPickerSession($0.id) }
-        let slottedIds = Set(slotted.map { $0.id })
-        // Eligible but unnumbered = the queue waiting for a freed slot
-        // (ticket VF-48: nine sticky numbers, overflow waits).
-        let queued = picker.filter { !slottedIds.contains($0.id) }
-        let entries: [(id: String, label: String, number: Int?)] =
-            slotted.map { ($0.id, $0.label, $0.slot) }
-            + queued.map { ($0.id, $0.label, nil) }
-            + history.map { ($0.id, $0.label, nil) }
+        let entries: [(id: String, label: String, eligible: Bool)] =
+            picker.map { ($0.id, $0.label, true) }
+            + history.map { ($0.id, $0.label, false) }
         let rows = entries.map { session -> (row: AgentSessionRow, at: Date?) in
             let queue = sessionPushes[session.id] ?? []
             let newest = queue.last
@@ -595,7 +578,6 @@ extension AppDelegate: AgentsDataSource {
             let row = AgentSessionRow(
                 id: session.id,
                 kind: .mcp,
-                number: session.number,
                 name: session.label,
                 preview: preview,
                 time: newest.map { Self.pushTimeFormatter.string(from: $0.at) } ?? "",
@@ -607,7 +589,7 @@ extension AppDelegate: AgentsDataSource {
                 running: false,
                 archived: archived,
                 completed: archived,
-                ghost: session.number != nil && mcpServer.sessions.session(session.id) == nil)
+                ghost: session.eligible && mcpServer.sessions.session(session.id) == nil)
             return (row, newest?.at)
         }
         let mcpRows = rows.sorted {
@@ -615,7 +597,7 @@ extension AppDelegate: AgentsDataSource {
             case let (a?, b?): return a > b
             case (_?, nil): return true
             case (nil, _?): return false
-            case (nil, nil): return ($0.row.number ?? .max) < ($1.row.number ?? .max)
+            case (nil, nil): return $0.row.name < $1.row.name
             }
         }.map { $0.row }
         return assistantRows + mcpRows
@@ -840,10 +822,9 @@ extension AppDelegate: AgentsDataSource {
             overlayManager.removeAll(forSession: id.value)
             _ = mcpServer.sessions.close(id.value)
             if targetSessionId == id.value {
-                setTargetSession(firstAvailableTarget(excluding: id.value), announce: false)
+                setTargetSession(firstAvailableTarget(excluding: id.value))
             }
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
         replyBubble.showTransient("thread completed", seconds: 4)
@@ -865,7 +846,6 @@ extension AppDelegate: AgentsDataSource {
             inbox.clearUserClosed(id.value)
             reopenStack(id.value)
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
     }
@@ -894,17 +874,15 @@ extension AppDelegate: AgentsDataSource {
             if playerContext?.sessionId == id.value { stopSpeechPlayback() }
             sessionPushes.removeValue(forKey: id.value)
             sessionLabels.removeValue(forKey: id.value)
-            sessionSlots.removeValue(forKey: id.value)
             _ = inbox.removeQueued(exactSession: id.value)
             _ = inbox.terminateWait(exactSession: id.value)
             overlayManager.removeAll(forSession: id.value)
             _ = mcpServer.sessions.close(id.value)
             if currentPushSessionId == id.value { currentPushSessionId = nil }
             if targetSessionId == id.value {
-                setTargetSession(firstAvailableTarget(excluding: id.value), announce: false)
+                setTargetSession(firstAvailableTarget(excluding: id.value))
             }
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
         replyBubble.showTransient("thread deleted", seconds: 4)
@@ -974,18 +952,19 @@ extension AppDelegate: AgentsDataSource {
             presentSpeechFailure(error.localizedDescription)
             return
         }
+        guard let reading = ttsController.reading else { return }
         playerContext = PlayerContext(
             source: .sessionStack(id: sessionId, indices: indices),
-            sentences: sentences)
+            reading: reading, sentences: sentences)
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
-        refreshPlayerSurface(karaoke: true)
+        refreshPlayerSurface()
     }
 
     /// Every read-aloud that isn't a session stack lands here (VF-48
     /// unification): sentence-split the text and run it through the same
     /// queued player, so replies, selections, the Speech drawer and the
-    /// HTTP API all get the band/waveform/karaoke/transport sessions have.
+    /// HTTP API all get the one reader sessions have.
     @discardableResult
     func speakTextThroughPlayer(_ text: String, source: PlayerContext.Source,
                                         request baseRequest: TTSRequest? = nil,
@@ -1000,9 +979,11 @@ extension AppDelegate: AgentsDataSource {
            SpeechSanitizer.hasHeavyContent(text) {
             replyBubble.showTransient("preparing speech…", seconds: 2)
             let original = text
+            let asked = ttsController.requests
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let polished = await SpeechCleanupLLM.shared.cleanup(original)
+                guard self.ttsController.requests == asked else { return }
                 _ = self.speakTextThroughPlayer(
                     polished ?? SpeechSanitizer.sanitize(original), source: source,
                     request: baseRequest, showSettingsOnMissingKey: showSettingsOnMissingKey,
@@ -1018,8 +999,8 @@ extension AppDelegate: AgentsDataSource {
         } else {
             speakable = SpeechSanitizer.sanitize(text)
         }
-        let sentences = SpeechSentencer.sentences(of: speakable)
-        guard !sentences.isEmpty else { return "Nothing to read." }
+        let paragraphs = SpeechSentencer.paragraphs(of: speakable)
+        guard !paragraphs.isEmpty else { return "Nothing to read." }
         var request = baseRequest ?? chatPanel.currentTTSRequest()
         request.text = text
         let normalized = request.normalized()
@@ -1027,7 +1008,7 @@ extension AppDelegate: AgentsDataSource {
         if playerContext != nil { finalizeSpeechConsumption() }
         do {
             try ttsController.beginQueuedSpeech(
-                sentences: sentences, voice: normalized.voice, speed: normalized.speed,
+                sentences: paragraphs.flatMap { $0 }, voice: normalized.voice, speed: normalized.speed,
                 instructions: normalized.instructions)
         } catch {
             let message = error.localizedDescription
@@ -1043,8 +1024,9 @@ extension AppDelegate: AgentsDataSource {
             }
             return message
         }
-        playerContext = PlayerContext(source: source, sentences: [sentences])
-        refreshPlayerSurface(karaoke: true)
+        guard let reading = ttsController.reading else { return nil }
+        playerContext = PlayerContext(source: source, reading: reading, sentences: paragraphs)
+        refreshPlayerSurface()
         return nil
     }
 
@@ -1053,111 +1035,45 @@ extension AppDelegate: AgentsDataSource {
         agent.activeAssistant?.name ?? "Assistant"
     }
 
-    /// Live sources (a streaming reply) grow their queue after the context
-    /// is created — mirror the engine's queue into the context. Sentences
-    /// only ever append, so a count check is enough.
     private func syncPlayerSentences(_ context: PlayerContext) {
         guard context.sessionId == nil else { return }
-        let live = ttsController.queuedSentences
-        guard !live.isEmpty, context.sentences.first?.count != live.count else { return }
-        context.sentences = [live]
+        context.absorb(live: ttsController.queuedSentences)
     }
 
-    /// The player band's current state, or nil when no sentence queue is
-    /// alive. One shape for every source (VF-48 unification). Main thread.
-    private func playerStateSnapshot(compactTitle: Bool) -> FloatingIndicator.PlayerState? {
-        guard let context = playerContext,
-              ttsController.queuedSpeechActive,
-              let chunk = ttsController.queuedChunkIndex else { return nil }
+    private func readerState() -> ReaderState? {
+        guard let context = playerContext, let reading = ttsController.reading,
+              context.reading == reading else { return nil }
         syncPlayerSentences(context)
-        let map = context.map
-        let position = map.position(ofChunk: chunk)
         let title: String
         switch context.source {
-        case .sessionStack(let id, _):
-            let progress = "\(position.item + 1)/\(map.itemCount)"
-            let label = sessionLabels[id]
-                ?? pickerSessions().first { $0.id == id }?.label
-                ?? "session"
-            title = compactTitle ? progress : "\(label) · \(progress)"
-        case .assistantReply(let name):
-            title = name
-        case .text(let name):
-            title = name
+        case .sessionStack(let id, _): title = sessionLabels[id] ?? "Session"
+        case .assistantReply(let name), .text(let name): title = name
         }
-        return FloatingIndicator.PlayerState(
-            title: title,
-            playing: !ttsController.isPaused,
-            envelope: ttsController.audioEnvelope(buckets: 18),
-            // The bar reads over the WHOLE queue, same scale the scrubber
-            // seeks in — one mental model (Safet QA).
-            fraction: (Double(chunk) + 0.5) / Double(max(1, map.totalChunks)),
-            speed: ttsController.queuedSpeed ?? UserSettings.shared.ttsSpeed)
-    }
-
-    /// One playback surface at a time (ticket VF-48): the grown stack
-    /// carries the band while it shows the playing session; otherwise the
-    /// one-line strip carries it. Karaoke re-renders only on sentence
-    /// boundaries, not on every status tick. Main thread.
-    func refreshPlayerSurface(karaoke: Bool = false) {
-        // Which grown surface (if any) owns the playing content?
-        let onGrownSurface: Bool
-        switch playerContext?.source {
-        case .sessionStack(let id, _):
-            onGrownSurface = indicator.isGrownVisible && currentPushSessionId == id
-        case .assistantReply:
-            onGrownSurface = indicator.isGrownAssistantConversationVisible
-        case .text, .none:
-            onGrownSurface = false
-        }
-        guard let state = playerStateSnapshot(compactTitle: onGrownSurface) else {
-            indicator.setGrownPlayer(speechFailureNote.map {
-                FloatingIndicator.PlayerState(title: $0, playing: false, envelope: [],
-                                              fraction: 0, speed: UserSettings.shared.ttsSpeed)
-            })
-            indicator.hidePlayerStrip()
-            return
-        }
-        if onGrownSurface {
-            // Karaoke first (it relayouts and restores the dots), the band
-            // second (it claims the bottom band back). A still-streaming
-            // reply keeps its delta renderer — karaoke starts once the
-            // full text landed, so the two never fight for the text view.
-            if karaoke, let context = playerContext, !context.streaming,
-               let chunk = ttsController.queuedChunkIndex {
-                let position = context.map.position(ofChunk: chunk)
-                indicator.renderGrownKaraoke(items: context.sentences,
-                                             currentItem: position.item,
-                                             currentSentence: position.sentence)
-            }
-            indicator.setGrownPlayer(state)
-        } else if indicator.isGrownVisible {
-            // Some OTHER view holds the pill while audio plays: the band
-            // still renders on it — full title, transport, waveform, no
-            // karaoke — so playback is never invisible and uncontrollable
-            // (interaction audit C2/C9).
-            indicator.setGrownPlayer(state)
+        let playback: WaveDotsMode
+        if ttsController.isPaused {
+            playback = .paused
         } else {
-            indicator.setGrownPlayer(nil)
-            indicator.showPlayerStrip(state)
+            playback = ttsController.status.phase == .playing ? .speaking : .thinking
         }
+        return ReaderState(reading: reading, title: title, paragraphs: context.sentences,
+                           current: ttsController.queuedChunkIndex, playback: playback,
+                           speed: ttsController.queuedSpeed ?? UserSettings.shared.ttsSpeed)
     }
 
-    /// The waveform is the scrubber over the WHOLE queue (Safet QA:
-    /// clicking the end must land at the end): a click/drag maps its
-    /// fraction onto the full sentence run. Seek unit stays the sentence.
-    func playerSeek(messageFraction: Double) {
-        guard let context = playerContext else { return }
-        syncPlayerSentences(context)
-        let total = context.map.totalChunks
-        guard total > 0 else { return }
-        let target = max(0, min(total - 1, Int(messageFraction * Double(total))))
-        ttsController.skipQueuedSpeech(to: target)
+    func refreshPlayerSurface() {
+        guard let state = readerState() else { return indicator.hideReader() }
+        indicator.showReader(state)
+    }
+
+    func playerSkip(reading: Int, sentence: Int) {
+        guard playerContext?.reading == reading, ttsController.reading == reading else { return }
+        ttsController.skipQueuedSpeech(to: sentence)
+        refreshPlayerSurface()
     }
 
     func playerAdjustSpeed(_ delta: Double) {
         let current = ttsController.queuedSpeed ?? UserSettings.shared.ttsSpeed
-        let clamped = max(0.25, min(4.0, current + delta))
+        let clamped = max(0.25, min(4.0, ((current + delta) * 10).rounded() / 10))
         ttsController.setQueuedSpeed(clamped)
         // VF-56: the chip is a real setting, not a per-playback tweak — it
         // persists, works with nothing playing, and the Speech drawer +
@@ -1236,17 +1152,9 @@ extension AppDelegate: AgentsDataSource {
     }
 
     func presentSpeechFailure(_ message: String) {
-        guard indicator.isGrownVisible else {
-            replyBubble.showTransient(message, seconds: 6, isError: true)
-            return
-        }
-        speechFailureNote = message
         refreshPlayerSurface()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-            guard let self, self.speechFailureNote == message else { return }
-            self.speechFailureNote = nil
-            self.refreshPlayerSurface()
-        }
+        replyBubble.hide()
+        indicator.flashMessage(message, seconds: 6, isError: true)
     }
 
     private func playerSkipSentence(_ delta: Int) {
@@ -1267,8 +1175,6 @@ extension AppDelegate: AgentsDataSource {
     /// nothing else happens.
     func playerStop() {
         ttsController.stop()
-        indicator.hidePlayerStrip()
-        indicator.setGrownPlayer(nil)
         refreshPlayerSurface()
     }
 
@@ -1276,13 +1182,11 @@ extension AppDelegate: AgentsDataSource {
     /// fully behind the playhead are spoken (a soft tick marks each
     /// boundary); the one under it keeps a resume point so stopping never
     /// loses the place. Main thread.
-    func handlePlayerChunkChange(_ chunk: Int) {
-        guard let context = playerContext else { return }
+    func handlePlayerChunkChange(_ chunk: Int, reading: Int) {
+        guard let context = playerContext, context.reading == reading else { return }
         guard let sid = context.sessionId, let indices = context.sessionIndices,
               var queue = sessionPushes[sid] else {
-            // Sources without consumption (reply, selection, drawer) just
-            // advance the karaoke and the band.
-            refreshPlayerSurface(karaoke: true)
+            refreshPlayerSurface()
             return
         }
         let position = context.map.position(ofChunk: chunk)
@@ -1302,14 +1206,14 @@ extension AppDelegate: AgentsDataSource {
         }
         sessionPushes[sid] = queue
         chatPanel.refreshAgents()
-        refreshPlayerSurface(karaoke: true)
+        refreshPlayerSurface()
     }
 
     /// Natural end of the whole stack: everything is heard, the end tone
     /// sounds — and deliberately NOTHING else happens (Safet's call: the
     /// end of a stack is where the user decides what's next). Main thread.
-    func handlePlayerQueueFinished() {
-        if let context = playerContext, let sid = context.sessionId,
+    func handlePlayerQueueFinished(reading: Int) {
+        if let context = playerContext, context.reading == reading, let sid = context.sessionId,
            let indices = context.sessionIndices, var queue = sessionPushes[sid] {
             for index in indices where queue.indices.contains(index) {
                 queue[index].spoken = true
@@ -1327,39 +1231,14 @@ extension AppDelegate: AgentsDataSource {
     /// speakSessionUnconsumed leaves generating/playing — natural finish,
     /// stop, barge-in, or error — its pushes become done history and the
     /// thread leaves the pill's quick surfaces. Main thread.
-    func settleSpeechConsumption(_ phase: TTSPlaybackPhase) {
-        guard let context = playerContext else { return }
-        switch phase {
-        case .generating, .playing:
-            context.playbackSeen = true
-        case .idle, .ready, .error:
-            // Ignore transitions from before our request actually started.
-            guard context.playbackSeen else { return }
-            // A paused player is not finished (ticket VF-48): the sentence
-            // queue is still active, just silent — nothing settles yet.
-            if ttsController.queuedSpeechActive { return }
-            finalizeSpeechConsumption()
-        }
+    func settleSpeechConsumption() {
+        guard let context = playerContext, ttsController.reading != context.reading else { return }
+        finalizeSpeechConsumption()
     }
 
     func finalizeSpeechConsumption() {
         guard let context = playerContext else { return }
         playerContext = nil
-        // The compact karaoke window opens back up once listening ends —
-        // the full text returns, everything marked heard (dimmed).
-        let ownedGrown: Bool
-        switch context.source {
-        case .sessionStack(let id, _):
-            ownedGrown = indicator.isGrownVisible && currentPushSessionId == id
-        case .assistantReply:
-            ownedGrown = indicator.isGrownAssistantConversationVisible
-        case .text:
-            ownedGrown = false
-        }
-        if ownedGrown, !context.streaming {
-            indicator.renderGrownKaraoke(items: context.sentences,
-                                         currentItem: -1, currentSentence: 0)
-        }
         // Only session stacks have consumption to settle.
         guard let sid = context.sessionId, let indices = context.sessionIndices,
               var queue = sessionPushes[sid] else { return }
@@ -1373,7 +1252,6 @@ extension AppDelegate: AgentsDataSource {
             queue[index].seen = true
         }
         sessionPushes[sid] = queue
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
     }

@@ -30,4 +30,5 @@ _ = NSApplication.shared
 runRowAccessibilityTests()
 runComposerTests()
 runWorkspaceEditorTests()
+runPanelTests()
 print("workspace UI tests passed")

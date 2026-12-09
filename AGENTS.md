@@ -44,9 +44,10 @@ from the settings when it starts, and keeps them until it ends.
 Both providers share `tts_speed` and `tts_instructions`. Speed is the local
 playback rate in `SpeechOutput`, so it costs nothing. A voice that the chosen
 provider does not have falls back to that provider's chosen voice
-(`TTSRequest.normalized`). Settings → Voice holds the provider, the key, the
-model with its price per minute, the voice with a Preview button, the speed
-and the style. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
+(`TTSRequest.normalized`). The panel's Settings → Read aloud group holds the
+provider, the key, the voice with a Preview button, the speed and the style;
+the model with its price per minute is under Settings → Advanced → Read aloud
+details. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
 models, prices and voices. Failure messages name the provider, and a key
 failure names the service that issued the key (`SpeechFailure.message`). The proof is `--unit --only speech_playback`, which
 runs both providers against loopback fakes.
@@ -154,10 +155,9 @@ Agent containment (the kernel sandbox, egress proxy, app-side OpenCode updates a
 
 ## Data workspace (VF-64)
 
-The main ChatPanel now uses a persistent workspace sidebar: Now, Inbox, Threads,
-Data, Assistants, Automations, Speech, Settings. Default size is 920×680 points,
-clamped to the pill display; the small layout is 720×540. The notification pill
-is unchanged. Settings embeds the same SettingsStore-backed controls in the panel.
+Data sources, automations and assistants live under the panel's Settings →
+Advanced (`AdvancedSurface` in `swift/PanelRoute.swift`), each as its own page
+with Back to Settings.
 
 `DataSourceStore` / `SourceCollector` own a separate local registry and immutable
 copies (`sources-registry.json`, `source-collection-status.json`,
@@ -183,78 +183,45 @@ Design and proof map: `design/vf64/implementation-and-proof.md`.
 
 ## Primary surface: the ChatPanel
 
-The app's main window is **`ChatPanel`** (`swift/Panel.swift`) — a borderless
-floating panel anchored to the little pill (`FloatingIndicator`). Its persistent
-sidebar is **Now · Inbox · Queue · Threads · Data · Assistants · Automations ·
-Speech · Settings** (`WorkspaceDestination`). `ChatTab` remains an internal Inbox/Agents
-routing adapter; it is not the visible navigation.
+Mac frontend decisions (Mock 1, no numbered sessions, wave-dots, the reader):
+`.agents/decisions/mac-frontend.md` (read before changing the pill, panel or
+read aloud).
 
-- **Inbox** — everything the user said, with a destination: the dictation
-  history (`DictationsView` in `swift/UI.swift`), filtered by destination chips.
-- **Agents** — every agent talking to the user (`AgentsView` in
-  `swift/AgentsView.swift`): one row per MCP session plus the assistant;
-  opening a row shows that session's thread. The assistant conversation is
-  **that same thread view** — the only assistant surface: its header row
-  composer is a session bar pinned under the thread: access mode (the
-  capability dial as one word), + attach, mic, snap on the left; live status,
-  runtime (Codex · OpenCode · Claude Code), model, reasoning effort (the one
-  shared setting), and Send/Stop on the right — and it stays up while the
-  turn runs, so a draft typed meanwhile is kept. Model choices are per
-  runtime: `codex_model` (from `~/.codex/models_cache.json`),
-  `claude_code_model` (the CLI's aliases fable · opus · sonnet · haiku; the
-  version each alias ran last is learned from every turn's `system/init`
-  event into `claude-models.json` — `ClaudeModelCatalog` — and shown as
-  "Fable · claude-fable-5-1"; the file also records the CLI binary's
-  identity, and when the CLI changes the app re-resolves every alias in
-  the background with one minimal turn each, logs it to app.log, and
-  relabels the open picker), `agent_model` (OpenRouter). The composer's
-  pick is stored on the conversation (`preferredModels`); the Settings
-  value is the default and shows as "Default (…)". `ChatPanel` no longer owns a chat of its own; it routes
-  (`openAssistantConversation`, `setActivity`, `addNote` → a 6 s strip).
-  `AgentsDestination.navigation` retains **Now · Threads · Setup** for standalone
-  callers; the primary panel uses the workspace sidebar. The panel starts on **Now**,
-  which answers "what is here for me?": NEEDS YOU (asks, blocked/failed
-  automations), RUNNING NOW, and UNREAD (open threads with unseen output,
-  newest first — `AgentsNowSnapshot` in `swift/AgentsNavigation.swift`).
-  "All clear" appears only when all three are empty; the Now badge still
-  counts asks/blocks only. **Assistants** includes the SYSTEM agents;
-  In standalone mode the `.automations` destination still exists for deep links and lights the Setup item.
-  **Automations** is a separate workspace destination. The automation
-  search field and filter chips appear only from 6 automations up.
-  `AgentsView.refresh()` memoizes: on a read surface (destination, thread,
-  search) identical row inputs skip the rebuild (`RefreshInputs`), so the
-  ~20 refresh call sites cost nothing when nothing changed. When a thread
-  does rebuild, its message rows persist across rebuilds keyed by message
-  id (`threadRowCache` / `ThreadMessageRow`, updated in place; scoped to
-  the open thread) — a 31-message thread rebuilds in ~12 ms instead of ~40.
-  The panel header's voice-replies / computer-control / Clear icons act on
-  the assistant conversation and show only while it is on screen
-  (`ChatPanel.updateHeaderScope`); Search, Annotate, and Close remain in the
-  header, and Settings stays in the sidebar.
-  The **Assistants** destination also carries a **SYSTEM** section: the three
-  agents the app runs on its own behalf — continuity router, speech cleanup,
-  and speech (`SystemAgentStore`, `swift/SystemAgents.swift`). Identities are
-  fixed (no create/delete); model, reasoning, and the leading instructions
-  brief are editable, and every call site resolves its config at call time so
-  a change lands on the next run with no restart. The delimited data blocks
-  and JSON schema around the brief stay in code — dropping them would turn
-  each turn into a silent fallback. Each row's **Test now** runs the real path
-  once and reports what came back. The speech agent's instructions are the
-  existing `tts_instructions` setting, not a second copy.
+The main window is **`ChatPanel`** (`swift/Panel.swift`), a borderless panel
+that grows out of the pill (`FloatingIndicator`). `PanelRoute`
+(`swift/PanelRoute.swift`) is the only navigation: `floraList`,
+`floraThread`, `inbox`, `settings`, `readAloud` and `advanced(...)`, with one
+size table (compact for the list, Inbox, Settings and Read aloud, larger for a
+thread and the Advanced pages). The top bar shows two tabs (FLORA, Inbox) and
+three icons (Draw, Read aloud, Settings) plus Close; sub-pages show `‹ Back`
+and a title.
 
-**Speech** shows `TTSView` (paste text and play it through the shared TTS engine)
-from the sidebar, retaining the prior destination for return navigation.
-`MessagesView` (`swift/UI.swift`) still exists but is
-store-only — it writes the `messages.json` archive and is never added to the
-view hierarchy. The menu-bar "Dictation History" item and the pill's context
-menu open the panel on the Inbox tab.
+- **FLORA** lists recent FLORA conversations, newest first, unread rows
+  bright, with `+ New chat`. MCP sessions never appear here. A row opens the
+  flat thread view from `AgentsView` with the session bar composer (access
+  mode, attach, mic, snap; runtime, model, effort, Send/Stop). Model choices
+  are per runtime: `codex_model`, `claude_code_model` (aliases resolved by
+  `ClaudeModelCatalog` into `claude-models.json`), `agent_model`
+  (OpenRouter). The composer's pick is stored on the conversation
+  (`preferredModels`); the Settings value is the default.
+- **Inbox** shows dictation history (`DictationsView`, `swift/UI.swift`) with
+  All / Kept / Failed chips. A row click copies its text. Recordings that were
+  never delivered (`PendingAudioStore`) are pinned on top with Play, Send
+  again and Discard.
+- **Settings** is the single settings surface (the menu bar's `Settings…`
+  opens it): Dictation, Read aloud, FLORA, Shortcuts & Phone Sync, and an
+  Advanced list (assistants and system agents, automations, data sources,
+  next queue, runtimes, watcher, sync). The SYSTEM agents (continuity router,
+  speech cleanup, speech; `SystemAgentStore`, `swift/SystemAgents.swift`)
+  keep editable model, reasoning and leading brief, resolved at call time,
+  with **Test now** per row.
+- **Read aloud** is the paste-and-play `TTSView`; playback shows in the
+  reader on the pill.
 
-Rows expose individual accessible actions and accept Return/Space. Same-thread
-refresh keeps the mounted composer and its undo/selection state. The composer's
-access/runtime/model/effort choices and Send/Stop share one bottom row; live
-activity appears above it, and attachments scroll horizontally. Setup forms keep
-independent drafts with their original revisions, and explicit Reload saved
-actions recover from conflicts. Behavioral proof lives in `tests/workspace_ui/`; run it with `--unit --only workspace_ui`.
+`AgentsView.refresh()` memoizes on identical row inputs, and an open thread
+keeps its message rows across rebuilds (`threadRowCache`). Behavioral proof
+lives in `tests/workspace_ui/`; run it with `--unit --only workspace_ui`.
+Offscreen renders of the real views: `./scripts/render-frontend-proof.sh <dir>`.
 
 ## Hotkey-driven agent flows (no panel required)
 
@@ -292,38 +259,33 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
   FLORA then appears as the stable local `assistant:flora` picker session.
   Closed-panel turns show only working/new-message receipts and unread state;
   the prompt and reply grow only after the user explicitly selects FLORA.
-- **The pill IS the whole surface** (design spec: `design/pill-states.html`;
-  one shape, nothing overlaid, dots never move). `FloatingIndicator` has four
-  modes — `pill` (collapsed 52×18; middle dot grows to 9px and carries the
-  active session number), `flash` (one-line receipts/errors,
-  `flashMessage`), `picker` (`showPicker`: "sessions" + a numbered dot per
-  session, active lit / pending amber, active name trailing; ⌃⌥1–9 or menu;
-  collapses after ~4s, on any other hotkey, or click-anywhere), and `grown`
-  (`showGrown`: amber title, selectable text, ask hint line, speaker/trash/✕
-  icon cluster, live dots in the bottom band; streamed replies grow it live).
-  Pushes queue **per session** (`sessionPushes`; each `SessionPush` carries
-  a `seen`/`spoken`/`done` consumption cursor — a stack holds ≤8 ACTIVE
-  pushes, overflow ages into done history, whole thread capped at 40;
-  tool calls arriving with no `Mcp-Session-Id` are folded into a shared
-  "anonymous" registry session so even degraded clients get a picker dot;
-  consecutive identical re-sends collapse into one entry) and NEVER take
-  the screen on arrival, no matter whose session: the user gets a one-line
-  receipt ("name · new message — ⌃⌥N") plus the small pulsing unread ring
-  around the number dot (`setUnreadIndicator`) until viewed. Reading happens
-  by switching onto the session — ⌃⌥1–9 grows its whole stack (older pushes
-  dim, newest bright; persists until ✕ while unseen, 5 s re-preview when
-  already seen; `deliverPush`/`showPushStack` in `App.swift`) — or anytime
-  in the panel's Agents tab, where each session is a persistent thread.
-  Audio never auto-plays:
-  re-selecting the already-active session reads its stack aloud
-  (`double_select_speak` setting, toggle in Settings → Assistant), and the
-  grown view's speaker icon does the same. `ReplyBubble` is now only a facade forwarding to the pill: ✕
-  closes-and-keeps (asks stay pending, stacks survive; a "N sessions
-  waiting" receipt flashes if others queued meanwhile), trash consumes
-  the stack (`markStackDone`: done history, still readable in the panel's
-  Agents thread until ✓-completed there) and disconnects the session
-  (cancels a waiting ask, drops the picker dot — a live session re-adopts
-  on its next call), speaker reads aloud.
+- **The pill IS the whole surface**. `FloatingIndicator` is a 52×18 obsidian
+  pill whose three dots are a `WaveDotsView` (`swift/WaveDots.swift`): quiet
+  at rest, the middle dot amber while anything is unread, and two wave lines
+  weaving through the dots while listening, drawing, thinking or speaking
+  (`PillVisual.mode` maps app state to the wave mode; the mic level comes from
+  `AudioRecorder.level`). Its modes are `pill`, `flash` (one-line receipts,
+  `flashMessage`), `grown` (`showGrown`: a push stack or a FLORA preview with
+  title, text, ask hint and speaker/trash/✕) and `reader` (below). There are
+  no numbered sessions. Pushes queue **per session** (`sessionPushes`; each
+  `SessionPush` carries a `seen`/`spoken`/`done` cursor; a stack holds ≤8
+  active pushes, the thread is capped at 40; calls with no `Mcp-Session-Id`
+  fold into a shared "anonymous" session; identical re-sends collapse) and
+  never take the screen on arrival: the user gets a one-line receipt and the
+  amber dot. A click on the pill while a push is unread grows the newest
+  unread stack; otherwise it toggles the panel. Audio never auto-plays; the
+  grown card's speaker reads its stack aloud. ✕ closes and keeps (asks stay
+  pending), trash consumes the stack (`markStackDone`) and disconnects the
+  session.
+- **The reader** (`ReaderView`, `ReaderModel` in `swift/Reader.swift`) is the
+  one read-aloud surface for every source (FLORA replies, read-selection, the
+  panel's Read aloud, push stacks, the HTTP API). It grows up from the pill,
+  shows the whole text in a 1-4 line viewport with the spoken sentence bright,
+  follows the voice until the user scrolls by hand (then a **Current** button
+  returns), and skips to any clicked sentence. Its strip holds the wave dots,
+  the title, Pause/Resume, `− 1.1x +` (0.1x steps, persists `tts_speed`) and
+  Stop. It stays up while playing or paused and folds back when the reading
+  ends. Proof: `--unit --only reader` and `--unit --only speech_playback`.
 - With voice replies on (speaker toggle), `AgentReplySpeaker` (`swift/TTS.swift`)
   cuts the streaming reply at sentence boundaries into
   `TTSController.beginLiveSpeech/feedLiveSpeech/endLiveSpeech`, so speech starts
@@ -347,7 +309,7 @@ background HTTP threads and hop to main for UI.
 
 **Sessions**: each Claude Code or Codex instance gets an `Mcp-Session-Id` on
 initialize (`MCPSessionRegistry` in `MCP.swift`), but **connecting is not
-engaging**: a session stays invisible (no picker dot, no ⌃⌥ slot, not
+engaging**: a session stays invisible (no unread dot, not
 voice-target-eligible) until its first user-facing tool call —
 `report_to_user`, `wait_for_message`, or an overlay tool
 (`engagingMCPTools` in `App.swift`; `MCPSession.engaged`). First engagement
@@ -358,27 +320,22 @@ target is never stolen. Sessions name themselves via `set_session_name`
 "Claude #N"). `DELETE /mcp` closes one; sessions silent for 2 h are pruned
 as ghosts (a live one self-heals — its next request is re-adopted by
 `touch()`). **Unread messages outlive everything**: a session that ends or
-expires with active (not-done) pushes stays in the picker as a readable
-ghost entry (sticky label kept from when it was alive, else derived from
+expires with active (not-done) pushes stays readable as a ghost stack (sticky label kept from when it was alive, else derived from
 its newest push), and stacks persist in `pushes.json` across app restarts;
 the 60 s sweep never deletes an unread, pending, or connected stack — it
 drops empty queues, prunes orphan overlays/labels, re-targets off dead
-entries, and repaints the number dot / unread ring. Fully-consumed
-disconnected stacks (every push done) are history under Threads → Done and
+entries, and repaints the unread dot. Fully-consumed
+disconnected stacks (every push done) are history and
 are bounded to the newest 40 (`pruneConsumedHistory`); the sweep rewrites
 `pushes.json` only when it actually dropped something.
 Capture hotkeys feed only the
 **visibly open conversation** (`ChatPanel.conversationFocus`, or the grown
-pill's concrete push session); `AppDelegate.targetSessionId`, changed via
-`setTargetSession`, switchable with **⌃⌥1–9** or the menu bar's "Voice
-Goes To" submenu, does not route a capture by itself. The submenu lists the
-same `pickerSessions()` order/numbering. Switching grows the pill into the session's
-push stack (or the one-line picker when it has none); the middle dot
-carries the active session's number; re-selecting the current session
-while its stack shows reads it aloud (`double_select_speak`). The current
-FLORA conversation joins this projection through `assistant:<slug>` without
-entering `MCPSessionRegistry`, `sessionPushes`, the MCP inbox, or overlay
-ownership; its transcript and unread cursor stay in `AssistantHistoryStore`.
+pill's concrete push session). `AppDelegate.targetSessionId` (set by
+`setTargetSession` when a stack grows or a session first engages) decides
+whose overlays render; it does not route a capture by itself. The current
+FLORA conversation is addressed as `assistant:<slug>` without entering
+`MCPSessionRegistry`, `sessionPushes`, the MCP inbox, or overlay ownership;
+its transcript and unread cursor stay in `AssistantHistoryStore`.
 **Overlays
 are session-scoped** (`"session"` field, stamped by the tools): only the
 active session's elements render; a background session's overlay triggers
@@ -427,15 +384,12 @@ A continuous capture writes every deduped frame live via `CaptureStore`
 (`swift/Capture.swift`): `frames/frame-NN-tXXXs.jpg`, then `transcript.md` +
 `meta.json` when transcription lands (bundles pruned to 40; ad-hoc shots in
 `captures/shots/`). On continuous-capture end the bundle follows its frozen
-contextual route; the menu bar keeps the manual **Copy Capture Prompt**
-fallback. Claude Code or Codex can also pull bundles through the MCP tools.
+contextual route. Claude Code or Codex can also pull bundles through the MCP tools.
 
 ## Workflow watcher (`~/.config/voice-flow/watcher/`)
 
-The ambient watcher (menu bar → "Workflow Watcher" submenu — live frame count,
-toggle, Run Review Now, open latest review / data folder — pill right-click, or
-the Settings → Watcher tab: interval / idle pause / retention sliders + review
-actions; `WorkflowWatcher` in `swift/Watcher.swift`, `watcher_*` settings; a
+The ambient watcher (pill right-click toggle, or Settings → Advanced →
+Workflow watcher: interval / idle pause / retention sliders + review actions; `WorkflowWatcher` in `swift/Watcher.swift`, `watcher_*` settings; a
 faint amber pill ring shows while it records) ticks every 5 s (configurable)
 while the user is active (input within the last 90 s, screen unlocked): one
 metadata line — frontmost app, window title, browser-tab URL

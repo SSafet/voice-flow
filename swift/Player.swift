@@ -44,6 +44,14 @@ enum SpeechSentencer {
         return result
     }
 
+    static func paragraphs(of text: String) -> [[String]] {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .split { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { sentences(of: $0.joined(separator: "\n")) }
+            .filter { !$0.isEmpty }
+    }
+
     private static func flush(_ chunk: inout String, into result: inout [String]) {
         let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
         chunk = ""
@@ -120,17 +128,21 @@ final class PlayerContext {
     }
 
     let source: Source
+    let reading: Int
     /// Sentences per item, in play order. Fixed for session stacks;
     /// refreshed from the live TTS queue for still-growing replies.
     var sentences: [[String]]
-    /// This run has actually been heard generating/playing — the settle
-    /// guard against status transitions from before it started.
-    var playbackSeen = false
-    /// Reply text still streaming in: karaoke waits for the full text so
-    /// it never fights the delta renderer for the same text view.
-    var streaming = false
 
     var map: PlaybackQueueMap { PlaybackQueueMap(counts: sentences.map { $0.count }) }
+
+    /// Appends sentences the live TTS queue has beyond the known ones to the
+    /// last item, so a growing reply keeps its earlier paragraphs.
+    func absorb(live: [String]) {
+        let known = map.totalChunks
+        guard live.count > known else { return }
+        let tail = Array(live[known...])
+        if sentences.isEmpty { sentences = [tail] } else { sentences[sentences.count - 1] += tail }
+    }
 
     var sessionId: String? {
         if case .sessionStack(let id, _) = source { return id }
@@ -141,8 +153,9 @@ final class PlayerContext {
         return nil
     }
 
-    init(source: Source, sentences: [[String]]) {
+    init(source: Source, reading: Int, sentences: [[String]]) {
         self.source = source
+        self.reading = reading
         self.sentences = sentences
     }
 }

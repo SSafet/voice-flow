@@ -33,7 +33,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var indicator: FloatingIndicator!
     var chatPanel: ChatPanel!
     var annotationOverlay: AnnotationOverlay!
-    var settingsWindow: SettingsWindowController!
+    var settingsPanel: SettingsPanelController!
     var dataSourceStore: DataSourceStore!
     var sourceCollector: SourceCollector!
     var sourcesView: SourcesView!
@@ -62,12 +62,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var mcpServer: MCPServer!
     /// Set while a report_to_user `question` is blocking on the human. Main thread only.
     var pendingInteraction: PendingInteraction?
-    /// Which Claude Code session the talk hotkeys feed (newest connection
-    /// by default; switchable via ⌃⌥1–6 or the menu bar — the pill flashes
-    /// the session title and carries the active number as a badge).
-    /// Change it only through setTargetSession. Main thread only.
     var targetSessionId: String?
-    var sessionSwitchHotkeyManagers: [HotkeyManager] = []
     /// Pushes waiting per session, oldest first — the stack the grown
     /// surface renders and the picker previews. A new push APPENDS; it
     /// never replaces what the user hasn't seen yet. (Sessionless tool
@@ -134,7 +129,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// What the player is reading right now — a session stack, the
     /// assistant's reply, or plain text (VF-48 unification): one player,
     /// many inputs. Only session stacks carry consumption bookkeeping;
-    /// every source shares the band/waveform/karaoke/transport.
+    /// every source shares the one reader.
     var playerContext: PlayerContext?
     /// The assistant's last finished reply — the transport's "re-read"
     /// target while its conversation is the grown surface.
@@ -144,7 +139,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var transportSettleTimer: Timer?
     var transportHoldTimer: Timer?
     var interruptedPlayerContext: PlayerContext?
-    var speechFailureNote: String?
     private var readingSelection = false
     private let maxQueuedPushes = 8
     /// Done pushes included — how much thread history a session keeps.
@@ -209,10 +203,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Which session's push is currently displayed (trash targets it).
     var currentPushSessionId: String?
 
-    /// Consume a stack: every push becomes done history — it leaves the
-    /// pill's quick surfaces (picker dot, ⌃⌥ stack, unread ring) but stays
-    /// readable in the panel's Agents thread until the user ✓-completes
-    /// the thread there (ticket #17). Main thread.
     func markStackDone(_ sessionId: String) {
         guard let queue = sessionPushes[sessionId] else { return }
         sessionPushes[sessionId] = queue.map { push in
@@ -273,6 +263,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let maxAmbientScreenshots = 7
     // Frames collected during a session, waiting for the end-of-session send.
     private var pendingSessionShots: [Data] = []
+    private let recordingOutput = SpeechOutput()
+    private var playingRecording: UUID?
     private var escapeMonitor: Any?
 
     /// One microphone capture is active, but several stopped runs may wait on
@@ -292,7 +284,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [self] in
                 menuBar?.setState(state)
                 let capability = activeRunId.flatMap { captureRuns[$0]?.capability } ?? .dictate
-                indicator?.setState(state, recordingFor: capability)
+                indicator?.setState(state)
                 chatPanel?.setRecording(state == .recording && capability == .dictate)
             }
         }
@@ -362,46 +354,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupUIComponents() {
         menuBar = MenuBarManager()
-        menuBar.onShowHistory = { [weak self] in self?.toggleHistory() }
         menuBar.onShowPermissions = { [weak self] in self?.showPermissions() }
         menuBar.onShowSettings = { [weak self] in self?.showSettings() }
-        menuBar.onToggleSession = { [weak self] in self?.toggleSession() }
-        menuBar.onToggleWatcher = { [weak self] in self?.toggleWorkflowWatcher() }
-        menuBar.onRunReview = { [weak self] in self?.runWatcherReviewNow() }
-        menuBar.onOpenLatestReview = { [weak self] in self?.openLatestWatcherReview() }
-        menuBar.onOpenWatcherFolder = { NSWorkspace.shared.open(WorkflowWatcher.baseDir) }
-        menuBar.watcherStatusProvider = { [weak self] in self?.workflowWatcher?.statusLine() ?? "Off" }
-        menuBar.setWatcherActive(UserSettings.shared.workflowWatcherEnabled)
-        menuBar.onCopyCapturePrompt = { [weak self] in self?.copyLatestCapturePrompt() }
-        menuBar.inboxCountProvider = { [weak self] in self?.inbox.pendingCount ?? 0 }
-        menuBar.onCopyInbox = { [weak self] in self?.copyQueuedMessages() }
-        menuBar.claudeSessionsProvider = { [weak self] in
-            guard let self else { return [] }
-            // Same list, order, and numbering as the picker and ⌃⌥1–9 —
-            // two orderings of the same sessions would be a routing trap.
-            return self.slottedSessions().map { entry in
-                let age: String
-                if self.isAssistantPickerSession(entry.id) {
-                    age = "active \(Self.relativeAge(self.agent.currentConversation.updatedAt))"
-                } else {
-                    age = self.mcpServer.sessions.session(entry.id)
-                        .map { "active \(Self.relativeAge($0.lastSeen))" } ?? "ended — unread"
-                }
-                return (entry.id,
-                        "\(entry.slot) · \(entry.label) — \(age)",
-                        entry.id == self.targetSessionId)
-            }
-        }
-        menuBar.onSelectClaudeSession = { [weak self] id in
-            self?.userSelectSession(id)
-        }
         menuBar.onToggleAnnotate = { [weak self] in self?.annotationOverlay.toggleEditing() }
-        menuBar.onShowQueue = { [weak self] in self?.showNextQueueNow() }
         menuBar.onShowChat = { [weak self] in self?.chatPanel.show() }
         menuBar.onQuit = { NSApp.terminate(nil) }
 
         indicator = FloatingIndicator()
-        indicator.onClick = { [weak self] in self?.chatPanel.toggle() }
+        indicator.onClick = { [weak self] in self?.pillClicked() }
+        indicator.levelProvider = { [weak self] in self?.recorder?.level ?? 0 }
         // EVERY collapse re-evaluates the player surface — the strip takes
         // over after ✕/click/typed-reply/flash exactly like after Esc
         // (interaction audit: only Esc used to hand off).
@@ -424,10 +385,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.overlayManager.removeAll(forSession: id)
                 self.agent.markCurrentAssistantRepliesSeen()
                 if self.targetSessionId == id {
-                    self.setTargetSession(self.firstAvailableTarget(excluding: id), announce: false)
+                    self.setTargetSession(self.firstAvailableTarget(excluding: id))
                 }
                 if self.indicator.isGrownAssistantConversationVisible { self.replyBubble.hide() }
-                self.refreshSessionIndicator()
                 self.refreshUnreadIndicator()
                 self.replyBubble.showTransient("\(label) removed", seconds: 4)
                 return
@@ -441,9 +401,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.replyBubble.hide()
             }
             if self.targetSessionId == id {
-                self.setTargetSession(self.firstAvailableTarget(excluding: id), announce: false)
+                self.setTargetSession(self.firstAvailableTarget(excluding: id))
             }
-            self.refreshSessionIndicator()
             self.refreshUnreadIndicator()
             self.replyBubble.showTransient("\(label) removed", seconds: 4)
         }
@@ -457,6 +416,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         annotationOverlay.onEditingChanged = { [weak self] editing in
             guard let self else { return }
             self.chatPanel.setAnnotating(editing)
+            self.indicator.setAnnotating(editing)
             if !editing { self.deliverWaitingCaptures() }
             // A finished drawing is part of the session story — capture it
             // (after a beat so the toolbar has faded out).
@@ -481,24 +441,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         sessionLabels = Self.loadLabels()
 
         replyBubble = ReplyBubble(indicator: indicator)
-        // ✕ closes and keeps: a pending ask stays pending (answer whenever,
-        // or it times out into the inbox); the session's stack survives.
-        // If OTHER sessions queued pushes while this one held the screen,
-        // flash a receipt once the collapse lands — the amber picker dots
-        // are otherwise their only trace.
         replyBubble.onClosed = { [weak self] in
             guard let self else { return }
             let closed = self.currentPushSessionId
             self.currentPushSessionId = nil
-            // Closing a fully-read dead session's stack is the moment it
-            // retires and frees its number (ticket VF-48).
             self.retireConsumedGhosts()
             let waiting = self.unseenSessions(excluding: closed)
             guard waiting > 0 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                 guard !self.indicator.isGrownVisible else { return }
-                self.indicator.flashMessage(
-                    "\(waiting) session\(waiting == 1 ? "" : "s") waiting — ⌃⌥1–9", seconds: 4)
+                self.indicator.flashMessage("\(waiting) more unread, click to read", seconds: 4)
             }
         }
         // Trash means "I'm done with this one": it cancels a waiting ask,
@@ -517,8 +469,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if let id { self.overlayManager.removeAll(forSession: id) }
                 self.agent.markCurrentAssistantRepliesSeen()
                 self.replyBubble.hide()
-                self.setTargetSession(self.firstAvailableTarget(excluding: id), announce: false)
-                self.refreshSessionIndicator()
+                self.setTargetSession(self.firstAvailableTarget(excluding: id))
                 self.refreshUnreadIndicator()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     guard !self.indicator.isGrownVisible else { return }
@@ -549,9 +500,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.overlayManager.removeAll(forSession: id)
                 if let closed = self.mcpServer.sessions.close(id) {
                     if self.targetSessionId == id {
-                        self.setTargetSession(self.firstAvailableTarget(excluding: id), announce: false)
+                        self.setTargetSession(self.firstAvailableTarget(excluding: id))
                     }
-                    self.refreshSessionIndicator()
                     // The receipt has to wait for the collapse to land.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                         guard !self.indicator.isGrownVisible else { return }
@@ -574,7 +524,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard !text.isEmpty else { return }
             let source: PlayerContext.Source = self.indicator.isGrownAssistantConversationVisible
                 ? .assistantReply(title: self.assistantPlayerTitle())
-                : .text(title: "Speech")
+                : .text(title: "Read aloud")
             self.speakTextThroughPlayer(text, source: source, showSettingsOnMissingKey: false)
         }
 
@@ -591,9 +541,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.currentPushSessionId = nil
         }
         chatPanel.agentsDataSource = self
-        chatPanel.onOpenSession = { [weak self] id in
-            self?.setTargetSession(id, announce: false)
-        }
         chatPanel.onNewAssistant = { [weak self] in
             guard let self, !self.agent.isRunning else {
                 self?.replyBubble.showTransient("wait for the Assistant to finish first", seconds: 4)
@@ -643,16 +590,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             UserSettings.shared.agentRunCommands = dial.runCommands
             UserSettings.shared.assistantComputerUse = dial.controlScreen
             UserSettings.shared.save()
-            self?.chatPanel.setControlAllowed(dial.controlScreen)
         }
         chatPanel.onRetryRecording = { [weak self] id in
-            guard let self, let recording = PendingAudioStore.recordings().first(where: { $0.id == id }) else { return }
+            guard let self else { return }
+            if self.playingRecording == id { self.stopRecordingPlayback() }
+            guard let recording = PendingAudioStore.recordings().first(where: { $0.id == id }) else { return }
             Task { @MainActor in await self.recoverRecording(recording) }
         }
         chatPanel.onDeleteRecording = { [weak self] id in
+            if self?.playingRecording == id { self?.stopRecordingPlayback() }
             PendingAudioStore.remove(runId: id)
             self?.showUndeliveredRecordings()
         }
+        chatPanel.onPlayRecording = { [weak self] id in self?.playPendingRecording(id) }
         chatPanel.onMicToggle = { [weak self] conversationID in
             guard let self else { return }
             // Decide before any side effect: a running dictation stops, any
@@ -687,32 +637,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.snapAndSend()
         }
-        chatPanel.onToggleSession = { [weak self] in self?.toggleSession() }
         chatPanel.onToggleAnnotate = { [weak self] in self?.annotationOverlay.toggleEditing() }
-        chatPanel.onToggleVoiceReplies = { on in
-            UserSettings.shared.voiceRepliesEnabled = on
-            UserSettings.shared.save()
-        }
-        chatPanel.onToggleControl = { [weak self] on in
-            // Same switch as Settings → Assistant → Computer use; the agent
-            // reads the setting live (AgentSession.allowControl).
-            UserSettings.shared.assistantComputerUse = on
-            UserSettings.shared.save()
-            self?.chatPanel.refreshAgents()
-        }
         chatPanel.onStop = { [weak self] conversationID in
             guard let self, self.agent.currentSessionId == conversationID else { return }
             self.agent.interrupt()
             self.stopSpeechPlayback()
         }
-        chatPanel.onClear = { [weak self] in
-            guard let self else { return }
-            let conversation = self.agent.reset()
-            self.chatPanel.restoreAssistantConversation(conversation, open: true)
-            self.chatPanel.setActivity(.idle, conversationID: conversation.id)
-            self.chatPanel.refreshAgents()
-        }
-        chatPanel.onOpenSettings = { [weak self] in self?.showSettings() }
         chatPanel.onTTSSpeak = { [weak self] request in
             self?.handleTTSSpeak(request, reveal: false, showSettingsOnMissingKey: true)
         }
@@ -722,18 +652,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         chatPanel.onTTSStop = { [weak self] in
             self?.ttsController.stop()
         }
-        chatPanel.setVoiceReplies(UserSettings.shared.voiceRepliesEnabled)
-
-        settingsWindow = SettingsWindowController()
+        settingsPanel = SettingsPanelController()
+        chatPanel.setSettingsView(settingsPanel.view)
+        chatPanel.advancedPageProvider = { [weak self] surface in self?.settingsPanel.page(surface) }
+        chatPanel.onSettingsVisibilityChanged = { [weak self] visible in self?.settingsPanel.setVisible(visible) }
+        settingsPanel.onOpenAdvanced = { [weak self] surface in self?.chatPanel.open(.advanced(surface)) }
+        settingsPanel.onPairPhone = { [weak self] in self?.menuBar.onPairPhone?() }
         configureSourceWorkspace()
-        settingsWindow.onSettingsChanged = { [weak self] in
+        settingsPanel.onSettingsChanged = { [weak self] in
             self?.syncWorkflowWatcher()
             self?.nextQueue?.applySettings()
-            self?.chatPanel?.setControlAllowed(UserSettings.shared.assistantComputerUse)
             self?.ttsController?.warm()
             self?.chatPanel?.reloadTTSControls()
         }
-        settingsWindow.onPreviewVoice = { [weak self] sample in
+        settingsPanel.onPreviewVoice = { [weak self] sample in
             let settings = UserSettings.shared
             self?.speakTextThroughPlayer(
                 sample, source: .text(title: "Voice preview"),
@@ -741,33 +673,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                     speed: settings.ttsSpeed, instructions: settings.ttsInstructions),
                 showSettingsOnMissingKey: false)
         }
-        settingsWindow.onHotkeyChanged = { [weak self] spec in
+        settingsPanel.onHotkeyChanged = { [weak self] spec in
             self?.hotkeyManager.updateSpec(spec)
         }
-        settingsWindow.onHandsFreeHotkeyChanged = { [weak self] spec in
+        settingsPanel.onHandsFreeHotkeyChanged = { [weak self] spec in
             self?.handsFreeHotkeyManager.updateSpec(spec)
         }
-        settingsWindow.onTTSHotkeyChanged = { [weak self] spec in
+        settingsPanel.onTTSHotkeyChanged = { [weak self] spec in
             self?.ttsHotkeyManager.updateSpec(spec)
         }
-        settingsWindow.onContinuousCaptureHotkeyChanged = { [weak self] spec in
+        settingsPanel.onContinuousCaptureHotkeyChanged = { [weak self] spec in
             self?.continuousCaptureHotkeyManager.updateSpec(spec)
         }
-        settingsWindow.onSnapshotHotkeyChanged = { [weak self] spec in
+        settingsPanel.onSnapshotHotkeyChanged = { [weak self] spec in
             self?.snapshotHotkeyManager.updateSpec(spec)
         }
-        settingsWindow.onAnnotateHotkeyChanged = { [weak self] spec in
+        settingsPanel.onAnnotateHotkeyChanged = { [weak self] spec in
             self?.annotateHotkeyManager.updateSpec(spec)
-        }
-        settingsWindow.onWindowClosed = { [weak self] in self?.hideDockIfNoWindows() }
-        // Clicking into Settings while the chat panel floats over it should
-        // dismiss the panel — same feel as clicking anywhere else outside it.
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let self, let window = note.object as? NSWindow,
-                  window === self.settingsWindow.window else { return }
-            self.chatPanel.hide()
         }
 
         permissionsWindow = PermissionsWindowController()
@@ -866,15 +788,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 self?.indicator.setTTSStatus(snapshot)
                 self?.chatPanel.setTTSStatus(snapshot)
-                self?.settleSpeechConsumption(snapshot.phase)
+                self?.settleSpeechConsumption()
                 self?.refreshPlayerSurface()
             }
         }
-        ttsController.onQueuedChunkChanged = { [weak self] index, _ in
-            DispatchQueue.main.async { self?.handlePlayerChunkChange(index) }
+        ttsController.onQueuedChunkChanged = { [weak self] reading, index, _ in
+            DispatchQueue.main.async { self?.handlePlayerChunkChange(index, reading: reading) }
         }
-        ttsController.onQueuedSpeechFinished = { [weak self] in
-            DispatchQueue.main.async { self?.handlePlayerQueueFinished() }
+        ttsController.onQueuedSpeechFinished = { [weak self] reading in
+            DispatchQueue.main.async { self?.handlePlayerQueueFinished(reading: reading) }
         }
         ttsController.onFailure = { [weak self] message in
             DispatchQueue.main.async { self?.presentSpeechFailure(message) }
@@ -884,9 +806,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.ttsController.togglePause()
             self?.refreshPlayerSurface()
         }
-        indicator.onPlayerSeek = { [weak self] fraction in
-            self?.playerSeek(messageFraction: fraction)
+        indicator.onReaderSkip = { [weak self] reading, sentence in
+            self?.playerSkip(reading: reading, sentence: sentence)
         }
+        indicator.readerLevel = { [weak self] in self?.ttsController.playheadLevel ?? 0 }
         indicator.onPlayerSpeed = { [weak self] delta in
             self?.playerAdjustSpeed(delta)
         }
@@ -1009,12 +932,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         indicator.setWatcherActive(workflowWatcher.isRunning)
         nextQueue = NextQueue(isBusy: { [weak self] in self?.surfaceBusy ?? false })
-        chatPanel.setQueueView(nextQueue.editorView)
-        nextQueue.onShowEditor = { [weak self] in
-            guard let self else { return }
-            self.chatPanel.show()
-            self.chatPanel.showWorkspaceDestination(.queue)
-        }
+        chatPanel.setAdvancedPage(nextQueue.editorView, for: .queue)
+        nextQueue.onShowEditor = { [weak self] in self?.chatPanel.present(.advanced(.queue)) }
         nextQueue.applySettings()
         captureScheduler = CaptureScheduler(
             screenCapture: screenCapture,
@@ -1084,15 +1003,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if UserSettings.shared.voiceRepliesEnabled && !self.assistantTurnUsesReceiptPresentation {
                 if self.playerContext != nil { self.finalizeSpeechConsumption() }
                 self.replySpeaker.begin()
-                if self.replySpeaker.isActive {
-                    // The reply rides the same player as everything else
-                    // (VF-48 unification): band + transport from the first
-                    // word, karaoke once the full text has landed.
-                    let context = PlayerContext(
+                if self.replySpeaker.isActive, let reading = self.ttsController.reading {
+                    self.playerContext = PlayerContext(
                         source: .assistantReply(title: self.assistantPlayerTitle()),
-                        sentences: [[]])
-                    context.streaming = true
-                    self.playerContext = context
+                        reading: reading, sentences: [[]])
                 }
             }
         }
@@ -1128,7 +1042,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self.replyBubble.finishStreaming(text)
                 if self.chatPanel.conversationFocus == .assistant
-                    || self.indicator.isGrownAssistantConversationVisible {
+                    || self.indicator.isGrownAssistantConversationVisible
+                    || self.readerShowsAssistantReply {
                     self.agent.markCurrentAssistantRepliesSeen()
                     self.refreshUnreadIndicator()
                 }
@@ -1136,10 +1051,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.assistantTurnUsesReceiptPresentation = false
             self.replySpeaker.finish()
             self.lastAssistantReply = text
-            if let context = self.playerContext, case .assistantReply = context.source {
-                context.streaming = false
-                self.refreshPlayerSurface(karaoke: true)
-            }
+            self.refreshPlayerSurface()
         }
         agent.onToolActivity = { [weak self] detail in
 #if VOICE_FLOW_QA
@@ -1163,7 +1075,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.assistantTurnUsesReceiptPresentation = false
                 self.assistantWakeInFlight = self.processingAssistantWakeTurns
                     || !self.pendingAssistantWakeTurns.isEmpty
-                self.refreshSessionIndicator()
                 self.refreshUnreadIndicator()
                 if !self.surfaceBusy {
                     self.indicator.flashMessage("\(self.assistantPickerLabel) · error", seconds: 6, isError: true)
@@ -1460,7 +1371,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         continuousCaptureHotkeyManager = HotkeyManager(spec: UserSettings.shared.continuousCaptureHotkey)
         continuousCaptureHotkeyManager.onPress = { [weak self] in
-            self?.indicator.collapseNow()   // any other hotkey closes the picker
+            self?.indicator.collapseNow()
             self?.toggleSession()
         }
 
@@ -1483,25 +1394,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.indicator.collapseNow()
             self?.annotationOverlay.toggleEditing()
         }
-
-        // ⌃⌥1–9: jump straight to a Claude session by its sticky slot
-        // number (ticket VF-48 — nine slots, numbers never reorder).
-        let numberKeyCodes: [CGKeyCode] = [18, 19, 20, 21, 23, 22, 26, 28, 25]   // 1…9
-        sessionSwitchHotkeyManagers = numberKeyCodes.enumerated().map { index, keyCode in
-            let manager = HotkeyManager(spec: HotkeySpec(
-                keyCode: keyCode,
-                modifiers: [.maskControl, .maskAlternate],
-                label: "⌃⌥\(index + 1)"))
-            manager.onPress = { [weak self] in self?.switchToSession(slot: index + 1) }
-            return manager
-        }
-        // ⌃⌥0 — the last-session toggle: bounce between the two sessions
-        // you're juggling, the highest-frequency switch there is
-        // (ticket VF-48; tmux prefix-l, vim Ctrl-^).
-        let lastToggle = HotkeyManager(spec: HotkeySpec(
-            keyCode: 29, modifiers: [.maskControl, .maskAlternate], label: "⌃⌥0"))
-        lastToggle.onPress = { [weak self] in self?.toggleLastSession() }
-        sessionSwitchHotkeyManagers.append(lastToggle)
     }
 
     private func startHotkeyWithAccessibilityCheck() {
@@ -1526,7 +1418,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         continuousCaptureHotkeyManager.start()
         snapshotHotkeyManager.start()
         annotateHotkeyManager.start()
-        sessionSwitchHotkeyManagers.forEach { $0.start() }
     }
 
     @objc private func showPermissionsMenuAction() { showPermissions() }
@@ -1591,32 +1482,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Kick the nightly-review LaunchAgent by hand — same run as 21:37.
-    private func runWatcherReviewNow() {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = ["kickstart", "gui/\(getuid())/com.voiceflow.watcher-analyze"]
-        do {
-            try proc.run()
-            replyBubble.showTransient("Workflow review started — Claude is reading today's activity; results appear on screen in a few minutes.", seconds: 8)
-        } catch {
-            replyBubble.showTransient("Couldn't start the review — is the com.voiceflow.watcher-analyze LaunchAgent loaded?", seconds: 8)
-        }
-    }
-
-    private func openLatestWatcherReview() {
-        let dir = WorkflowWatcher.baseDir.appendingPathComponent("reviews")
-        let newest = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension == "md" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-            .first
-        if let newest {
-            NSWorkspace.shared.open(newest)
-        } else {
-            replyBubble.showTransient("No reviews yet — the first one runs tonight at 21:37, or pick Run Review Now.", seconds: 6)
-        }
-    }
-
     /// Make the running watcher match the setting (menu toggle and the
     /// Settings window both funnel through here).
     private func syncWorkflowWatcher() {
@@ -1627,7 +1492,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             workflowWatcher.stop()
         }
         workflowWatcher.applySettings()
-        menuBar.setWatcherActive(wanted)
         indicator.setWatcherActive(wanted)
     }
 
@@ -1644,8 +1508,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         lastCaptureData = nil
 
         indicator.setSessionActive(false)
-        menuBar.setSessionActive(false)
-        chatPanel.setSessionActive(false)
         playSound("Pop")
         vflog("continuous capture ended")
 
@@ -1716,22 +1578,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pickerSessions().first { $0.id != excluded }?.id
     }
 
-    /// "just now" / "3m ago" / "2h ago" for the sessions submenu.
-    private static func relativeAge(_ date: Date) -> String {
-        let seconds = Int(Date().timeIntervalSince(date))
-        switch seconds {
-        case ..<10: return "just now"
-        case ..<60: return "\(seconds)s ago"
-        case ..<3600: return "\(seconds / 60)m ago"
-        default: return "\(seconds / 3600)h ago"
-        }
-    }
-
-    /// Everyone the picker can point at: live sessions in connect order,
-    /// then "ghost" stacks — messages whose session ended or expired
-    /// before the user read them. A ghost keeps its dot, its ⌃⌥ number,
-    /// and its stack until the user reads or trashes it; nothing marked
-    /// unread ever becomes unviewable. Main thread.
     func pickerSessions() -> [(id: String, label: String)] {
         let local: [(id: String, label: String)]
         if assistantPickerEligible, let id = assistantPickerSessionId {
@@ -1783,88 +1629,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return title.hasSuffix(" asks") ? String(title.dropLast(5)) : title
     }
 
-    // ── Session slots — stable ⌃⌥1–9 numbers (ticket VF-48) ──
-    // A session KEEPS its number for as long as it is picker-eligible;
-    // numbers never shift while occupied. A number frees only when its
-    // session leaves the picker (consumed and finished), and the next
-    // queued session takes the lowest free number. Persisted so ghost
-    // stacks keep their numbers across restarts.
-    static let maxSessionSlots = 9
-    private static var slotsURL: URL {
-        VoiceFlowPaths.shared.file("slots.json")
-    }
-    var sessionSlots: [String: Int] = {
-        guard let data = try? Data(contentsOf: AppDelegate.slotsURL),
-              let slots = try? JSONDecoder().decode([String: Int].self, from: data) else { return [:] }
-        return slots
-    }() {
-        didSet {
-            if let data = try? JSONEncoder().encode(sessionSlots) {
-                try? data.write(to: Self.slotsURL, options: .atomic)
-            }
-        }
-    }
-
-    /// Eligible sessions wearing their sticky numbers, sorted by slot.
-    /// Eligible sessions beyond nine hold no number yet — they are the
-    /// queue, and enter as numbers free up. Main thread.
-    func slottedSessions() -> [(slot: Int, id: String, label: String)] {
-        let eligible = pickerSessions()
-        let eligibleIds = Set(eligible.map { $0.id })
-        var slots = sessionSlots.filter { eligibleIds.contains($0.key) }
-        var used = Set(slots.values)
-        for session in eligible where slots[session.id] == nil {
-            guard let free = (1...Self.maxSessionSlots).first(where: { !used.contains($0) }) else { continue }
-            slots[session.id] = free
-            used.insert(free)
-        }
-        if slots != sessionSlots { sessionSlots = slots }
-        return eligible
-            .compactMap { session in slots[session.id].map { (slot: $0, id: session.id, label: session.label) } }
-            .sorted { $0.slot < $1.slot }
-    }
-
-    /// The picker's view of the world: one entry per slotted session
-    /// (active lit, pending amber) plus the active entry's name.
-    /// Main thread.
-    func pickerEntries() -> (entries: [FloatingIndicator.PickerEntry], activeName: String?) {
-        let sessions = slottedSessions()
-        let entries = sessions.map { session in
-            if isAssistantPickerSession(session.id) {
-                return FloatingIndicator.PickerEntry(
-                    number: session.slot,
-                    active: session.id == targetSessionId,
-                    pending: assistantWakeInFlight || agent?.isRunning == true || assistantHasUnseenReply,
-                    asking: false)
-            }
-            return FloatingIndicator.PickerEntry(
-                number: session.slot,
-                active: session.id == targetSessionId,
-                // Amber means "something is waiting on you" — an unseen
-                // push, an unanswered ask, or an undelivered inbox message.
-                // A fully-read stack stays previewable but not amber.
-                pending: inbox.pendingCount(for: session.id) > 0
-                    || pendingInteraction?.sessionId == session.id
-                    || sessionPushes[session.id]?.contains { !$0.seen } == true,
-                // The ask tier pulses until answered (ticket VF-48).
-                asking: pendingInteraction?.sessionId == session.id
-                    || sessionPushes[session.id]?.contains {
-                        $0.isAsk && $0.answer == nil && $0.done != true } == true)
-        }
-        return (entries, sessions.first { $0.id == targetSessionId }?.label)
-    }
-
-    private func showAssistantPreview(
-        bottomPicker: (entries: [FloatingIndicator.PickerEntry], activeName: String?)? = nil
-    ) {
-        guard let id = assistantPickerSessionId else { return }
+    private func showAssistantPreview() {
+        guard let id = assistantPickerSessionId,
+              let newest = agent.currentConversation.assistantPreviewReplies.last else { return }
         let conversation = agent.currentConversation
         let replies = conversation.assistantPreviewReplies
-        guard let newest = replies.last else {
-            let picker = bottomPicker ?? pickerEntries()
-            indicator.showPicker(entries: picker.entries, activeName: picker.activeName)
-            return
-        }
         let wasUnseen = conversation.hasUnseenAssistantReply
         currentPushSessionId = nil
         indicator.showGrown(
@@ -1875,67 +1644,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 hint: wasUnseen ? nil : "heard — dictate or ⌨ to reply",
                 routesToAssistant: true,
                 consumed: !wasUnseen,
-                contentKey: id),
-            bottomPicker: bottomPicker)
+                contentKey: id))
         agent.markCurrentAssistantRepliesSeen()
         refreshUnreadIndicator()
-        refreshPlayerSurface(karaoke: true)
+        refreshPlayerSurface()
     }
 
-    /// Single entry for changing which Claude session owns the user's
-    /// voice + screen: routes hotkeys, swaps that session's overlays in,
-    /// and updates the pill (middle-dot number + picker row). Main thread.
-    func setTargetSession(_ id: String?, announce: Bool) {
-        if id != targetSessionId, targetSessionId != nil {
-            previousTargetSessionId = targetSessionId
-        }
+    func setTargetSession(_ id: String?) {
         targetSessionId = id
         overlayManager.setActiveSession(id)
-        refreshSessionIndicator()
         refreshUnreadIndicator()
-        if announce {
-            let (entries, activeName) = pickerEntries()
-            if isAssistantPickerSession(id) {
-                showAssistantPreview(bottomPicker: (entries, activeName))
-            } else if let id, let queue = sessionPushes[id]?.filter({ $0.done != true }), !queue.isEmpty {
-                // The session has something to show — the picker grows
-                // straight into its whole stack, picker row at the bottom.
-                // NOTHING auto-hides (ticket VF-48): the stack stays up
-                // until Esc/✕/click/switch, seen or not — timers kept
-                // vanishing content mid-read.
-                currentPushSessionId = id
-                showPushStack(for: id, bottomPicker: (entries, activeName))
-            } else if let id, let tail = sessionPushes[id]?.last {
-                // Fully consumed thread: its tail stays visible in the
-                // heard tone with the reply affordances LIVE (Safet QA:
-                // answering must not require hunting in the panel).
-                currentPushSessionId = id
-                indicator.showGrown(
-                    FloatingIndicator.GrownSpec(
-                        title: sessionLabels[id] ?? tail.title,
-                        text: tail.text,
-                        hint: "heard — dictate or ⌨ to reply",
-                        consumed: true,
-                        contentKey: id),
-                    bottomPicker: (entries, activeName))
-            } else {
-                indicator.showPicker(entries: entries, activeName: activeName)
-            }
+    }
+
+    func pillClicked() {
+        guard let sid = PillVisual.unreadSessions(sessionPushes).first else {
+            chatPanel.toggle()
+            return
+        }
+        growSessionStack(sid)
+    }
+
+    func growSessionStack(_ id: String) {
+        setTargetSession(id)
+        currentPushSessionId = id
+        if sessionPushes[id]?.contains(where: { $0.done != true }) == true {
+            showPushStack(for: id)
+        } else if let tail = sessionPushes[id]?.last {
+            indicator.showGrown(
+                FloatingIndicator.GrownSpec(
+                    title: sessionLabels[id] ?? tail.title,
+                    text: tail.text,
+                    hint: "heard — dictate or ⌨ to reply",
+                    consumed: true,
+                    contentKey: id))
         }
     }
 
-    /// Keep the pill's middle-dot session number current.
-    func refreshSessionIndicator() {
-        indicator.setActiveSessionNumber(
-            slottedSessions().first { $0.id == targetSessionId }?.slot)
-    }
-
-    /// Queue a push and announce it with a one-line receipt — the full
-    /// text NEVER takes the screen on arrival, no matter whose session it
-    /// is, and audio never auto-plays. The user reads it by switching onto
-    /// the session (⌃⌥1–6 grows its whole stack), re-selects to hear it,
-    /// or opens the panel's Agents tab; the ring + amber picker dot persist
-    /// until the stack is actually viewed. Main thread.
     func deliverPush(_ push: SessionPush, from sessionId: String?) {
         let sid = sessionId ?? ""
         var queue = sessionPushes[sid] ?? []
@@ -1984,23 +1728,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // The receipt: one line, ~4s, only when nothing else owns the
-        // surface — never over grown content, never while the user talks.
         guard !surfaceBusy else { return }
-        var receipt = push.isAsk ? push.title : "\(push.title) · new message"
-        if let slot = slottedSessions().first(where: { $0.id == sid })?.slot {
-            receipt += " — ⌃⌥\(slot)"
-        }
-        indicator.flashMessage(receipt, seconds: 4)
+        indicator.flashMessage(push.isAsk ? push.title : "\(push.title) · new message", seconds: 4)
     }
 
     /// Render a session's queued pushes as one grown surface: older ones
     /// dim above, the newest bright; the hint line (and brighter border)
     /// appear when an ask is anywhere in the stack. Displaying marks the
     /// stack seen (it stays queued for previews until trashed). Main thread.
-    private func showPushStack(for sessionId: String,
-                               bottomPicker: (entries: [FloatingIndicator.PickerEntry], activeName: String?)? = nil,
-                               autoHide: TimeInterval? = nil) {
+    private func showPushStack(for sessionId: String) {
         // The grown surface shows only the ACTIVE stack — done pushes live
         // in the panel's Agents thread, not here (ticket #17).
         guard let queue = sessionPushes[sessionId]?.filter({ $0.done != true }),
@@ -2015,9 +1751,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 earlier: queue.dropLast().map { $0.text },
                 hint: ask?.hint,
                 isAsk: ask != nil,
-                contentKey: sessionId),
-            bottomPicker: bottomPicker,
-            autoHide: autoHide)
+                contentKey: sessionId))
         // Mark the STORED queue seen — `queue` above is the active subset.
         sessionPushes[sessionId] = sessionPushes[sessionId]?.map { push in
             var seen = push
@@ -2025,9 +1759,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return seen
         }
         refreshUnreadIndicator()
-        // Growing the session that's playing hands the surface to the
-        // grown band + karaoke (ticket VF-48).
-        refreshPlayerSurface(karaoke: true)
+        refreshPlayerSurface()
     }
 
     /// Something the user is looking at or doing that background events
@@ -2037,16 +1769,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             || state == .recording || state == .processing || state == .handsFree
     }
 
-    /// Sessions (other than `excluded`) holding pushes the user hasn't
-    /// seen — ghosts included: unread messages outlive their session and
-    /// stay reachable via the picker until read or trashed. Main thread.
     private func unseenSessions(excluding excluded: String? = nil) -> Int {
-        // Read-only: assigning sessionPushes here rewrote pushes.json on every
-        // one of the ~35 unread-indicator refreshes. Empty queues are dropped
-        // by the 60 s sweep; skipping them is enough for the count.
-        var count = sessionPushes.filter { sid, queue in
-            sid != excluded && queue.contains { !$0.seen }
-        }.count
+        var count = PillVisual.unreadSessions(sessionPushes).filter { $0 != excluded }.count
         if let assistantId = assistantPickerSessionId,
            assistantId != excluded, assistantPickerEligible, assistantHasUnseenReply {
             count += 1
@@ -2054,19 +1778,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return count
     }
 
-    /// An ask stays hot until answered — the only thing that pulses
-    /// (ticket VF-48). Main thread.
-    private var hasUnansweredAsk: Bool {
-        pendingInteraction != nil || sessionPushes.contains { _, queue in
-            queue.contains { $0.isAsk && $0.answer == nil && $0.done != true }
-        }
-    }
-
-    /// The pill's small ring around the number dot, two tiers (VF-48):
-    /// static while any session holds unseen pushes, pulsing only while a
-    /// blocking ask waits for an answer. Main thread.
     func refreshUnreadIndicator() {
-        indicator.setUnreadIndicator(unread: unseenSessions() > 0, asking: hasUnansweredAsk)
+        indicator.setUnread(PillVisual.unread(
+            pushes: sessionPushes,
+            assistantUnseen: assistantPickerEligible && assistantHasUnseenReply,
+            pendingAsk: pendingInteraction != nil))
     }
 
     /// VF-48 consumption: a consumed, FINISHED session leaves the picker —
@@ -2082,12 +1798,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// the user has already dealt with, which had grown to 150+ sessions.
     private let maxKeptConsumedSessions = 40
     private func pruneConsumedHistory() {
-        let openInPanel = chatPanel.openAgentThreadId
         let consumed = sessionPushes.filter { sid, queue in
             mcpServer.sessions.session(sid) == nil
                 && sid != currentPushSessionId
                 && sid != playerContext?.sessionId
-                && sid != openInPanel
                 && !queue.isEmpty
                 && queue.allSatisfy { $0.done == true }
         }
@@ -2113,46 +1827,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             else { continue }
             markStackDone(sid)
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
-    }
-
-    /// User-initiated selection (⌃⌥N / menu bar). Double-select = a second
-    /// press while the first press's stack is already on screen: THAT reads
-    /// the messages aloud (Settings toggle). Merely being the default
-    /// target doesn't count — the first press must SHOW, never speak.
-    /// Main thread.
-    func userSelectSession(_ id: String) {
-        // Panel open → ⌃⌥N deep-links into the session's thread there;
-        // the pill flow stays untouched when the panel is closed.
-        if chatPanel.isVisible {
-            setTargetSession(id, announce: false)
-            if isAssistantPickerSession(id) {
-                agent.markCurrentAssistantRepliesSeen()
-                chatPanel.restoreAssistantConversation(agent.currentConversation, open: true)
-                refreshUnreadIndicator()
-            } else {
-                chatPanel.openAgentThread(id)
-            }
-            return
-        }
-        if isAssistantPickerSession(id), id == targetSessionId,
-           indicator.isGrownAssistantConversationVisible,
-           UserSettings.shared.doubleSelectSpeak,
-           let text = agent.currentConversation.latestAssistantReply?.text, !text.isEmpty {
-            speakTextThroughPlayer(
-                text,
-                source: .assistantReply(title: assistantPlayerTitle()),
-                showSettingsOnMissingKey: false)
-            return
-        }
-        if id == targetSessionId, indicator.isGrownVisible, currentPushSessionId == id,
-           UserSettings.shared.doubleSelectSpeak,
-           sessionPushes[id]?.isEmpty == false {
-            speakSessionUnconsumed(id)
-            return
-        }
-        setTargetSession(id, announce: true)
     }
 
     /// The user answered what was on screen by voice — the view collapses
@@ -2171,62 +1846,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The session ⌃⌥0 bounces back to (ticket VF-48).
-    private var previousTargetSessionId: String?
-
-    /// ⌃⌥0: jump to the previously active session; with none available
-    /// the press just opens the picker. Main thread.
-    private func toggleLastSession() {
-        guard let previous = previousTargetSessionId,
-              pickerSessions().contains(where: { $0.id == previous }) else {
-            let (entries, activeName) = pickerEntries()
-            indicator.showPicker(entries: entries, activeName: activeName)
-            return
-        }
-        userSelectSession(previous)
-    }
-
-    /// ⌃⌥1–9 — the number is the session's sticky slot, not a list
-    /// position. Any select attempt aimed at an empty number opens the
-    /// picker showing what's actually available. Main thread.
-    private func switchToSession(slot: Int) {
-        // Repaint the badge and ring against what actually exists before
-        // acting on it — the look itself may have expired live sessions.
-        refreshSessionIndicator()
-        refreshUnreadIndicator()
-        guard let session = slottedSessions().first(where: { $0.slot == slot }) else {
-            let (entries, activeName) = pickerEntries()
-            indicator.showPicker(entries: entries, activeName: activeName)
-            return
-        }
-        userSelectSession(session.id)
-    }
-
-    /// Menu-bar route to the same prompt the post-session bubble offers —
-    /// for when that bubble is long dismissed.
-    private func copyLatestCapturePrompt() {
-        guard let (directory, meta) = CaptureStore.latestBundle() else {
-            replyBubble.showTransient("no captures yet", seconds: 4)
-            return
-        }
-        let prompt = CaptureSummary.claudePrompt(
-            transcriptPath: directory.appendingPathComponent("transcript.md").path)
-        Desktop.pasteboard.clearContents()
-        Desktop.pasteboard.setString(prompt, forType: .string)
-        replyBubble.showTransient("capture prompt copied", seconds: 4)
-    }
-
     // ── Sending to the agent ────────────────────────────
 
     /// A grown Assistant response is a compact doorway back into that exact
     /// conversation. MCP/session pushes retain their close-and-keep contract.
     private func handleGrownPillClick() {
         if let sid = currentPushSessionId {
-            // Clicking the shown stack opens its full thread in the panel
-            // (Safet QA: "it definitely should") — ✕ stays the close.
-            setTargetSession(sid, announce: false)
+            setTargetSession(sid)
             chatPanel.show(focusInput: false)
-            chatPanel.openAgentThread(sid)
             return
         }
         guard agent != nil else { return }
@@ -2261,23 +1888,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func flashAssistantReceipt(_ status: String, isError: Bool = false) {
         guard !surfaceBusy else { return }
-        var text = "\(assistantPickerLabel) · \(status)"
-        if let id = assistantPickerSessionId,
-           let slot = slottedSessions().first(where: { $0.id == id })?.slot {
-            text += " — ⌃⌥\(slot)"
-        }
-        indicator.flashMessage(text, seconds: 4, isError: isError)
+        indicator.flashMessage("\(assistantPickerLabel) · \(status)", seconds: 4, isError: isError)
     }
 
     private func assistantReplyArrived() {
         assistantWakeInFlight = processingAssistantWakeTurns
             || !pendingAssistantWakeTurns.isEmpty
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
         if isAssistantPickerSession(targetSessionId),
            indicator.isGrownAssistantConversationVisible {
-            showAssistantPreview(bottomPicker: pickerEntries())
+            showAssistantPreview()
             return
         }
         flashAssistantReceipt("new message")
@@ -2298,7 +1919,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             agentText: agentText,
             screenshots: screenshots,
             attachmentNote: attachmentNote))
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         processAssistantWakeTurnsIfNeeded()
     }
@@ -2321,11 +1941,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.agent.currentSessionId != priorSessionId {
                     self.chatPanel.restoreAssistantConversation(self.agent.currentConversation)
                 }
-                self.refreshSessionIndicator()
                 self.refreshUnreadIndicator()
                 if self.targetSessionId == nil
                     || !self.pickerSessions().contains(where: { $0.id == self.targetSessionId }) {
-                    self.setTargetSession(self.assistantPickerSessionId, announce: false)
+                    self.setTargetSession(self.assistantPickerSessionId)
                 }
                 self.flashAssistantReceipt("working")
 
@@ -2361,7 +1980,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.processingAssistantWakeTurns = false
             self.assistantWakeInFlight = false
-            self.refreshSessionIndicator()
             self.refreshUnreadIndicator()
         }
     }
@@ -2473,27 +2091,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static func screenshotReference(_ paths: [String]) -> String {
         "\n(Screenshot of what I was looking at: \(paths.joined(separator: ", ")) — read it.)"
-    }
-
-    /// Hand-deliver the queue: every pending message goes to the clipboard
-    /// as a paste-ready prompt (and leaves the inbox — pasting IS delivery).
-    private func copyQueuedMessages() {
-        let messages = inbox.drain(session: nil)
-        guard !messages.isEmpty else {
-            replyBubble.showTransient("no queued messages")
-            return
-        }
-        var lines = ["Voice messages I recorded for you in Voice Flow:"]
-        for message in messages {
-            var line = "- \(message.text)"
-            if !message.attachments.isEmpty {
-                line += " (screenshot of what I was looking at: \(message.attachments.joined(separator: ", ")) — read it)"
-            }
-            lines.append(line)
-        }
-        Desktop.pasteboard.clearContents()
-        Desktop.pasteboard.setString(lines.joined(separator: "\n"), forType: .string)
-        replyBubble.showTransient("copied \(messages.count) message\(messages.count == 1 ? "" : "s")", seconds: 4)
     }
 
     private func snapAndSend() {
@@ -2684,8 +2281,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             captureScheduler.targetDisplay = display
             captureScheduler.start()
             indicator.setSessionActive(true)
-            menuBar.setSessionActive(true)
-            chatPanel.setSessionActive(true)
             chatPanel.addNote("Continuous capture started — recording voice and screen.")
         }
 
@@ -2718,8 +2313,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             captureScheduler.stop()
             _ = captureStore.endSession(transcript: nil)
             indicator.setSessionActive(false)
-            menuBar.setSessionActive(false)
-            chatPanel.setSessionActive(false)
         }
         discardCapture(id)
         replyBubble.showTransient("The microphone did not start. Check it in Settings", seconds: 8, isError: true)
@@ -2890,6 +2483,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             vflog("pending-audio: \(recording.id) still not transcribed: \(error)")
         }
         showUndeliveredRecordings()
+    }
+
+    private func stopRecordingPlayback() {
+        guard playingRecording != nil else { return }
+        recordingOutput.end(take: 1)
+        playingRecording = nil
+    }
+
+    private func playPendingRecording(_ id: UUID) {
+        if let current = playingRecording {
+            stopRecordingPlayback()
+            if current == id { return }
+        }
+        guard let pcm = PendingAudioStore.pcm(runId: id), !pcm.isEmpty else {
+            replyBubble.showTransient("That recording can't be played", seconds: 4, isError: true)
+            return
+        }
+        stopSpeechPlayback()
+        playingRecording = id
+        recordingOutput.onEvent = { [weak self] _, event in
+            guard case .drained = event else { return }
+            DispatchQueue.main.async { if self?.playingRecording == id { self?.playingRecording = nil } }
+        }
+        recordingOutput.begin(take: 1, rate: 1)
+        recordingOutput.append(Self.upsampledForSpeechOutput(pcm), take: 1)
+        recordingOutput.setComplete(true, take: 1)
+    }
+
+    static func upsampledForSpeechOutput(_ pcm: Data, from sourceRate: Double = 16_000) -> Data {
+        let samples = pcm.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        guard samples.count > 1 else { return pcm }
+        let step = sourceRate / SpeechOutput.sampleRate
+        let count = Int(Double(samples.count - 1) / step) + 1
+        var output = [Int16](repeating: 0, count: count)
+        for index in 0..<count {
+            let position = Double(index) * step
+            let lower = Int(position)
+            let upper = min(lower + 1, samples.count - 1)
+            let fraction = position - Double(lower)
+            output[index] = Int16(Double(samples[lower]) * (1 - fraction) + Double(samples[upper]) * fraction)
+        }
+        return output.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
     private func showUndeliveredRecordings() {
@@ -3157,8 +2792,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     //  Voice replies
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+    var readerShowsAssistantReply: Bool {
+        guard indicator.isReaderVisible, case .assistantReply? = playerContext?.source else { return false }
+        return true
+    }
+
     /// Silence any in-flight speech (streamed reply or read-aloud).
     func stopSpeechPlayback() {
+        stopRecordingPlayback()
         guard ttsController.queuedSpeechActive else { return replySpeaker.cancel() }
         interruptedPlayerContext = playerContext
         ttsController.interrupt()
@@ -3443,16 +3084,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleHistory() {
         chatPanel.show(focusInput: false)
-        chatPanel.selectTab(.inbox)
+        chatPanel.open(.inbox)
     }
 
-    func showSettings() {
-        showDock()
-        settingsWindow.prepareForPresentation()
-        chatPanel.show(focusInput: false)
-        chatPanel.showWorkspaceDestination(.settings)
-        Desktop.activateSelf()
-    }
+    func showSettings() { chatPanel.present(.settings) }
 
     private func showPermissions() {
         showDock()
@@ -3463,15 +3098,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func revealSpeechTab() {
         chatPanel.show(focusInput: false)
-        chatPanel.openSpeech()
+        chatPanel.open(.readAloud)
     }
 
     private func showDock() { NSApp.setActivationPolicy(.regular) }
 
     private func hideDockIfNoWindows() {
-        let settingsVisible = settingsWindow.window?.isVisible == true
-        let permissionsVisible = permissionsWindow.window?.isVisible == true
-        if !settingsVisible && !permissionsVisible {
+        if permissionsWindow.window?.isVisible != true {
             NSApp.setActivationPolicy(.accessory)
         }
     }
@@ -3483,18 +3116,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func speakSelectedText() {
         guard !readingSelection else { return }
         readingSelection = true
+        let asked = ttsController.requests
         Task { @MainActor in
             let askedAt = Date()
             let selectedText = await paster.selectedText()
             readingSelection = false
             vflog("tts: selection read in \(Int(Date().timeIntervalSince(askedAt) * 1_000)) ms")
-            guard activeRunId == nil else { return }
+            guard activeRunId == nil, ttsController.requests == asked else { return }
             guard let selectedText else {
                 replyBubble.showTransient("No text selected", seconds: 3)
                 vflog("tts hotkey: no selected text available")
                 return
             }
-            speakTextThroughPlayer(selectedText, source: .text(title: "Selection"),
+            speakTextThroughPlayer(selectedText, source: .text(title: "Read aloud"),
                                    showSettingsOnMissingKey: true)
         }
     }
@@ -3554,9 +3188,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.sync {
                 self.chatPanel.show(focusInput: false)
                 switch tab {
-                case "inbox": self.chatPanel.selectTab(.inbox)
-                case "agents": self.chatPanel.selectTab(.agents)
-                case "speech": self.chatPanel.openSpeech()
+                case "inbox": self.chatPanel.open(.inbox)
+                case "agents": self.chatPanel.open(.floraList)
+                case "speech": self.chatPanel.open(.readAloud)
+                case "settings": self.chatPanel.open(.settings)
                 default: break
                 }
             }
@@ -3604,7 +3239,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.refreshUnreadIndicator()
                 if self.targetSessionId == closed.id {
                     let nextId = self.firstAvailableTarget(excluding: closed.id)
-                    self.setTargetSession(nextId, announce: false)
+                    self.setTargetSession(nextId)
                     if let nextId,
                        let next = self.pickerSessions().first(where: { $0.id == nextId }) {
                         self.replyBubble.showTransient(
@@ -3612,7 +3247,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
                 }
-                self.refreshSessionIndicator()
                 self.replyBubble.showTransient("\(closed.label) ended", seconds: 5)
             }
         }
@@ -3652,13 +3286,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if self.targetSessionId != nil,
                !self.pickerSessions().contains(where: { $0.id == self.targetSessionId }) {
-                self.setTargetSession(self.firstAvailableTarget(), announce: false)
+                self.setTargetSession(self.firstAvailableTarget())
             }
-            self.refreshSessionIndicator()
             self.refreshUnreadIndicator()
         }
-        // Ghost stacks restored from disk should light the ring right away.
-        refreshSessionIndicator()
         refreshUnreadIndicator()
     }
 
@@ -3682,12 +3313,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // toggle, matching the old same-request resume behavior.
         if ttsController.queuedSpeechActive, let context = playerContext,
            case .text = context.source,
-           context.sentences == [SpeechSentencer.sentences(of: normalized.text)] {
+           context.sentences == SpeechSentencer.paragraphs(of: normalized.text) {
             ttsController.togglePause()
             refreshPlayerSurface()
             return nil
         }
-        return speakTextThroughPlayer(normalized.text, source: .text(title: "Speech"),
+        return speakTextThroughPlayer(normalized.text, source: .text(title: "Read aloud"),
                                       request: normalized,
                                       showSettingsOnMissingKey: showSettingsOnMissingKey)
     }

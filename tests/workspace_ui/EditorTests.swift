@@ -116,7 +116,6 @@ func runWorkspaceEditorTests() {
     view.dataSource = source
     let window = NSWindow(contentRect: view.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     window.contentView = view
-    view.useWorkspaceNavigation()
     func button(_ title: String) -> NSButton {
         guard let button = editorViews(view).compactMap({ $0 as? NSButton }).first(where: { $0.title == title }) else {
             fatalError("Missing editor action: \(title)")
@@ -135,7 +134,7 @@ func runWorkspaceEditorTests() {
     }
     func navigate(_ destination: String, action: String? = nil, system: String? = nil) {
         _ = view.qaNavigate(destination: destination, automationAction: action, jobID: nil,
-                            threadSource: nil, threadID: nil, threadFilter: nil, systemAgent: system)
+                            threadSource: nil, threadID: nil, systemAgent: system)
     }
     func memory() { view.showSourceConsumer(.assistant(slug: "flora")); click("Memory & Skills") }
 

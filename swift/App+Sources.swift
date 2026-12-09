@@ -19,12 +19,10 @@ extension AppDelegate {
             }
             return links
         }
-        sourcesView.onOpenSettings = { [weak self] in self?.chatPanel.showWorkspaceDestination(.settings) }
-        chatPanel.setSourcesView(sourcesView)
+        sourcesView.onOpenSettings = { [weak self] in self?.chatPanel.open(.settings) }
+        chatPanel.setAdvancedPage(sourcesView, for: .sources)
         chatPanel.onSourcesSelected = { [weak self] in self?.sourcesView.refresh() }
         chatPanel.onSourcesBack = { [weak self] in self?.sourcesView.goBack() ?? false }
-        chatPanel.setSettingsView(settingsWindow.makeWorkspaceView())
-        chatPanel.onSettingsSelected = { [weak self] in self?.settingsWindow.prepareForPresentation() }
         dataSourceStore.onChange = { [weak self] in self?.sourcesView.refresh() }
         sourceCollector.start()
     }

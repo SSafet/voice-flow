@@ -4,8 +4,6 @@ import Foundation
 setenv("VOICE_FLOW_CONFIG_ROOT",
        FileManager.default.temporaryDirectory.appendingPathComponent("vf-speech-\(UUID().uuidString)").path, 1)
 
-func near(_ value: Double, _ target: Double, _ tolerance: Double) -> Bool { abs(value - target) <= tolerance }
-
 do {
     let output = SpeechOutput(manualRendering: false)
     output.begin(take: 1, rate: 1)
@@ -477,6 +475,8 @@ do {
 }
 
 settings.speechProvider = .openai
+
+for race in seekRaceCases { race.run() }
 
 print("speech playback tests passed")
 exit(0)

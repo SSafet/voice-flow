@@ -11,7 +11,7 @@ func runRowAccessibilityTests() {
     window.contentView = view
 
     func creationRow() -> NSView {
-        view.showWorkspaceRoot(.assistants)
+        view.showRoot(.assistants)
         view.layoutSubtreeIfNeeded()
         let row = descendants(of: view).first {
             $0.accessibilityRole() == .button && $0.accessibilityLabel() == "New assistant"
@@ -54,7 +54,7 @@ func runRowAccessibilityTests() {
                            finishedAt: Date(), attempt: 1, costUSD: 0, error: nil)])]
     view.dataSource = source
     _ = view.qaNavigate(destination: "automations", automationAction: nil, jobID: "history",
-                        threadSource: nil, threadID: nil, threadFilter: nil)
+                        threadSource: nil, threadID: nil)
     let history = descendants(of: view).first {
         $0.accessibilityRole() == .group && $0.accessibilityLabel() == "Completed"
     }
