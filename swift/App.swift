@@ -2692,13 +2692,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         self.recorder = recorder
         recorder.keepOnDisk(runId: id)
         vflog("capture \(id) started capability=\(capability.rawValue) focus=\(focus)")
-        if Self.executableFileNumber() != launchedExecutable {
+        if executableWasReplaced {
             vflog("capture \(id): Voice Flow was installed again while running; it needs a relaunch")
             replyBubble.showTransient("Voice Flow was updated: quit and reopen it", seconds: 8, isError: true)
         }
     }
 
     private let launchedExecutable = AppDelegate.executableFileNumber()
+
+    private var executableWasReplaced: Bool { Self.executableFileNumber() != launchedExecutable }
 
     private static func executableFileNumber() -> Int? {
         Bundle.main.executablePath.flatMap {
@@ -2805,9 +2807,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         captureRuns[id]?.phase = .awaitingTranscription
         guard case .speech(let pcm) = audio else {
             transcription?.cancel()
-            if case .silent(let quiet) = audio {
+            if case .silent(let quiet) = audio, run.capability != .continuous {
                 PendingAudioStore.save(pcm: quiet, runId: id)
-                return handleTranscriptionError(requestId: id.uuidString, message: "The microphone sent only silence")
+                if case .captured(_, let png) = run.snapshot { PendingAudioStore.attach(screenshot: png, runId: id) }
+                return handleTranscriptionError(requestId: id.uuidString, message: executableWasReplaced
+                    ? "Voice Flow was updated: quit and reopen it" : "The microphone sent only silence")
             }
             PendingAudioStore.remove(runId: id)
             handleTranscriptionResult(requestId: id.uuidString, raw: "", cleaned: "")
