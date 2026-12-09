@@ -31,6 +31,15 @@ class SyncAndDiscoveryTest {
     }
 
     @Test
+    fun subnetCandidatesSkipsPointToPointVpnAndEnumeratesLan24() {
+        assertTrue(LocalSyncDiscovery.subnetCandidates(InetAddress.getByName("10.10.20.2").address, 32).isEmpty())
+        val lan = LocalSyncDiscovery.subnetCandidates(InetAddress.getByName("10.10.10.56").address, 24)
+        assertEquals(253, lan.size)
+        assertTrue("10.10.10.40" in lan)
+        assertFalse("10.10.10.56" in lan)
+    }
+
+    @Test
     fun syncSettingsApplicatorAdoptsRotatedKeysAndMapsMacParity() {
         val storedKeys = mutableMapOf(
             Keys.OPENAI to "sk-old-openai",

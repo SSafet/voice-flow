@@ -41,34 +41,54 @@ object LocalSyncDiscovery {
         return added
     }
 
-    fun findPairedHost(context: Context, port: String, token: String): String? {
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val network = cm.activeNetwork ?: return null
-        if (cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) return null
-        val address = cm.getLinkProperties(network)?.linkAddresses?.firstOrNull {
-            it.address is Inet4Address
-        } ?: return null
-        val bytes = address.address.address
-        val own = bytes.fold(0L) { value, byte -> (value shl 8) or (byte.toLong() and 255) }
-        val bits = address.prefixLength.coerceAtLeast(24)
-        if (bits > 30) return null
+    fun subnetCandidates(ipBytes: ByteArray, prefixLength: Int): List<String> {
+        if (ipBytes.size != 4) return emptyList()
+        val bits = prefixLength.coerceAtLeast(24)
+        if (bits > 30) return emptyList()
+        val own = ipBytes.fold(0L) { value, byte -> (value shl 8) or (byte.toLong() and 255) }
         val mask = (0xffffffffL shl (32 - bits)) and 0xffffffffL
         val base = own and mask
         val count = 1L shl (32 - bits)
+        val out = ArrayList<String>((count - 2).toInt().coerceAtLeast(0))
+        for (ip in base + 1 until base + count - 1) {
+            if (ip == own) continue
+            out.add((3 downTo 0).joinToString(".") { ((ip shr (it * 8)) and 255).toString() })
+        }
+        return out
+    }
+
+    fun findPairedHost(context: Context, port: String, token: String): String? {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        val wifiNetworks = cm.allNetworks.filter { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps != null &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        val networks = if (wifiNetworks.isNotEmpty()) {
+            wifiNetworks
+        } else {
+            listOfNotNull(cm.activeNetwork).filter { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+        }
+        val candidates = networks.flatMap { net ->
+            cm.getLinkProperties(net)?.linkAddresses.orEmpty()
+                .filter { it.address is Inet4Address }
+                .flatMap { subnetCandidates(it.address.address, it.prefixLength) }
+        }.distinct().take(254)
+        if (candidates.isEmpty()) return null
         val executor = Executors.newFixedThreadPool(16)
         val completions = ExecutorCompletionService<String?>(executor)
-        var submitted = 0
         try {
-            for (ip in base + 1 until base + count - 1) {
-                if (ip == own) continue
-                val host = (3 downTo 0).joinToString(".") { ((ip shr (it * 8)) and 255).toString() }
+            candidates.forEach { host ->
                 completions.submit(Callable {
                     if (SyncIdentity.verify(host, port, token, 500)) host else null
                 })
-                submitted++
             }
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-            repeat(submitted) {
+            repeat(candidates.size) {
                 val remaining = deadline - System.nanoTime()
                 if (remaining <= 0) return null
                 val future = completions.poll(remaining, TimeUnit.NANOSECONDS) ?: return null

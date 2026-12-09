@@ -139,20 +139,32 @@ class SyncClient(private val context: Context, private val store: Store, private
             .put("dictations", JSONArray().also { arr -> outDictations.forEach { arr.put(it.toJson()) } })
             .put("chat", JSONArray().also { arr -> outChat.forEach { arr.put(it.toJson()) } })
 
-        val discovered = runCatching { LocalSyncDiscovery.hosts(context) }.getOrDefault(emptyList())
-        val candidates = (discovered + hosts()).distinct().take(8).toMutableList()
+        val candidates = hosts().distinct().take(8).toMutableList()
+        var bonjourTried = false
+        var subnetScanned = false
         lastError = "Mac unavailable; check Wi-Fi, VoiceFlow, and the Mac firewall"
 
         var payload: JSONObject? = null
         var candidateIndex = 0
         while (true) {
             if (candidateIndex == candidates.size) {
-                val now = System.currentTimeMillis()
-                if (now - prefs.getLong("sync_last_scan", 0) < 5 * 60_000) break
-                prefs.edit().putLong("sync_last_scan", now).apply()
-                val recovered = runCatching { LocalSyncDiscovery.findPairedHost(context, port, token) }.getOrNull() ?: break
-                if (recovered in candidates) break
-                candidates.add(recovered)
+                if (!bonjourTried) {
+                    bonjourTried = true
+                    val discovered = runCatching { LocalSyncDiscovery.hosts(context) }.getOrDefault(emptyList())
+                    discovered.filter { it !in candidates }.forEach(candidates::add)
+                    if (candidateIndex < candidates.size) continue
+                }
+                if (!subnetScanned) {
+                    subnetScanned = true
+                    val now = System.currentTimeMillis()
+                    if (now - prefs.getLong("sync_last_scan", 0) < 5 * 60_000) break
+                    prefs.edit().putLong("sync_last_scan", now).apply()
+                    val recovered = runCatching { LocalSyncDiscovery.findPairedHost(context, port, token) }.getOrNull() ?: break
+                    if (recovered in candidates) break
+                    candidates.add(recovered)
+                } else {
+                    break
+                }
             }
             val host = candidates[candidateIndex++]
             payload = try {

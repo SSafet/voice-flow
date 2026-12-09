@@ -208,6 +208,7 @@ class MainActivity : Activity() {
             try {
                 startForegroundService(Intent(this, BubbleService::class.java))
                 prefs.edit().remove("bubble_last_error").apply()
+                main.postDelayed({ refreshBubbleRow() }, 400)
             } catch (_: Exception) {
                 prefs.edit().putString("bubble_last_error", "Tap to restart floating bubble").apply()
             }
