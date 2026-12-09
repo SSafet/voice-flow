@@ -198,8 +198,10 @@ if pgrep -x voice-flow >/dev/null 2>&1; then
         open "$APP_DEST"
         echo "  ↻ Relaunched Voice Flow on the new build"
     else
-        echo "  ⓘ Voice Flow is still running the previous build — quit and reopen it"
-        echo "    when convenient, or run ./install.sh --relaunch next time."
+        echo "  ⚠ Voice Flow is still running the previous build. Quit and reopen it before"
+        echo "    dictating: its microphone may record only silence until it relaunches."
+        echo "    Until then each dictation says \"Voice Flow was updated: quit and reopen it\"."
+        echo "    ./install.sh --relaunch does both."
     fi
 fi
 echo ""

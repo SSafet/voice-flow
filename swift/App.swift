@@ -2692,6 +2692,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         self.recorder = recorder
         recorder.keepOnDisk(runId: id)
         vflog("capture \(id) started capability=\(capability.rawValue) focus=\(focus)")
+        if Self.executableFileNumber() != launchedExecutable {
+            vflog("capture \(id): Voice Flow was installed again while running; it needs a relaunch")
+            replyBubble.showTransient("Voice Flow was updated: quit and reopen it", seconds: 8, isError: true)
+        }
+    }
+
+    private let launchedExecutable = AppDelegate.executableFileNumber()
+
+    private static func executableFileNumber() -> Int? {
+        Bundle.main.executablePath.flatMap {
+            (try? FileManager.default.attributesOfItem(atPath: $0))?[.systemFileNumber] as? Int
+        }
     }
 
     private func microphoneUnavailable() {
@@ -2795,9 +2807,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             transcription?.cancel()
             if case .silent(let quiet) = audio {
                 PendingAudioStore.save(pcm: quiet, runId: id)
-            } else {
-                PendingAudioStore.remove(runId: id)
+                return handleTranscriptionError(requestId: id.uuidString, message: "The microphone sent only silence")
             }
+            PendingAudioStore.remove(runId: id)
             handleTranscriptionResult(requestId: id.uuidString, raw: "", cleaned: "")
             if audio == .noInput {
                 replyBubble.showTransient("no audio from the microphone", seconds: 8, isError: true)

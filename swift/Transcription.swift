@@ -166,7 +166,7 @@ final class Transcription {
 
     private func wholeRecording(_ pcm: Data) async throws -> String {
         let started = Date()
-        let name = "\(request.provider.service) \(request.model.id)"
+        let name = "\(request.provider.service) \(request.provider == .soniox ? SonioxTranscriber.wholeRecordingModel : request.model.id)"
         func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
         do {
             let text = request.finished(try await request.transcriber.transcribe(pcm: pcm, request))
