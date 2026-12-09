@@ -304,6 +304,185 @@ do {
     expect(nothing.result == .success("") && nothing.requests == 0, "an empty recording is not sent")
 }
 
+let segmentWords = ["Alpha.", "Bravo.", "Charlie.", "Delta.", "Echo.", "Foxtrot.", "Golf.", "Hotel."]
+let segmentSeconds = [12.0, 11, 13, 12, 14, 11, 12, 10.5]
+
+func spoken(_ seconds: [Double], pause: Double = 0.5) -> (pcm: Data, pauses: [Range<Int>]) {
+    var samples: [Int16] = []
+    var pauses: [Range<Int>] = []
+    for (index, length) in seconds.enumerated() {
+        let amplitude = Double(3_000 + 1_000 * index)
+        samples += (0..<Int(length * 16_000)).map { Int16(amplitude * sin(Double($0) / 9)) }
+        guard index < seconds.count - 1 else { break }
+        pauses.append(samples.count..<samples.count + Int(pause * 16_000))
+        samples += [Int16](repeating: 0, count: Int(pause * 16_000))
+    }
+    return (samples.withUnsafeBytes { Data($0) }, pauses)
+}
+
+func heardSegments(_ call: StubHTTP.Call) -> [Int] {
+    let audio = json(String(decoding: call.body, as: UTF8.self))["input_audio"] as? [String: Any]
+    let wav = Data(base64Encoded: audio?["data"] as? String ?? "") ?? Data()
+    let samples = wav.dropFirst(44).withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+    var heard: [Int] = []
+    for start in stride(from: 0, to: samples.count, by: 1_600) {
+        let peak = samples[start..<min(samples.count, start + 1_600)].map { abs(Int($0)) }.max() ?? 0
+        guard peak > 500 else { continue }
+        let segment = (peak + 500) / 1_000 - 3
+        if heard.last != segment { heard.append(segment) }
+    }
+    return heard
+}
+
+func wordsReply(_ call: StubHTTP.Call) -> (Int, String) {
+    (200, #"{"text":"\#(heardSegments(call).map { segmentWords[$0] }.joined(separator: " "))"}"#)
+}
+
+func quickOpenRouter(deadline: TimeInterval) -> TranscriptionRequest {
+    let base = use(.openRouter)
+    return TranscriptionRequest(provider: .openRouter, transcriber: OpenRouterTranscriber(deadline: { _ in deadline }),
+                                model: base.model, key: base.key, languages: base.languages,
+                                vocabulary: base.vocabulary, sonioxRegion: base.sonioxRegion, dropFillers: true)
+}
+
+func feed(_ transcription: Transcription, _ pcm: Data, from: Int = 0, to: Int? = nil) {
+    for start in stride(from: from, to: to ?? pcm.count, by: 3_200) {
+        transcription.append(pcm.subdata(in: start..<min(pcm.count, start + 3_200)))
+    }
+}
+
+let everyWord = segmentWords.joined(separator: " ")
+
+do {
+    let (pcm, pauses) = spoken(segmentSeconds)
+    let ranges = SpeechPieces.whileSpeaking.ranges(of: pcm)
+    expect(ranges.count == segmentSeconds.count, "a 100 s dictation is cut once per pause: \(ranges.count) pieces")
+    expect(ranges.first?.lowerBound == 0 && ranges.last?.upperBound == pcm.count / 2
+           && zip(ranges, ranges.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound },
+           "the pieces cover every sample once, in order")
+    expect(zip(ranges.dropLast(), pauses).allSatisfy { $1.contains($0.upperBound) }, "every cut lands inside a pause")
+    let steady = speech(seconds: 100)
+    let forced = SpeechPieces.whileSpeaking.ranges(of: steady)
+    expect(forced.allSatisfy { $0.count <= 25 * 16_000 } && forced.last?.upperBound == steady.count / 2,
+           "speech without a pause is still cut before 25 s and nothing is lost")
+    expect(SpeechPieces.whileSpeaking.ranges(of: speech(seconds: 8)).count == 1, "a short dictation is one piece")
+    expect(SpeechPieces.whileSpeaking.ranges(of: Data()).isEmpty, "an empty recording has no pieces")
+}
+
+do {
+    let request = use(.openRouter)
+    StubHTTP.reset(wordsReply)
+    let (pcm, _) = spoken(segmentSeconds)
+    let transcription = Transcription(request, live: true)
+    expect(transcription.isLive, "OpenRouter dictation is sent while the user speaks")
+    let thirtySeconds = 30 * 16_000 * 2
+    feed(transcription, pcm, to: thirtySeconds)
+    waitFor("pieces sent while still speaking") { StubHTTP.calls.count == 2 }
+    feed(transcription, pcm, from: thirtySeconds)
+    waitFor("every piece before the last pause sent while speaking") { StubHTTP.calls.count == 7 }
+    let released = Date()
+    let text = outcome { try await transcription.text(of: pcm) }
+    let ready = Date().timeIntervalSince(released)
+    expect(text == .success(everyWord), "the pieces are joined in speech order, no word lost or repeated: \(text)")
+    expect(StubHTTP.calls.count == 8, "only the last piece is sent after release")
+    expect(ready < 0.5, "a 100 s dictation is ready right after release (\(ready) s)")
+    expect(StubHTTP.calls.allSatisfy { json(String(decoding: $0.body, as: UTF8.self))["keyterms"] as? [String]
+        == ["Pantrella", "Flora"] }, "every piece carries the special words")
+}
+
+do {
+    let request = use(.openRouter)
+    StubHTTP.reset(wordsReply)
+    StubHTTP.delay = { call in 0.5 - 0.05 * Double(heardSegments(call).first ?? 0) }
+    let (pcm, _) = spoken(segmentSeconds)
+    let started = Date()
+    let text = outcome { try await request.transcriber.transcribe(pcm: pcm, request) }
+    let took = Date().timeIntervalSince(started)
+    expect(text == .success(everyWord), "a recovered 100 s recording is joined in speech order: \(text)")
+    expect(StubHTTP.mostInFlight == OpenRouterTranscriber.piecesInParallel,
+           "the pieces of a recovered recording are sent in parallel, at most \(OpenRouterTranscriber.piecesInParallel) at a time: \(StubHTTP.mostInFlight)")
+    expect(took < 2, "eight half-second answers take about two rounds, not eight (\(took) s)")
+}
+
+do {
+    let request = use(.openRouter)
+    var failuresLeft = 2
+    StubHTTP.reset { call in
+        if heardSegments(call) == [0], failuresLeft > 0 {
+            failuresLeft -= 1
+            return (503, "{}")
+        }
+        return wordsReply(call)
+    }
+    let (pcm, _) = spoken(Array(segmentSeconds.prefix(3)))
+    let transcription = Transcription(request, live: true)
+    feed(transcription, pcm)
+    waitFor("the first piece to fail twice while speaking") { failuresLeft == 0 && StubHTTP.calls.count == 3 }
+    settle(0.1)
+    let text = outcome { try await transcription.text(of: pcm) }
+    expect(text == .success("Alpha. Bravo. Charlie."), "a piece that failed while speaking is sent again on release: \(text)")
+    expect(StubHTTP.calls.filter { heardSegments($0) == [0] }.count == 3, "only the failed piece is sent again")
+}
+
+do {
+    let request = quickOpenRouter(deadline: 0.3)
+    StubHTTP.reset(wordsReply)
+    StubHTTP.delay = { _ in nil }
+    StubHTTP.trickle = true
+    let pcm = spoken([3]).pcm
+    let transcription = Transcription(request, live: true)
+    feed(transcription, pcm)
+    let id = UUID()
+    PendingAudioStore.save(pcm: pcm, runId: id)
+    let flights = TranscriptionsInFlight()
+    var result: TranscriptionsInFlight.Outcome?
+    let started = Date()
+    flights.start(id, { try await transcription.text(of: pcm) }) { outcome in
+        result = outcome
+        if case .failed(let message) = outcome { PendingAudioStore.mark(.failed(message), runId: id) }
+    }
+    waitFor("the stalled request to give up") { result != nil }
+    let took = Date().timeIntervalSince(started)
+    expect(result == .failed("OpenRouter took too long to answer"), "a stalled answer ends with a named timeout: \(result!)")
+    expect(took < 2 && StubHTTP.calls.count == 2, "the hard deadline fires and the piece is tried once more (\(took) s)")
+    waitFor("both stalled requests to be aborted") { StubHTTP.stopped == 2 }
+    let kept = PendingAudioStore.recordings().first { $0.id == id }
+    expect(kept?.status == .failed("OpenRouter took too long to answer") && PendingAudioStore.pcm(runId: id) == pcm,
+           "the whole recording stays in the Inbox to send again")
+    expect(flights.count == 0, "a finished transcription leaves the in-flight list")
+    PendingAudioStore.remove(runId: id)
+}
+
+do {
+    let request = use(.openRouter)
+    StubHTTP.reset(wordsReply)
+    StubHTTP.delay = { _ in nil }
+    let pcm = spoken(Array(segmentSeconds.prefix(3))).pcm
+    let transcription = Transcription(request, live: true)
+    feed(transcription, pcm)
+    let id = UUID()
+    PendingAudioStore.save(pcm: pcm, runId: id)
+    let flights = TranscriptionsInFlight()
+    var result: TranscriptionsInFlight.Outcome?
+    flights.start(id, { try await transcription.text(of: pcm) }) { outcome in
+        result = outcome
+        if case .failed(let message) = outcome { PendingAudioStore.mark(.failed(message), runId: id) }
+    }
+    waitFor("every piece to be in flight") { StubHTTP.calls.count == 3 }
+    let stoppedAt = Date()
+    expect(flights.stopAll() == 1, "Escape or a click on the pill stops the transcription in flight")
+    waitFor("the stopped transcription to settle") { result != nil }
+    expect(result == .failed(TranscriptionsInFlight.stoppedMessage) && Date().timeIntervalSince(stoppedAt) < 0.5,
+           "stopping ends the wait at once: \(result!)")
+    waitFor("every request to be aborted") { StubHTTP.stopped == 3 }
+    settle(0.6)
+    expect(StubHTTP.calls.count == 3, "a stopped transcription sends nothing more")
+    let kept = PendingAudioStore.recordings().first { $0.id == id }
+    expect(kept?.status == .failed(TranscriptionsInFlight.stoppedMessage) && PendingAudioStore.pcm(runId: id) == pcm,
+           "the stopped recording stays in the Inbox with Send again")
+    PendingAudioStore.remove(runId: id)
+}
+
 do {
     let recorder = AudioRecorder()
     recorder.start()

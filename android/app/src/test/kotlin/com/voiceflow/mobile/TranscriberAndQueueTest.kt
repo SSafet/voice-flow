@@ -25,45 +25,53 @@ class TranscriberAndQueueTest {
         private val worker = kotlin.concurrent.thread(isDaemon = true) {
             try {
                 while (!socket.isClosed) {
-                    socket.accept().use { client ->
-                        client.soTimeout = 3_000
-                        val input = client.getInputStream()
-                        val headerBytes = ArrayList<Byte>()
-                        var stage = 0
-                        while (true) {
-                            val b = input.read()
-                            if (b < 0) break
-                            headerBytes.add(b.toByte())
-                            stage = when {
-                                b == '\r'.code && (stage == 0 || stage == 2) -> stage + 1
-                                b == '\n'.code && (stage == 1 || stage == 3) -> stage + 1
-                                else -> 0
-                            }
-                            if (stage == 4) break
+                    val client = socket.accept()
+                    kotlin.concurrent.thread(isDaemon = true) {
+                        try {
+                            client.use { serve(it) }
+                        } catch (_: java.io.IOException) {
                         }
-                        val head = String(headerBytes.toByteArray(), Charsets.UTF_8)
-                        val lines = head.split("\r\n")
-                        val requestLine = lines.firstOrNull().orEmpty()
-                        val headers = mutableMapOf<String, String>()
-                        for (line in lines.drop(1)) {
-                            val idx = line.indexOf(':')
-                            if (idx > 0) {
-                                headers[line.substring(0, idx).lowercase()] = line.substring(idx + 1).trim()
-                            }
-                        }
-                        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-                        val body = ByteArray(contentLength)
-                        var read = 0
-                        while (read < contentLength) {
-                            val n = input.read(body, read, contentLength - read)
-                            if (n < 0) break
-                            read += n
-                        }
-                        client.getOutputStream().write(handler(requestLine, headers, body))
                     }
                 }
             } catch (_: SocketException) {
             }
+        }
+
+        private fun serve(client: java.net.Socket) {
+            client.soTimeout = 3_000
+            val input = client.getInputStream()
+            val headerBytes = ArrayList<Byte>()
+            var stage = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                headerBytes.add(b.toByte())
+                stage = when {
+                    b == '\r'.code && (stage == 0 || stage == 2) -> stage + 1
+                    b == '\n'.code && (stage == 1 || stage == 3) -> stage + 1
+                    else -> 0
+                }
+                if (stage == 4) break
+            }
+            val head = String(headerBytes.toByteArray(), Charsets.UTF_8)
+            val lines = head.split("\r\n")
+            val requestLine = lines.firstOrNull().orEmpty()
+            val headers = mutableMapOf<String, String>()
+            for (line in lines.drop(1)) {
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).lowercase()] = line.substring(idx + 1).trim()
+                }
+            }
+            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+            val body = ByteArray(contentLength)
+            var read = 0
+            while (read < contentLength) {
+                val n = input.read(body, read, contentLength - read)
+                if (n < 0) break
+                read += n
+            }
+            client.getOutputStream().write(handler(requestLine, headers, body))
         }
 
         override fun close() {
@@ -157,7 +165,7 @@ class TranscriberAndQueueTest {
     @Test
     fun openRouterMiniOmitsKeyterms() {
         val wav = tempWav()
-        val body = Transcriber.openRouterRequestBody(wav, "openai/gpt-4o-mini-transcribe", listOf("Pantrella"))
+        val body = Transcriber.openRouterRequestBody(wav.readBytes(), "wav", "openai/gpt-4o-mini-transcribe", listOf("Pantrella"))
         assertFalse(body.has("keyterms"))
     }
 
@@ -271,6 +279,97 @@ class TranscriberAndQueueTest {
         assertEquals(1, transcribeCalls.get())
         assertTrue(repo.queue().isEmpty())
         assertFalse(wav.exists())
+    }
+
+    private class ReceivedPiece(val segment: Int, val pcm: ByteArray, val keyterms: List<String>)
+
+    private fun receivedPiece(body: ByteArray): ReceivedPiece {
+        val json = JSONObject(String(body, Charsets.UTF_8))
+        val audio = Base64.getDecoder().decode(json.getJSONObject("input_audio").getString("data"))
+        assertEquals("RIFF", String(audio, 0, 4, Charsets.US_ASCII))
+        val pcm = audio.copyOfRange(WavFormat.HEADER_BYTES, audio.size)
+        val segment = (WavFormat.peakOfPcm16Le(pcm) - 3_000 + 500) / 1_000
+        val keyterms = json.optJSONArray("keyterms")?.let { terms -> (0 until terms.length()).map { terms.getString(it) } }.orEmpty()
+        return ReceivedPiece(segment, pcm, keyterms)
+    }
+
+    private fun segmentAmplitude(segment: Int) = 3_000 + 1_000 * segment
+
+    @Test
+    fun longRecordingIsSentAsParallelPiecesAndJoinedInSpeechOrder() {
+        val samples = SyntheticSpeech.pausedSpeech(::segmentAmplitude)
+        val wav = tempWav(SyntheticSpeech.wav(samples))
+        val received = java.util.concurrent.ConcurrentHashMap<Int, ReceivedPiece>()
+        val inFlight = AtomicInteger(0)
+        val mostInFlight = AtomicInteger(0)
+        val config = DictationConfig(DictationProvider.OPENROUTER, "openai/gpt-transcribe", "sk-or-key", listOf("Pantrella"))
+
+        val text = HttpFixture { _, _, body ->
+            val now = inFlight.incrementAndGet()
+            mostInFlight.accumulateAndGet(now) { a, b -> maxOf(a, b) }
+            val piece = receivedPiece(body)
+            received[piece.segment] = piece
+            Thread.sleep((12L - piece.segment) * 40L)
+            inFlight.decrementAndGet()
+            jsonResponse(200, "OK", """{"text":"part ${piece.segment}."}""")
+        }.use { server ->
+            Transcriber.transcribe(wav, config, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0)
+        }
+
+        val segments = SyntheticSpeech.pauseStarts.size + 1
+        assertEquals((0 until segments).joinToString(" ") { "part $it." }, text)
+        assertEquals((0 until segments).toSet(), received.keys)
+        assertTrue("pieces were in flight together: ${mostInFlight.get()}", mostInFlight.get() in 2..Transcriber.PIECES_IN_PARALLEL)
+        val rejoined = java.io.ByteArrayOutputStream().apply { (0 until segments).forEach { write(received.getValue(it).pcm) } }
+        assertArrayEquals(SyntheticSpeech.pcm(samples), rejoined.toByteArray())
+        received.values.forEach { assertEquals(listOf("Pantrella"), it.keyterms) }
+    }
+
+    @Test
+    fun stalledPieceIsAbortedByDeadlineRetriedOnceAndRecordingStaysQueued() {
+        val samples = SyntheticSpeech.pausedSpeech(::segmentAmplitude)
+        val wav = tempWav(SyntheticSpeech.wav(samples))
+        val repo = MemoryQueueRepository(
+            listOf(QueueItem("rec-long.wav", wav.absolutePath, "pasted", 1_000L, durationMs = 100_000L)),
+        )
+        val events = mutableListOf<QueueEvent>()
+        val config = DictationConfig(DictationProvider.OPENROUTER, "openai/gpt-transcribe", "sk-or-key", emptyList())
+        val stalledAttempts = AtomicInteger(0)
+        val neverAnswer = CountDownLatch(1)
+        val started = System.nanoTime()
+
+        try {
+            HttpFixture { _, _, body ->
+                val piece = receivedPiece(body)
+                if (piece.segment == 2) {
+                    stalledAttempts.incrementAndGet()
+                    neverAnswer.await(30, TimeUnit.SECONDS)
+                }
+                jsonResponse(200, "OK", """{"text":"part ${piece.segment}."}""")
+            }.use { server ->
+                DictationProcessor.drain(
+                    repository = repo,
+                    claimer = QueueClaimer(),
+                    config = config,
+                    predicate = { true },
+                    transcribe = { file, _, cfg ->
+                        Transcriber.transcribe(file, cfg, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0, deadlineMs = { 500L })
+                    },
+                    onEvent = { events.add(it) },
+                )
+            }
+        } finally {
+            neverAnswer.countDown()
+        }
+
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("deadline ended the stall in $elapsedMs ms", elapsedMs < 10_000)
+        assertEquals("stalled piece was tried twice", 2, stalledAttempts.get())
+        assertTrue(wav.exists())
+        val retained = repo.queue().single()
+        assertEquals(QueueStatus.FAILED, retained.status)
+        assertEquals("OpenRouter timed out", retained.error)
+        assertEquals("OpenRouter timed out", (events.single() as QueueEvent.Failed).reason)
     }
 
     @Test

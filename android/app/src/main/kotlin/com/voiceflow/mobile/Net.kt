@@ -7,9 +7,16 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object Net {
     class HttpError(val code: Int, message: String) : Exception(message)
+
+    private val deadlines = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "net-deadline").apply { isDaemon = true }
+    }
 
     fun postJson(
         url: String,
@@ -17,6 +24,7 @@ object Net {
         headers: Map<String, String>,
         timeoutMs: Int = 90_000,
         connectTimeoutMs: Int = 15_000,
+        deadlineMs: Long? = null,
     ): JSONObject {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
@@ -26,10 +34,18 @@ object Net {
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
         headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        val expired = AtomicBoolean(false)
+        val alarm = deadlineMs?.let {
+            deadlines.schedule({ expired.set(true); conn.disconnect() }, it, TimeUnit.MILLISECONDS)
+        }
         try {
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             return readResponse(conn)
+        } catch (e: Exception) {
+            if (expired.get()) throw HttpError(408, "HTTP 408: no answer within $deadlineMs ms")
+            throw e
         } finally {
+            alarm?.cancel(false)
             conn.disconnect()
         }
     }

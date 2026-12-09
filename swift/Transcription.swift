@@ -38,6 +38,10 @@ struct TranscriptionFailure: Error, Equatable {
 
     var allowsRetry: Bool { ![.missingKey, .rejectedKey, .outOfCredits].contains(kind) }
 
+    static func message(of error: Error) -> String {
+        (error as? TranscriptionFailure)?.message ?? error.localizedDescription
+    }
+
     init(_ provider: DictationProvider, status: Int, body: Data) {
         let error = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["error"] as? [String: Any]
         let code = error?["code"] as? String
@@ -119,9 +123,14 @@ struct TranscriptionRequest {
 }
 
 protocol LiveTranscription: AnyObject {
+    var resendsFailedAudio: Bool { get }
     func append(_ pcm: Data)
-    func finish() async throws -> String
+    func finish(_ recording: Data) async throws -> String
     func cancel()
+}
+
+extension LiveTranscription {
+    var resendsFailedAudio: Bool { false }
 }
 
 protocol Transcriber {
@@ -155,10 +164,10 @@ final class Transcription {
         guard let live else { return try await wholeRecording(pcm) }
         let started = Date()
         do {
-            let text = try await live.finish()
-            vflog("transcription: \(request.provider.service) live text ready \(Int(Date().timeIntervalSince(started) * 1000)) ms after release")
+            let text = try await withTaskCancellationHandler { try await live.finish(pcm) } onCancel: { live.cancel() }
+            vflog("transcription: \(request.provider.service) live text ready \(Int(Date().timeIntervalSince(started) * 1000)) ms after release, \(String(format: "%.1f", TranscriptionNetwork.seconds(pcm))) s of audio")
             return request.finished(text)
-        } catch let failure as TranscriptionFailure where failure.allowsRetry {
+        } catch let failure as TranscriptionFailure where failure.allowsRetry && !live.resendsFailedAudio && !Task.isCancelled {
             vflog("transcription: live \(request.provider.service) failed (\(failure.message)), sending the whole recording")
             return try await wholeRecording(pcm)
         }
@@ -179,6 +188,40 @@ final class Transcription {
     }
 }
 
+final class TranscriptionsInFlight {
+    enum Outcome: Equatable {
+        case text(String)
+        case failed(String)
+    }
+
+    static let stoppedMessage = "Sending stopped"
+
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+
+    var count: Int { tasks.count }
+
+    func start(_ id: UUID, _ work: @escaping () async throws -> String,
+               finished: @escaping @MainActor (Outcome) -> Void) {
+        tasks[id] = Task { @MainActor in
+            let outcome: Outcome
+            do {
+                let text = try await work()
+                try Task.checkCancellation()
+                outcome = .text(text)
+            } catch {
+                outcome = .failed(Task.isCancelled ? Self.stoppedMessage : TranscriptionFailure.message(of: error))
+            }
+            tasks[id] = nil
+            finished(outcome)
+        }
+    }
+
+    func stopAll() -> Int {
+        tasks.values.forEach { $0.cancel() }
+        return tasks.count
+    }
+}
+
 enum TranscriptionNetwork {
     static var session = URLSession(configuration: .ephemeral)
     static var socketSession = URLSession(configuration: .ephemeral)
@@ -194,7 +237,7 @@ enum TranscriptionNetwork {
     static func send(_ request: URLRequest, body: Data? = nil, for provider: DictationProvider) async throws -> Data {
         do {
             return try await sendOnce(request, body: body, for: provider)
-        } catch let failure as TranscriptionFailure where failure.kind == .busy {
+        } catch let failure as TranscriptionFailure where [.busy, .timedOut].contains(failure.kind) {
             vflog("transcription: \(failure.message), trying once more")
             try await Task.sleep(for: .milliseconds(400))
             return try await sendOnce(request, body: body, for: provider)
@@ -202,6 +245,20 @@ enum TranscriptionNetwork {
     }
 
     private static func sendOnce(_ request: URLRequest, body: Data?, for provider: DictationProvider) async throws
+        -> Data {
+        try await withThrowingTaskGroup(of: Data?.self) { group in
+            group.addTask { try await exchange(request, body: body, for: provider) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(request.timeoutInterval))
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let data = try await group.next() ?? nil else { throw TranscriptionFailure(provider, .timedOut) }
+            return data
+        }
+    }
+
+    private static func exchange(_ request: URLRequest, body: Data?, for provider: DictationProvider) async throws
         -> Data {
         do {
             let (data, response) = if let body {
@@ -213,6 +270,7 @@ enum TranscriptionNetwork {
             guard (200..<300).contains(status) else { throw TranscriptionFailure(provider, status: status, body: data) }
             return data
         } catch let error as URLError {
+            if error.code == .cancelled, Task.isCancelled { throw CancellationError() }
             throw TranscriptionFailure(provider, error)
         }
     }

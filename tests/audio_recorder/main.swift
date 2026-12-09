@@ -113,7 +113,7 @@ do {
     var long = [Int16](repeating: 900, count: 2 * OpenAITranscriber.longestPiece)
     let pause = OpenAITranscriber.longestPiece - 160_000
     for index in pause..<pause + 8_000 { long[index] = 0 }
-    let pieces = OpenAITranscriber.pieces(of: pcm(long))
+    let pieces = OpenAITranscriber.pieces.ranges(of: pcm(long)).map { SpeechPieces.piece($0, of: pcm(long)) }
     expect(pieces.reduce(Data(), +) == pcm(long), "splitting a long recording loses no audio")
     expect((pause..<pause + 8_000).contains(pieces[0].count / 2), "a long recording is split at a pause")
     expect(pieces.allSatisfy { $0.count / 2 <= OpenAITranscriber.longestPiece }, "every piece stays within the limit")

@@ -2,10 +2,10 @@
 
 ## From key press to pasted words
 
-1. `HotkeyManager` calls `armCapture` as soon as the Dictate keys are down. The microphone starts there. When the chosen model streams and its key is saved, `startRecorder` also opens a `Transcription` and taps the recorder with `AudioRecorder.tap`, so the audio goes to the provider while you speak. The tap first gets the audio recorded before it was set, so nothing from the key press is lost.
+1. `HotkeyManager` calls `armCapture` as soon as the Dictate keys are down. The microphone starts there. When the chosen model is sent while you speak (`SpeechModel.streams`) and its key is saved, `startRecorder` also opens a `Transcription` and taps the recorder with `AudioRecorder.tap`, so the audio goes to the provider while you speak. The tap first gets the audio recorded before it was set, so nothing from the key press is lost.
 2. After 120 ms the press counts as a dictation and `beginCapture` creates a `CaptureRun`. A press shorter than 0.3 s is a tap and is discarded. If another key arrives within 0.6 s, the press was a shortcut and is discarded too. A discarded press cancels its live transcription.
 3. The draw keys join a dictation that is already running. They never end it.
-4. On release, `stopCapture` takes the marks off the screen, closes draw mode and takes the screenshot. `recordingFinished` asks the `Transcription` for the text with `text(of:)`. A live session only has to finalize. Without one, the whole recording is sent now.
+4. On release, `stopCapture` takes the marks off the screen, closes draw mode and takes the screenshot. `recordingFinished` asks the `Transcription` for the text with `text(of:)` through `TranscriptionsInFlight`. A live session only has to finalize. Without one, the whole recording is sent now.
 5. `Paster` pastes the words, then the picture. Pastes keep the order in which the words were spoken, and they wait while draw mode has the keyboard.
 
 `app.log` records `delivered N ms after release` for each dictation, and `live text ready N ms after release` for each live session. Each whole-recording request logs the provider, the model, the time, the number of characters and the seconds of audio, or the failure. A recording with no sample above the silence threshold logs its length and peak level. It stays in `pending-audio/` and in the Inbox with Send again, with the message "The microphone sent only silence". A continuous capture keeps its frames and delivers as before. A peak of 0 means the microphone sent only zeros, which is what macOS sends when the app may not use the microphone. A running app whose executable `install.sh` replaced may get only zeros, so each capture in such an app logs that it needs a relaunch and flashes "Voice Flow was updated: quit and reopen it", and a silent recording in it is kept with that message. The log does not contain the dictated words.
@@ -18,8 +18,10 @@
 | --- | --- | --- | --- | --- |
 | Soniox | `stt-rt-v6` | `SonioxLiveTranscription`, the real-time WebSocket | Async REST API with `stt-async-v6` | `soniox_api_key` |
 | OpenAI | `gpt-transcribe`, `gpt-4o-mini-transcribe` | No | `OpenAITranscriber`, pieces of at most four minutes | `openai_api_key` |
-| OpenRouter (default) | `openai/gpt-transcribe` (default), `openai/gpt-4o-mini-transcribe`, `google/gemini-3.5-transcribe` | No | `OpenRouterTranscriber`, one inline WAV | `agent_api_key`, the Assistant's OpenRouter key |
+| OpenRouter (default) | `openai/gpt-transcribe` (default), `openai/gpt-4o-mini-transcribe`, `google/gemini-3.5-transcribe` | `PieceByPieceTranscription`, one request per piece cut at a pause | `OpenRouterTranscriber`, the same pieces, four at a time | `agent_api_key`, the Assistant's OpenRouter key |
 | On this Mac | On-device | No | The Python backend | None |
+
+OpenRouter has no live audio API: no realtime WebSocket, and `/audio/transcriptions` answers with JSON only, never streamed text (checked on 2026-12-09 against its API reference, its OpenAPI spec and 404s from the realtime paths). So Voice Flow sends the recording in pieces while you speak. `SpeechPieces` cuts a piece at the first pause after 10 s: three 100 ms blocks in a row at or below the quiet level, which is a quarter of the mean loudness so far and at least 16. The cut lands in the middle of the pause, so no word is split or sent twice. A piece with no pause by 25 s is cut at its quietest 300 ms. Each piece goes to OpenRouter as its own inline WAV the moment it is cut, and on release only the rest of the recording is sent. The texts are joined in speech order. A piece that failed while you were still speaking is sent once more on release. The whole-recording path (Send again, launch recovery) cuts the same pieces and sends four at a time. OpenAI uses the same `SpeechPieces` with pieces of 210 to 240 s.
 
 The live Soniox session sends the key as `Authorization: Bearer`, then a JSON config, then raw 16 kHz PCM frames. On release it sends `{"type":"finalize"}` and keeps the final tokens until the `<fin>` token arrives. It then ends the stream with an empty text frame. The whole-recording path uploads a WAV file, starts an async job, polls it every 100 ms and reads the transcript. It deletes the job and the file afterwards, also when the job fails. Feeding the real-time socket faster than real time does not help, because Soniox processes it at about real-time speed.
 
@@ -34,9 +36,13 @@ The live Soniox session sends the key as `Authorization: Bearer`, then a JSON co
 `TranscriptionFailure` names the provider in every message, for example "Add your Soniox key in Settings" or "Soniox rejected the API key".
 
 1. A missing key fails before anything is sent.
-2. If a live session fails, for example because the socket dropped or Soniox did not finalize within 8 s, the same provider gets one whole-recording try. A refused key and an empty account are not tried again.
-3. A busy server (HTTP 408, 429 or 5xx) gets one more request after 400 ms.
-4. Any other failure goes to `handleTranscriptionError`. The recording stays in `pending-audio/` with **Send again** in the Inbox.
+2. Every request has a hard total deadline: its `URLRequest.timeoutInterval`, which `TranscriptionNetwork.send` also enforces as a limit on the whole exchange, so a server that keeps the connection open with a slow trickle cannot hold it longer. An OpenRouter piece gets 10 s plus a fifth of its length, 15 s for a 25 s piece.
+3. If a Soniox live session fails, for example because the socket dropped or Soniox did not finalize within 8 s, the same provider gets one whole-recording try. A refused key and an empty account are not tried again. An OpenRouter session does not resend the whole recording, because it already resent its failed pieces (`LiveTranscription.resendsFailedAudio`).
+4. A busy server (HTTP 408, 429 or 5xx) or a request past its deadline gets one more request after 400 ms.
+5. Escape, or a click on the pill, stops every transcription in flight (`TranscriptionsInFlight.stopAll`). The requests are cancelled at once and nothing more is sent. The recording gets the message "Sending stopped".
+6. Any other failure goes to `handleTranscriptionError`. The recording stays in `pending-audio/` with **Send again** in the Inbox.
+
+With every OpenRouter request stalled, a dictation fails about 30 s after release: one piece deadline, the retry and its deadline. Before, nothing stopped the wait.
 
 The provider is a setting. A failure never moves the recording to another provider. **Send again** and launch recovery (`recoverRecording`) use the whole-recording path of the provider chosen at that moment. An on-device recording cannot be sent again from the Inbox.
 
@@ -56,6 +62,7 @@ The provider is a setting. A failure never moves the recording to another provid
 
 ## Why these choices
 
+- **OpenRouter pieces while you speak.** On 2026-12-09 a 106.8 s dictation sent as one request took 149 s, while 9.8 s took 1.2 s and 47.3 s took 2.8 s the same day (`app.log`). The long request had stalled, and no timeout ended it. OpenRouter's speech-to-text guide also says upstream providers time out after 60 s per request and that longer audio should be split. Pieces keep each request short, the deadline ends a stalled one, and only the last piece is still in flight on release.
 - **Streaming while you speak.** Sending the whole recording after release cost 1 to 2.7 s for every dictation. With Soniox `stt-rt-v6`, audio sent in 100 ms frames and finalized at release, the final English text arrived about 50 ms after release (measured on 2026-12-09).
 - **`AVCaptureSession` for the microphone.** `AVAudioEngine` only records from the system's default microphone. When that was a pair of Bluetooth earbuds with a stuck microphone, it froze or crashed the app, and choosing another device left it silent. `app.log` shows 21 recordings without audio from 9 to 16 July 2026, and none after the change.
 - **OpenAI pieces of at most four minutes.** OpenAI accepts 25 MB per file and does not document how long a recording or an answer may be. A 30-minute recording was refused on 24 July 2026. `OpenAITranscriber.pieces` cuts at the quietest moment.

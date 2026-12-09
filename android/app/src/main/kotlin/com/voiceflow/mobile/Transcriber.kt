@@ -3,7 +3,12 @@ package com.voiceflow.mobile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
 
 enum class DictationProvider(val wire: String, val label: String) {
     OPENROUTER("openrouter", "OpenRouter"),
@@ -88,6 +93,7 @@ object Transcriber {
     const val CLEANUP_MODEL = "openai/gpt-4o-mini"
     const val DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
     const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+    const val PIECES_IN_PARALLEL = 4
 
     val openRouterModels = listOf(
         "openai/gpt-transcribe",
@@ -193,15 +199,16 @@ object Transcriber {
         )
     }
 
-    fun openRouterRequestBody(audio: File, model: String, vocabulary: List<String>): JSONObject {
-        val encoded = Base64.getEncoder().encodeToString(audio.readBytes())
+    fun pieceDeadlineMs(audioMs: Long): Long = 10_000L + audioMs / 5
+
+    fun openRouterRequestBody(audio: ByteArray, format: String, model: String, vocabulary: List<String>): JSONObject {
         val body = JSONObject()
             .put("model", model)
             .put(
                 "input_audio",
                 JSONObject()
-                    .put("data", encoded)
-                    .put("format", audioFormat(audio)),
+                    .put("data", Base64.getEncoder().encodeToString(audio))
+                    .put("format", format),
             )
             .put("response_format", "json")
         if (takesKeyterms(model) && vocabulary.isNotEmpty()) {
@@ -216,12 +223,11 @@ object Transcriber {
         openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL,
         openAiBaseUrl: String = DEFAULT_OPENAI_BASE_URL,
         retryDelayMs: Long = 400L,
+        deadlineMs: (audioMs: Long) -> Long = ::pieceDeadlineMs,
     ): String {
-        val raw = sendWithTransientRetry(retryDelayMs) {
-            when (config.provider) {
-                DictationProvider.OPENROUTER -> transcribeOpenRouter(audio, config, openRouterBaseUrl)
-                DictationProvider.OPENAI -> transcribeOpenAi(audio, config, openAiBaseUrl)
-            }
+        val raw = when (config.provider) {
+            DictationProvider.OPENROUTER -> transcribeOpenRouter(audio, config, openRouterBaseUrl, retryDelayMs, deadlineMs)
+            DictationProvider.OPENAI -> sendWithTransientRetry(retryDelayMs) { transcribeOpenAi(audio, config, openAiBaseUrl) }
         }
         return finalizeTranscript(raw, config)
     }
@@ -239,19 +245,76 @@ object Transcriber {
         return afterFillers
     }
 
-    private fun transcribeOpenRouter(audio: File, config: DictationConfig, baseUrl: String): String {
-        val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
-        val body = openRouterRequestBody(audio, config.model, config.vocabulary)
-        val payload = Net.postJson(
-            url,
-            body,
-            mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
-            timeoutMs = 90_000,
-        )
-        if (!payload.has("text") || payload.isNull("text")) {
-            throw Net.HttpError(502, "OpenRouter returned an unreadable transcription response")
+    private class AudioPiece(val bytes: ByteArray, val format: String, val audioMs: Long?)
+
+    private fun audioPieces(audio: File): List<AudioPiece> {
+        val bytes = audio.readBytes()
+        val format = audioFormat(audio)
+        val whole = listOf(AudioPiece(bytes, format, if (format == "wav") wavMs(bytes.size.toLong()) else null))
+        if (format != "wav" || bytes.size <= WavFormat.HEADER_BYTES) return whole
+        val pcmBytes = (bytes.size - WavFormat.HEADER_BYTES) and 1.inv()
+        val samples = ShortArray(pcmBytes / 2)
+        ByteBuffer.wrap(bytes, WavFormat.HEADER_BYTES, pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
+        val ranges = SpeechPieces.ranges(samples)
+        if (ranges.size <= 1) return whole
+        return ranges.map { range ->
+            val from = WavFormat.HEADER_BYTES + range.first * 2
+            val to = WavFormat.HEADER_BYTES + (range.last + 1) * 2
+            val piece = WavFormat.header((to - from).toLong()) + bytes.copyOfRange(from, to)
+            AudioPiece(piece, format, wavMs(piece.size.toLong()))
         }
-        return payload.optString("text").trim()
+    }
+
+    private fun wavMs(fileBytes: Long): Long =
+        maxOf(0L, fileBytes - WavFormat.HEADER_BYTES) * 1000 / (WavFormat.SAMPLE_RATE * WavFormat.BITS_PER_SAMPLE / 8)
+
+    private fun transcribeOpenRouter(
+        audio: File,
+        config: DictationConfig,
+        baseUrl: String,
+        retryDelayMs: Long,
+        deadlineMs: (Long) -> Long,
+    ): String {
+        val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
+        val texts = inParallel(audioPieces(audio)) { piece ->
+            sendWithTransientRetry(retryDelayMs) {
+                val payload = Net.postJson(
+                    url,
+                    openRouterRequestBody(piece.bytes, piece.format, config.model, config.vocabulary),
+                    mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
+                    timeoutMs = 90_000,
+                    deadlineMs = piece.audioMs?.let(deadlineMs),
+                )
+                if (!payload.has("text") || payload.isNull("text")) {
+                    throw Net.HttpError(502, "OpenRouter returned an unreadable transcription response")
+                }
+                payload.optString("text").trim()
+            }
+        }
+        return texts.filter { it.isNotBlank() }.joinToString(" ")
+    }
+
+    private fun inParallel(pieces: List<AudioPiece>, send: (AudioPiece) -> String): List<String> {
+        if (pieces.size == 1) return listOf(send(pieces.single()))
+        val pool = Executors.newFixedThreadPool(minOf(PIECES_IN_PARALLEL, pieces.size)) { task ->
+            Thread(task, "transcribe-piece").apply { isDaemon = true }
+        }
+        try {
+            val done = ExecutorCompletionService<Pair<Int, String>>(pool)
+            pieces.forEachIndexed { index, piece -> done.submit { index to send(piece) } }
+            val texts = Array(pieces.size) { "" }
+            repeat(pieces.size) {
+                val (index, text) = try {
+                    done.take().get()
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
+                texts[index] = text
+            }
+            return texts.toList()
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     private fun transcribeOpenAi(audio: File, config: DictationConfig, baseUrl: String): String {

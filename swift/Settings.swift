@@ -398,7 +398,7 @@ private extension DictationProvider {
 }
 
 private extension SpeechModel {
-    var timingLabel: String { streams ? "streams while you speak" : "after you stop" }
+    var timingLabel: String { streams ? "sent while you speak" : "after you stop" }
 }
 
 private struct DictationSettingsView: View {
@@ -478,7 +478,7 @@ private struct DictationSettingsView: View {
                         }
                     } label: {
                         SettingRowLabel(title: "Model", subtitle: (store.dictationModel.streams
-                                        ? "Your words are ready the moment you let go"
+                                        ? "Sent while you speak, so long dictations are ready soon after you let go"
                                         : "Your words arrive a second or two after you let go")
                                         + (store.dictationModel.takesSpecialWords
                                            ? "" : ". Special words are not used with this model"))

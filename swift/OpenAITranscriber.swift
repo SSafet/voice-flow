@@ -2,6 +2,7 @@ import AVFoundation
 
 struct OpenAITranscriber: Transcriber {
     static let longestPiece = 240 * AudioRecorder.sampleRate
+    static let pieces = SpeechPieces(shortest: 210 * AudioRecorder.sampleRate, longest: longestPiece)
 
     var baseURL = TranscriptionNetwork.qaURL("VOICE_FLOW_QA_OPENAI_URL") ?? URL(string: "https://api.openai.com/v1")!
 
@@ -12,19 +13,13 @@ struct OpenAITranscriber: Transcriber {
     }
 
     func transcribe(pcm: Data, _ request: TranscriptionRequest) async throws -> String {
-        guard pcm.count >= AudioRecorder.sampleRate / 5 else { return "" }
-        let pieces = Self.pieces(of: pcm)
-        return try await withThrowingTaskGroup(of: (Int, String).self) { group in
-            for (index, piece) in pieces.enumerated() {
-                group.addTask { (index, try await transcribe(piece: piece, request)) }
-            }
-            var texts = [String](repeating: "", count: pieces.count)
-            for try await (index, text) in group { texts[index] = text }
-            return texts.filter { !$0.isEmpty }.joined(separator: " ")
+        try await SpeechPieces.transcribe(pcm, pieces: Self.pieces, inParallel: 4) { piece in
+            try await transcribe(piece: piece, request)
         }
     }
 
     private func transcribe(piece: Data, _ request: TranscriptionRequest) async throws -> String {
+        guard piece.count >= AudioRecorder.sampleRate / 5 else { return "" }
         struct Transcript: Decodable { let text: String }
         let flac = try Self.flac(pcm: piece)
         let boundary = UUID().uuidString
@@ -40,29 +35,6 @@ struct OpenAITranscriber: Transcriber {
             throw request.failure(.busy)
         }
         return transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func pieces(of pcm: Data) -> [Data] {
-        pcm.withUnsafeBytes { raw in
-            let samples = raw.bindMemory(to: Int16.self)
-            let window = AudioRecorder.sampleRate / 5
-            var pieces: [Data] = []
-            var start = 0
-            while samples.count - start > longestPiece {
-                let end = start + longestPiece
-                let quietest = stride(from: end - 30 * AudioRecorder.sampleRate, to: end, by: window).min {
-                    loudness(samples[$0..<$0 + window]) < loudness(samples[$1..<$1 + window])
-                }
-                let cut = (quietest ?? end - window) + window / 2
-                pieces.append(Data(raw[start * 2..<cut * 2]))
-                start = cut
-            }
-            return pieces + [Data(raw[(start * 2)...])]
-        }
-    }
-
-    private static func loudness(_ samples: Slice<UnsafeBufferPointer<Int16>>) -> Int {
-        samples.reduce(0) { $0 + abs(Int($1)) }
     }
 
     static func form(flac: Data, model: String, keywords: [String], languages: [String], boundary: String) -> Data {
