@@ -176,7 +176,7 @@ final class AgentToolServer {
             Self.writeError(fd, status: 400, code: "invalid_request", message: "Malformed request.")
             return
         }
-        guard ["/internal/tools", "/internal/mcp"].contains(request.path), request.method == "POST" else {
+        guard ["/internal/tools", "/internal/mcp"].contains(request.path) else {
             Self.writeError(fd, status: 404, code: "not_found", message: "Unknown private route.")
             return
         }
@@ -184,6 +184,11 @@ final class AgentToolServer {
               let supplied = request.authorization,
               Self.constantTimeEqual(supplied, active) else {
             Self.writeError(fd, status: 401, code: "invalid_capability", message: "Invalid tool capability.")
+            return
+        }
+        guard request.method == "POST" else {
+            Self.writeError(fd, status: 405, code: "method_not_allowed",
+                            message: "Private routes accept POST only.", allow: "POST")
             return
         }
         if request.path == "/internal/mcp" {
@@ -352,8 +357,7 @@ final class AgentToolServer {
             values[line[..<colon].lowercased()] = line[line.index(after: colon)...]
                 .trimmingCharacters(in: .whitespaces)
         }
-        guard let lengthText = values["content-length"],
-              let length = Int(lengthText), length >= 0,
+        guard let length = Int(values["content-length"] ?? "0"), length >= 0,
               length <= maxRequestBytes else { return nil }
         var body = Data(buffer[marker.upperBound...])
         while body.count < length {
@@ -372,17 +376,19 @@ final class AgentToolServer {
             body: Data(body.prefix(length)))
     }
 
-    private static func writeError(_ fd: Int32, status: Int, code: String, message: String) {
+    private static func writeError(_ fd: Int32, status: Int, code: String, message: String,
+                                   allow: String? = nil) {
         let data = (try? JSONSerialization.data(withJSONObject: [
             "ok": false, "code": code,
             "message": String(AgentSecretPolicy.redacted(message).prefix(2_048)),
         ], options: [.sortedKeys])) ?? Data("{}".utf8)
-        write(fd, status: status, body: data)
+        write(fd, status: status, body: data, allow: allow)
     }
 
-    private static func write(_ fd: Int32, status: Int, body: Data) {
+    private static func write(_ fd: Int32, status: Int, body: Data, allow: String? = nil) {
         let reason = status == 200 ? "OK" : status == 202 ? "Accepted" : "Error"
-        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let allowHeader = allow.map { "Allow: \($0)\r\n" } ?? ""
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\(allowHeader)Connection: close\r\n\r\n"
         _ = writeAll(fd, Data(header.utf8) + body)
     }
 

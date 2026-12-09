@@ -96,6 +96,25 @@ let wrongBearer = await rpc(3, "tools/list", headers: [
     .init(name: "Authorization", value: "Bearer wrong"), mcp.headers[1]])
 expect(wrongBearer.0 == 401, "a wrong bearer must be refused with 401: \(String(describing: wrongBearer.0))")
 
+func bodyless(_ method: String, headers: [AgentToolMCPServer.Header]) async -> (Int?, String?) {
+    var request = URLRequest(url: mcp.url)
+    request.httpMethod = method
+    request.timeoutInterval = 3
+    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    for header in headers { request.setValue(header.value, forHTTPHeaderField: header.name) }
+    guard let (_, response) = try? await URLSession.shared.data(for: request),
+          let http = response as? HTTPURLResponse else { return (nil, nil) }
+    return (http.statusCode, http.value(forHTTPHeaderField: "Allow"))
+}
+let stream = await bodyless("GET", headers: mcp.headers)
+expect(stream.0 == 405 && stream.1 == "POST",
+       "the SSE probe Claude Code sends after initialize must get 405 with Allow POST: \(stream)")
+let closing = await bodyless("DELETE", headers: mcp.headers)
+expect(closing.0 == 405 && closing.1 == "POST",
+       "a session DELETE must get 405 with Allow POST: \(closing)")
+let anonymousStream = await bodyless("GET", headers: [])
+expect(anonymousStream.0 == 401, "a GET without the bearer must be refused with 401: \(anonymousStream)")
+
 let circle: [String: Any] = [
     "operation": "annotate",
     "payload": ["items": [["type": "circle", "center": [400, 300], "radius": 40, "color": "red"]]],
