@@ -343,13 +343,10 @@ final class TTSController {
         output.setRate(run.speed)
     }
 
-    func audioEnvelope(buckets: Int) -> [Float] {
-        guard buckets > 0, let levels = run?.levels, !levels.isEmpty else { return [] }
-        return (0..<buckets).map { bucket in
-            let start = bucket * levels.count / buckets
-            let end = max(start + 1, (bucket + 1) * levels.count / buckets)
-            return levels[start..<end].reduce(0, +) / Float(end - start)
-        }
+    var playheadLevel: Float {
+        guard let run, run.sounding, !run.levels.isEmpty else { return 0 }
+        let index = Int(run.frame * Int64(SpeechOutput.bytesPerFrame) / Int64(Self.levelBytes))
+        return run.levels[min(run.levels.count - 1, max(0, index))]
     }
 
     private func begin(sentences: [String], feedOpen: Bool, voice: String, speed: Double,

@@ -134,7 +134,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// What the player is reading right now — a session stack, the
     /// assistant's reply, or plain text (VF-48 unification): one player,
     /// many inputs. Only session stacks carry consumption bookkeeping;
-    /// every source shares the band/waveform/karaoke/transport.
+    /// every source shares the one reader.
     var playerContext: PlayerContext?
     /// The assistant's last finished reply — the transport's "re-read"
     /// target while its conversation is the grown surface.
@@ -144,7 +144,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var transportSettleTimer: Timer?
     var transportHoldTimer: Timer?
     var interruptedPlayerContext: PlayerContext?
-    var speechFailureNote: String?
     private var readingSelection = false
     private let maxQueuedPushes = 8
     /// Done pushes included — how much thread history a session keeps.
@@ -574,7 +573,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard !text.isEmpty else { return }
             let source: PlayerContext.Source = self.indicator.isGrownAssistantConversationVisible
                 ? .assistantReply(title: self.assistantPlayerTitle())
-                : .text(title: "Speech")
+                : .text(title: "Read aloud")
             self.speakTextThroughPlayer(text, source: source, showSettingsOnMissingKey: false)
         }
 
@@ -884,9 +883,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.ttsController.togglePause()
             self?.refreshPlayerSurface()
         }
-        indicator.onPlayerSeek = { [weak self] fraction in
-            self?.playerSeek(messageFraction: fraction)
+        indicator.onReaderSkip = { [weak self] reading, sentence in
+            self?.playerSkip(reading: reading, sentence: sentence)
         }
+        indicator.readerLevel = { [weak self] in self?.ttsController.playheadLevel ?? 0 }
         indicator.onPlayerSpeed = { [weak self] delta in
             self?.playerAdjustSpeed(delta)
         }
@@ -1085,14 +1085,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.playerContext != nil { self.finalizeSpeechConsumption() }
                 self.replySpeaker.begin()
                 if self.replySpeaker.isActive, let reading = self.ttsController.reading {
-                    // The reply rides the same player as everything else
-                    // (VF-48 unification): band + transport from the first
-                    // word, karaoke once the full text has landed.
-                    let context = PlayerContext(
+                    self.playerContext = PlayerContext(
                         source: .assistantReply(title: self.assistantPlayerTitle()),
                         reading: reading, sentences: [[]])
-                    context.streaming = true
-                    self.playerContext = context
                 }
             }
         }
@@ -1128,7 +1123,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self.replyBubble.finishStreaming(text)
                 if self.chatPanel.conversationFocus == .assistant
-                    || self.indicator.isGrownAssistantConversationVisible {
+                    || self.indicator.isGrownAssistantConversationVisible
+                    || self.readerShowsAssistantReply {
                     self.agent.markCurrentAssistantRepliesSeen()
                     self.refreshUnreadIndicator()
                 }
@@ -1136,10 +1132,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.assistantTurnUsesReceiptPresentation = false
             self.replySpeaker.finish()
             self.lastAssistantReply = text
-            if let context = self.playerContext, case .assistantReply = context.source {
-                context.streaming = false
-                self.refreshPlayerSurface(karaoke: true)
-            }
+            self.refreshPlayerSurface()
         }
         agent.onToolActivity = { [weak self] detail in
 #if VOICE_FLOW_QA
@@ -1879,7 +1872,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             bottomPicker: bottomPicker)
         agent.markCurrentAssistantRepliesSeen()
         refreshUnreadIndicator()
-        refreshPlayerSurface(karaoke: true)
+        refreshPlayerSurface()
     }
 
     /// Single entry for changing which Claude session owns the user's
@@ -2025,9 +2018,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return seen
         }
         refreshUnreadIndicator()
-        // Growing the session that's playing hands the surface to the
-        // grown band + karaoke (ticket VF-48).
-        refreshPlayerSurface(karaoke: true)
+        refreshPlayerSurface()
     }
 
     /// Something the user is looking at or doing that background events
@@ -3157,6 +3148,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     //  Voice replies
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+    var readerShowsAssistantReply: Bool {
+        guard indicator.isReaderVisible, case .assistantReply? = playerContext?.source else { return false }
+        return true
+    }
+
     /// Silence any in-flight speech (streamed reply or read-aloud).
     func stopSpeechPlayback() {
         guard ttsController.queuedSpeechActive else { return replySpeaker.cancel() }
@@ -3495,7 +3491,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 vflog("tts hotkey: no selected text available")
                 return
             }
-            speakTextThroughPlayer(selectedText, source: .text(title: "Selection"),
+            speakTextThroughPlayer(selectedText, source: .text(title: "Read aloud"),
                                    showSettingsOnMissingKey: true)
         }
     }
@@ -3683,12 +3679,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // toggle, matching the old same-request resume behavior.
         if ttsController.queuedSpeechActive, let context = playerContext,
            case .text = context.source,
-           context.sentences == [SpeechSentencer.sentences(of: normalized.text)] {
+           context.sentences == SpeechSentencer.paragraphs(of: normalized.text) {
             ttsController.togglePause()
             refreshPlayerSurface()
             return nil
         }
-        return speakTextThroughPlayer(normalized.text, source: .text(title: "Speech"),
+        return speakTextThroughPlayer(normalized.text, source: .text(title: "Read aloud"),
                                       request: normalized,
                                       showSettingsOnMissingKey: showSettingsOnMissingKey)
     }

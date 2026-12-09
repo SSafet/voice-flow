@@ -44,6 +44,14 @@ enum SpeechSentencer {
         return result
     }
 
+    static func paragraphs(of text: String) -> [[String]] {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .split { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { sentences(of: $0.joined(separator: "\n")) }
+            .filter { !$0.isEmpty }
+    }
+
     private static func flush(_ chunk: inout String, into result: inout [String]) {
         let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
         chunk = ""
@@ -124,9 +132,6 @@ final class PlayerContext {
     /// Sentences per item, in play order. Fixed for session stacks;
     /// refreshed from the live TTS queue for still-growing replies.
     var sentences: [[String]]
-    /// Reply text still streaming in: karaoke waits for the full text so
-    /// it never fights the delta renderer for the same text view.
-    var streaming = false
 
     var map: PlaybackQueueMap { PlaybackQueueMap(counts: sentences.map { $0.count }) }
 

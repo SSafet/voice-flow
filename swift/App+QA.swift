@@ -662,7 +662,14 @@ extension AppDelegate {
                     if self.ttsController.isPaused { self.ttsController.togglePause() }
                 case "seek":
                     self.ttsController.seek(to: (payload["position"] as? NSNumber)?.doubleValue ?? 0)
-                case "stop": self.ttsController.stop()
+                case "skip":
+                    guard let sentence = (payload["sentence"] as? NSNumber)?.intValue,
+                          let reading = self.ttsController.reading else {
+                        accepted = false
+                        return
+                    }
+                    self.playerSkip(reading: reading, sentence: sentence)
+                case "stop": self.playerStop()
                 case "voice_replies_on":
                     UserSettings.shared.voiceRepliesEnabled = true
                     UserSettings.shared.save()
@@ -991,6 +998,15 @@ extension AppDelegate {
                 "has_audio": tts.hasAudio,
                 "reply_speaker_active": self.replySpeaker.isActive,
             ] as [String: Any]
+            if let reader = self.indicator.qaReader {
+                state["reader"] = [
+                    "sentences": reader.model.sentenceCount,
+                    "current": reader.model.current ?? -1,
+                    "browsing": reader.model.scroll == .browsing,
+                    "current_control": reader.isCurrentControlVisible,
+                    "title": reader.state?.title ?? "",
+                ] as [String: Any]
+            }
             state["annotation_editing"] = self.annotationOverlay.isEditing
             state["automation_editor_visible"] = self.activeAgentJobEditor?.window?.isVisible ?? false
             if let editor = self.activeAgentJobEditor {

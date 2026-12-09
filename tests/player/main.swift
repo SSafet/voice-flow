@@ -143,4 +143,20 @@ expect(transport(.playing, presses: 3) == [.pause, .skip(-1)], "three presses go
 expect(transport(.paused, presses: 1) == [.resume], "one press resumes")
 expect(transport(.paused, presses: 2) == [.resume, .pause, .skip(1)], "two presses from pause go to the next sentence")
 
+let essay = SpeechSentencer.paragraphs(of: """
+Heading line
+
+The first paragraph opens here. It carries a second sentence too.
+\r
+Second paragraph starts after a blank line. And it ends right here.
+""")
+expect(essay.count == 3, "blank lines separate paragraphs (got \(essay.count): \(essay))")
+expect(essay[0] == ["Heading line"], "a short paragraph stays its own paragraph")
+expect(essay[1].count == 2 && essay[2].count == 2, "each paragraph keeps its sentences")
+expect(essay.flatMap { $0 }.joined(separator: " ").contains("It carries a second sentence too."),
+       "no text is lost between paragraphs")
+expect(SpeechSentencer.paragraphs(of: "\n\n  \n").isEmpty, "blank text has no paragraphs")
+expect(SpeechSentencer.paragraphs(of: "One line only, long enough to stand.") == [["One line only, long enough to stand."]],
+       "text without blank lines is one paragraph")
+
 print("transport gesture tests passed")
