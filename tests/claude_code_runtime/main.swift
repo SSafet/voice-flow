@@ -59,8 +59,26 @@ expect(fresh.prefix(7) == ["-p", "--input-format", "stream-json", "--output-form
        "headless stream-json contract changed: \(fresh)")
 expect(fresh.contains("--session-id") && fresh.contains("11111111-2222-3333-4444-555555555555") && !fresh.contains("--resume"),
        "a fresh session must be given our own id")
-expect(fresh.contains("--strict-mcp-config") && fresh.contains("--setting-sources") && fresh.contains("user"),
-       "MCP servers must stay out; the user's global settings apply")
+expect(fresh.contains("--strict-mcp-config") && fresh.contains("--setting-sources") && fresh.contains("user")
+       && !fresh.contains("--mcp-config"),
+       "the user's own MCP servers stay out; the user's global settings apply")
+let tooled = ClaudeCodeProtocol.arguments(
+    resumeSessionID: nil, newSessionID: "fresh", trustProfile: .workspace, model: nil,
+    reasoningEffort: nil, extraDirectories: ["/tmp/tickets"], mcpConfigPath: "/tmp/turn.mcp.json")
+let configAt = tooled.firstIndex(of: "--mcp-config")
+expect(configAt.map { tooled[$0 + 1] } == "/tmp/turn.mcp.json"
+       && tooled.firstIndex(of: "--allowedTools").map { tooled[$0 + 1] } == "mcp__voiceflow"
+       && tooled.contains("--strict-mcp-config") && tooled.suffix(2) == ["--add-dir", "/tmp/tickets"],
+       "a turn's private voiceflow server rides --mcp-config with its tools allowed: \(tooled)")
+let mcpConfig = try! JSONSerialization.jsonObject(with: ClaudeCodeProtocol.mcpConfig(AgentToolMCPServer(
+    name: "voiceflow", url: URL(string: "http://127.0.0.1:9/internal/mcp")!,
+    headers: [.init(name: "Authorization", value: "Bearer t"), .init(name: "X-VoiceFlow-Capability", value: "c")])))
+    as? [String: Any]
+let voiceflow = (mcpConfig?["mcpServers"] as? [String: Any])?["voiceflow"] as? [String: Any]
+expect(voiceflow?["type"] as? String == "http" && voiceflow?["url"] as? String == "http://127.0.0.1:9/internal/mcp"
+       && voiceflow?["headers"] as? [String: String] == ["Authorization": "Bearer t", "X-VoiceFlow-Capability": "c"],
+       "the MCP config must name the private HTTP route with its bearer and capability: \(String(describing: mcpConfig))")
+expect(ClaudeCodeAgentRuntime().capabilities.nativeTools, "Claude Code turns must be told they have tools")
 expect(fresh.contains("--model") && fresh.contains("sonnet") && fresh.contains("--effort") && fresh.contains("high"),
        "model and effort must reach the CLI")
 expect(fresh.suffix(3) == ["--add-dir", "/tmp/tickets", "/tmp/queue"], "extra roots ride --add-dir last")
