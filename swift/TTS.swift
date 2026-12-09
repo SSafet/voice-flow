@@ -214,6 +214,7 @@ final class TTSController {
     }
 
     func warm() {
+        guard run == nil else { return }
         stream.warm(model: UserSettings.shared.speechProvider.chosenModel)
     }
 

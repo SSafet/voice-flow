@@ -729,7 +729,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.nextQueue?.applySettings()
             self?.chatPanel?.setControlAllowed(UserSettings.shared.assistantComputerUse)
             self?.ttsController?.warm()
-            self?.chatPanel?.reloadTTSVoices()
+            self?.chatPanel?.reloadTTSControls()
         }
         settingsWindow.onPreviewVoice = { [weak self] sample in
             let settings = UserSettings.shared

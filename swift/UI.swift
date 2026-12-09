@@ -3120,6 +3120,13 @@ final class TTSView: NSView {
         ttsVoicePopup?.selectItem(withTitle: provider.chosenVoice)
     }
 
+    func reloadTTSControls() {
+        reloadTTSVoices()
+        ttsSpeedSlider?.doubleValue = UserSettings.shared.ttsSpeed
+        ttsInstructionsField?.stringValue = UserSettings.shared.ttsInstructions
+        updateTTSSpeedLabel()
+    }
+
     func applyTTSRequest(_ request: TTSRequest) {
         let normalized = request.normalized()
         reloadTTSVoices()

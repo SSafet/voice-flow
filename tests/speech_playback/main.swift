@@ -322,6 +322,19 @@ do {
 }
 
 do {
+    useGemini()
+    let rig = Rig(routed: true)
+    rig.openRouter.replies["Long."] = .paced(first: 0.05, every: 0.15, pieces: 6, ms: 900, hertz: 500)
+    rig.read(["Long."])
+    waitFor("Gemini audio") { rig.tts.status.duration > 0 }
+    settings.speechProvider = .openai
+    rig.tts.warm()
+    _ = rig.listenToEnd()
+    expect(rig.finishes == 1 && rig.failures.isEmpty, "switching provider in Settings mid-reading lets the reading finish")
+    expect(rig.server.requested.isEmpty, "the running reading stays on Gemini")
+}
+
+do {
     useGemini(voice: "Nobody", model: "no-such-model")
     expect(TTSRequest(text: "", voice: "nova", speed: 9, instructions: "").normalized().voice == "Kore",
            "an unknown voice becomes the Gemini default voice")
