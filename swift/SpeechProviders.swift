@@ -33,6 +33,7 @@ struct SpeechModel: Equatable, Identifiable {
 
     var priceLabel: String {
         guard let dollarsPerMinute else { return "price not published" }
+        if dollarsPerMinute == 0 { return "free" }
         let cents = dollarsPerMinute * 100
         return cents < 0.1 ? String(format: "%.2f¢ a minute", cents) : String(format: "%.1f¢ a minute", cents)
     }
@@ -62,34 +63,6 @@ enum DictationProvider: String, CaseIterable {
         case .openRouter: return .openRouter
         case .local: return nil
         }
-    }
-
-    var models: [SpeechModel] {
-        switch self {
-        case .soniox:
-            return [SpeechModel(id: "stt-rt-v6", label: "Real-time v6", streams: true, dollarsPerMinute: 0.002)]
-        case .openai:
-            return [
-                SpeechModel(id: "gpt-transcribe", label: "GPT Transcribe", streams: false, dollarsPerMinute: 0.0045),
-                SpeechModel(id: "gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
-                            dollarsPerMinute: 0.003),
-            ]
-        case .openRouter:
-            return [
-                SpeechModel(id: "openai/gpt-transcribe", label: "GPT Transcribe", streams: false,
-                            dollarsPerMinute: 0.0045),
-                SpeechModel(id: "openai/gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
-                            dollarsPerMinute: 0.003, takesSpecialWords: false),
-                SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: false,
-                            dollarsPerMinute: 0.006),
-            ]
-        case .local:
-            return [SpeechModel(id: "on-device", label: "On-device", streams: false, dollarsPerMinute: 0)]
-        }
-    }
-
-    func model(_ id: String?) -> SpeechModel {
-        models.first { $0.id == id } ?? models[0]
     }
 }
 

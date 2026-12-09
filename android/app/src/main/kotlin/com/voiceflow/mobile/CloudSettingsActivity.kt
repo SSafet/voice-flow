@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -17,6 +19,7 @@ import android.widget.Switch
 import android.widget.TextView
 import org.json.JSONArray
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 class CloudSettingsActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
@@ -378,8 +381,8 @@ class CloudSettingsActivity : Activity() {
         val currentProvider = DictationProvider.parse(prefs.getString("dictation_provider", null))
         val providerGroup = RadioGroup(this)
         val providerChoices = listOf(
-            DictationProvider.OPENROUTER to "OpenRouter · gpt-transcribe (recommended)",
-            DictationProvider.OPENAI to "OpenAI direct · gpt-transcribe",
+            DictationProvider.OPENROUTER to "OpenRouter (recommended)",
+            DictationProvider.OPENAI to "OpenAI direct",
         )
         providerChoices.forEachIndexed { idx, (_, title) ->
             providerGroup.addView(RadioButton(this).apply {
@@ -392,7 +395,37 @@ class CloudSettingsActivity : Activity() {
         root.addView(providerGroup)
 
         val currentDictationModel = Transcriber.sanitizeModel(currentProvider, prefs.getString("dictation_model", null))
-        val dictationModelField = field("Dictation model ID", currentDictationModel)
+        val catalog = OpenRouterTranscriptionCatalog.shared(this)
+        lateinit var dictationModelField: EditText
+        val modelPicker = action("") {
+            val choices = catalog.choices(dictationModelField.text.toString().trim())
+            val chosen = choices.indexOfFirst { it.id == dictationModelField.text.toString().trim() }
+            AlertDialog.Builder(this)
+                .setTitle("OpenRouter dictation model")
+                .setSingleChoiceItems(choices.map { "${it.name} · ${it.priceLabel}" }.toTypedArray(), chosen) { dialog, index ->
+                    dictationModelField.setText(choices[index].id)
+                    providerGroup.check(providerChoices.indexOfFirst { it.first == DictationProvider.OPENROUTER } + 200)
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        dictationModelField = field("Dictation model ID · any OpenRouter transcription model", currentDictationModel)
+        fun describeModel() {
+            val id = dictationModelField.text.toString().trim()
+            val model = catalog.model(id)
+            modelPicker.text = if ('/' !in id) "Choose an OpenRouter model ›" else
+                "${model.name} · ${model.priceLabel}${if (model.keyterms) "" else " · no special words"} ›"
+        }
+        describeModel()
+        dictationModelField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = describeModel()
+        })
+        thread(isDaemon = true, name = "transcription-models") {
+            if (catalog.refreshIfStale()) runOnUiThread { if (!isFinishing && !isDestroyed) describeModel() }
+        }
         val dropFillersSwitch = Switch(this).apply {
             text = "Remove filler words instantly (EN + BG)"
             isChecked = prefs.getBoolean("dictation_drop_fillers", true)

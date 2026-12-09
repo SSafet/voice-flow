@@ -409,11 +409,12 @@ private extension DictationProvider {
 }
 
 private extension SpeechModel {
-    var timingLabel: String { streams ? "streams while you speak" : "after you stop" }
+    var timingLabel: String { streams ? "sent while you speak" : "after you stop" }
 }
 
 private struct DictationSettingsView: View {
     @ObservedObject var store: SettingsStore
+    @ObservedObject private var transcriptionModels = OpenRouterTranscriptionCatalog.shared
     @State private var mics: [(id: String, name: String)] = []
     // Display selection is decoupled from the stored UID: when the saved mic is
     // gone the picker shows what will actually record (system default) while the
@@ -484,17 +485,21 @@ private struct DictationSettingsView: View {
 
                 if store.provider != .local {
                     Picker(selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel)) {
-                        ForEach(store.provider.models) { model in
+                        ForEach(store.provider.choices(including: store.dictationModel)) { model in
                             Text("\(model.label) · \(model.priceLabel) · \(model.timingLabel)").tag(model.id)
                         }
                     } label: {
                         SettingRowLabel(title: "Model", subtitle: (store.dictationModel.streams
-                                        ? "Your words are ready the moment you let go"
+                                        ? "Sent while you speak, so long dictations are ready soon after you let go"
                                         : "Your words arrive a second or two after you let go")
                                         + (store.dictationModel.takesSpecialWords
                                            ? "" : ". Special words are not used with this model"))
                     }
                     .pickerStyle(.menu)
+                    .task(id: store.provider) {
+                        guard store.liveProbes, store.provider == .openRouter else { return }
+                        await transcriptionModels.refreshIfStale()
+                    }
                 }
 
                 if let account = store.provider.keyAccount {
@@ -1400,6 +1405,7 @@ private struct PanelSettingsRow<Control: View>: View {
 
 struct PanelSettingsView: View {
     @ObservedObject var store: SettingsStore
+    @ObservedObject private var transcriptionModels = OpenRouterTranscriptionCatalog.shared
     let mic: MicLevelMonitor
     @ObservedObject var state: PanelSettingsState
     let onOpenAdvanced: (AdvancedSurface) -> Void
@@ -1494,10 +1500,16 @@ struct PanelSettingsView: View {
             if store.provider != .local {
                 PanelSettingsRow(title: "Model") {
                     Picker("Model", selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel)) {
-                        ForEach(store.provider.models) { Text("\($0.label) · \($0.priceLabel)").tag($0.id) }
+                        ForEach(store.provider.choices(including: store.dictationModel)) {
+                            Text("\($0.label) · \($0.priceLabel)").tag($0.id)
+                        }
                     }
                     .labelsHidden()
                     .frame(maxWidth: 220)
+                    .task(id: store.provider) {
+                        guard store.liveProbes, store.provider == .openRouter else { return }
+                        await transcriptionModels.refreshIfStale()
+                    }
                 }
             }
             PanelSettingsRow(title: "Vocabulary") {

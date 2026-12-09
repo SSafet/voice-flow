@@ -130,7 +130,7 @@ final class SonioxLiveTranscription: LiveTranscription {
         }
     }
 
-    func finish() async throws -> String {
+    func finish(_ recording: Data) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 switch phase {

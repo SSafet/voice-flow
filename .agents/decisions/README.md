@@ -7,3 +7,4 @@ Each entry follows the template in the `decision-ledger` skill. `Enforced by` na
 | Area | File |
 | --- | --- |
 | Mac frontend (pill, read-aloud reader, panel) | `mac-frontend.md` |
+| Dictation (transcription providers, long recordings) | `dictation.md` |

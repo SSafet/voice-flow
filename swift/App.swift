@@ -47,6 +47,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var recorder: AudioRecorder?
     private var armedRecorder: (recorder: AudioRecorder, startedAt: Date, withChord: Bool)?
     private var liveTranscriptions: [ObjectIdentifier: Transcription] = [:]
+    private let transcribing = TranscriptionsInFlight()
     private var recordingsBeingRecovered: Set<UUID> = []
     var backend: BackendBridge!
     var paster: Paster!
@@ -1149,7 +1150,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Escape remains the panic button while the agent acts outside Voice
         // Flow. Focused Voice Flow panels route Escape through KeyablePanel.
         escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.keyCode == 53, self.agent.activity == .acting else { return }
+            guard let self, event.keyCode == 53, self.agent.activity == .acting || self.transcribing.count > 0 else { return }
             self.handleVoiceFlowEscape()
         }
     }
@@ -1675,6 +1676,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func pillClicked() {
+        if stopTranscriptions() { return }
         guard let sid = PillVisual.unreadSessions(sessionPushes).first else {
             chatPanel.toggle()
             return
@@ -1888,11 +1890,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             annotationOverlay.endEditing()
             return
         }
+        let stoppedTranscription = stopTranscriptions()
         if agent?.activity == .acting {
             agent.interrupt()
             stopSpeechPlayback()
             chatPanel.addNote("Stopped by Escape")
         }
+        if stoppedTranscription { return }
         if chatPanel?.handleMissionControlEscape() == true { return }
         if chatPanel?.isVisible == true { chatPanel.hide() }
         if indicator?.isGrownVisible == true {
@@ -2451,20 +2455,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 wakeWord: settings.assistantWakeEnabled ? settings.assistantWakeWord : nil)
             return
         }
-        Task { @MainActor in
-            do {
-                let attempt = try transcription ?? Transcription(TranscriptionRequest.current(), live: false)
-                let text = try await attempt.text(of: pcm)
-                handleTranscriptionResult(requestId: id.uuidString, raw: text, cleaned: text)
-            } catch {
-                handleTranscriptionError(requestId: id.uuidString, message: Self.transcriptionMessage(error))
+        transcribing.start(id, {
+            try await (transcription ?? Transcription(TranscriptionRequest.current(), live: false)).text(of: pcm)
+        }) { [weak self] outcome in
+            switch outcome {
+            case .text(let text): self?.handleTranscriptionResult(requestId: id.uuidString, raw: text, cleaned: text)
+            case .failed(let message): self?.handleTranscriptionError(requestId: id.uuidString, message: message)
             }
         }
     }
 
-    private static func transcriptionMessage(_ error: Error) -> String {
-        (error as? TranscriptionFailure)?.message ?? error.localizedDescription
+    private func stopTranscriptions() -> Bool {
+        let stopped = transcribing.stopAll()
+        if stopped > 0 { vflog("transcription: stopped by the user, \(stopped) recording(s) kept in the Inbox") }
+        return stopped > 0
     }
+
 
     private func recoverInterruptedRecordings() {
         let interrupted = PendingAudioStore.recordings().filter { $0.status == .waiting }
@@ -2497,7 +2503,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             vflog("pending-audio: \(recording.id) \(text.isEmpty ? "has no speech" : "recovered into the Inbox")")
         } catch {
-            PendingAudioStore.mark(.failed(Self.transcriptionMessage(error)), runId: recording.id)
+            PendingAudioStore.mark(.failed(TranscriptionFailure.message(of: error)), runId: recording.id)
             vflog("pending-audio: \(recording.id) still not transcribed: \(error)")
         }
         showUndeliveredRecordings()

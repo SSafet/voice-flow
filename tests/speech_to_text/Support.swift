@@ -145,11 +145,25 @@ final class StubHTTP: URLProtocol {
 
     static var calls: [Call] = []
     static var respond: (Call) -> (Int, String) = { _ in (500, "") }
+    static var delay: (Call) -> Double? = { _ in 0 }
     static var failure: URLError?
+    static var trickle = false
+    static var inFlight = 0
+    static var mostInFlight = 0
+    static var stopped = 0
+    private var answered = false
+    private let lock = NSLock()
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+
+    override func stopLoading() {
+        lock.lock()
+        let pending = !answered
+        answered = true
+        lock.unlock()
+        if pending { DispatchQueue.main.async { Self.stopped += 1; Self.inFlight -= 1 } }
+    }
 
     override func startLoading() {
         var body = request.httpBody ?? Data()
@@ -165,18 +179,61 @@ final class StubHTTP: URLProtocol {
         }
         let call = Call(method: request.httpMethod ?? "GET", path: request.url!.path,
                         headers: request.allHTTPHeaderFields ?? [:], body: body)
-        DispatchQueue.main.sync { Self.calls.append(call) }
-        if let failure = Self.failure { return client!.urlProtocol(self, didFailWithError: failure) }
-        let (status, reply) = DispatchQueue.main.sync { Self.respond(call) }
+        DispatchQueue.main.sync {
+            Self.calls.append(call)
+            Self.inFlight += 1
+            Self.mostInFlight = max(Self.mostInFlight, Self.inFlight)
+        }
+        if let failure = Self.failure { return answer { $0.urlProtocol(self, didFailWithError: failure) } }
+        let (status, reply, wait) = DispatchQueue.main.sync { () -> (Int, String, Double?) in
+            let (status, reply) = Self.respond(call)
+            return (status, reply, Self.delay(call))
+        }
+        guard let wait else { return Self.trickle ? trickle(status) : () }
+        let deliver = { [self] in
+            answer { client in
+                client.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status,
+                                                                     httpVersion: nil, headerFields: nil)!,
+                                   cacheStoragePolicy: .notAllowed)
+                client.urlProtocol(self, didLoad: Data(reply.utf8))
+                client.urlProtocolDidFinishLoading(self)
+            }
+        }
+        if wait == 0 { deliver() } else { DispatchQueue.global().asyncAfter(deadline: .now() + wait, execute: deliver) }
+    }
+
+    private func trickle(_ status: Int) {
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
-                                                              headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(reply.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+                                                             headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        func drip() {
+            lock.lock()
+            let open = !answered
+            lock.unlock()
+            guard open else { return }
+            client?.urlProtocol(self, didLoad: Data(" ".utf8))
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05, execute: drip)
+        }
+        drip()
+    }
+
+    private func answer(_ send: (URLProtocolClient) -> Void) {
+        lock.lock()
+        let first = !answered
+        answered = true
+        lock.unlock()
+        guard first, let client else { return }
+        DispatchQueue.main.async { Self.inFlight -= 1 }
+        send(client)
     }
 
     static func reset(_ respond: @escaping (Call) -> (Int, String)) {
         calls = []
         failure = nil
+        delay = { _ in 0 }
+        trickle = false
+        inFlight = 0
+        mostInFlight = 0
+        stopped = 0
         self.respond = respond
     }
 
