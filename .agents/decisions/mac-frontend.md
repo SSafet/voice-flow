@@ -61,3 +61,44 @@
 - Applies to: `PanelSettingsView`, `PanelSettingsGroup`, `ShortcutAction`, `MicLevelMonitor`
 - Enforced by: `tests/workspace_ui/SettingsTests.swift`
 - Breaks if violated: shortcuts sink below the fold again, or the mic meter re-renders the whole form.
+
+## Settings scroll in a plain ScrollView, not a grouped Form
+
+- Decision: The panel's Settings page is a SwiftUI `ScrollView` of dark section cards (`Theme.surface`, `Theme.border`, 12 pt corners, hairline dividers), never `Form` with `.formStyle(.grouped)` or a `List`. Every Settings hosting view uses `sizingOptions = []`, so it fills the fixed panel instead of sizing itself to its content.
+- Why: On macOS 27.2.1 the grouped Form in the fixed-size borderless panel scrolled past the last row and then would not scroll back up.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-10, relayed quote ("The scrolling is completely broken in the settings when I scroll down, and then it's making problem when trying to scroll up. It's like it's getting stuck below or scrolling past the visible line, some issue there.")
+- Applies to: `PanelSettingsView`, `SettingsCard`, `SettingsPanelController.host`
+- Enforced by: `tests/workspace_ui/SettingsTests.swift` (scroll-wheel events in the 440x440 panel reach the bottom and the top again, the page never grows, no collection or table view)
+- Breaks if violated: a grouped Form or List comes back inside the panel, or the hosting view sizes itself to its content.
+- Open: the Advanced detail pages (Dictation, Read aloud, Runtimes, Watcher, Sync) still use grouped Forms in the larger panel. Safet has not reported their scrolling.
+
+## Long model and voice lists open a fixed-size searchable list
+
+- Decision: The dictation Model row, and the Voice row when a provider has more than ten voices (Gemini's 30), open a 330x300 popover with a search field on top and a scrolling list below. Each row shows the name, the price a minute, a `live` (OpenRouter) or `WebSocket` (Soniox) tag and a tick on the current choice. Search matches every word against name, id, price and tag, so "streaming" finds the Nemotron streaming model and "free" finds free models. The default `openai/gpt-transcribe` stays first.
+- Why: The native menu with 37 models grew taller while scrolling from the bottom-anchored panel and trapped upward scrolling.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-10, relayed quotes ("when I open the model picker in settings as well, when I scroll down, the list just becomes longer and I can't scroll up, like it's becoming like a fully opened list." and "I don't see any streaming model.")
+- Applies to: `SearchablePicker`, `SearchablePickerList`, `SearchableChoice`, `PanelSettingsView`, `DictationSettingsView`, `VoiceSettingsView`
+- Enforced by: `tests/workspace_ui/SettingsTests.swift`
+- Breaks if violated: a native menu lists all models again, or the list grows with its content.
+
+## Settings says how each dictation provider streams
+
+- Decision: One line under the dictation Model row says how words arrive: OpenRouter "Sends pieces live while you speak · N models (WebSocket streaming is under Soniox)", Soniox "Real-time WebSocket streaming (Real-time v6)", OpenAI "Uploads whole recording on release", on-device "Runs on this Mac (no network)".
+- Why: OpenRouter has no streaming endpoint, but Voice Flow sends every OpenRouter model's audio in pieces while Safet speaks; he could not tell which choice streams.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-10, relayed quote ("And the other thing is I don't see any streaming model.")
+- Applies to: `DictationProvider.liveCaption`, `DictationProvider.liveTag`
+- Enforced by: `tests/workspace_ui/SettingsTests.swift`
+- Breaks if violated: the caption disappears or claims WebSocket streaming for OpenRouter.
+
+## The pill is frosted dark glass and the dots are energy orbs
+
+- Decision: In pill and flash modes the capsule sits on an `NSVisualEffectView` (`.hudWindow`, behind-window blur, dark appearance) masked to the capsule and following its frame. On top: an obsidian tint at about 41 percent, a top-to-bottom sheen with a bright fine top highlight, and a light rim (white at about 24 percent). The grown card and the reader keep their solid surfaces. Each dot is an energy orb: a cached radial sprite with a hot cream core and a soft corona in the state colour (warm pearl at rest, golden amber for unread, amber or coral while active) that brightens with the voice. Each wave line has a soft halo and a thin hot filament. All `wave_dots` size and motion contracts stay as they were.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-10, relayed quote ("Also make the background of the three dots like glass. And the dots themselves should give the feeling of energy balls.")
+- Applies to: `PillGlassView`, `FloatingIndicator`, `EnergyOrb`, `WaveDotsView`
+- Enforced by: `tests/wave_dots/main.swift` (glass follows 52x18, 84x30, 114x30 and the flash, hides for the grown card; orbs, coronas, halos and filaments)
+- Breaks if violated: the pill goes back to a flat opaque capsule or the dots to flat circles.
+- Note: offscreen proofs cannot capture the window server's blur, so `tests/frontend_proof` blurs the wallpaper inside the glass frame to show it.

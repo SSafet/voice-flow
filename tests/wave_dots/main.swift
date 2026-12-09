@@ -167,27 +167,51 @@ check(zip(speech, speech.dropFirst()).allSatisfy { $0 < $1 } && speech.allSatisf
 
 let view = WaveDotsView(frame: NSRect(x: 0, y: 0, width: 84, height: 30))
 view.activeStyle = .pillActive
-func dotRadii() -> [CGFloat] { view.layer!.sublayers!.filter { !($0 is CAShapeLayer) }.map { $0.bounds.width / 2 } }
+func named(_ name: String) -> [CALayer] { view.layer!.sublayers!.filter { $0.name == name } }
+func dotRadii() -> [CGFloat] { named("orb").map { $0.bounds.width / 2 } }
+func coronaOpacity() -> [Float] { named("orb-corona").map(\.opacity) }
 let restRadii = dotRadii()
+let restGlow = coronaOpacity()
+check(named("orb").count == 3 && named("orb-corona").count == 3, "three energy orbs, each with its own corona")
+check(named("orb").allSatisfy { $0.contents != nil } && named("orb-corona").allSatisfy { $0.contents != nil },
+      "orbs and coronas draw from cached sprites")
+check(zip(named("orb"), named("orb-corona")).allSatisfy { $1.bounds.width > $0.bounds.width * 1.8 },
+      "each corona glows well past its orb")
+let order = view.layer!.sublayers!.compactMap(\.name)
+check(order.lastIndex(of: "wave")! < order.firstIndex(of: "orb")! && order.lastIndex(of: "wave-halo")! < order.firstIndex(of: "wave")!,
+      "halos sit under the lines and the orbs sit on top (\(order))")
 view.mode = .listening
 view.advance(by: 1, level: 0.9)
 for _ in 0..<60 { view.advance(by: 1.0 / 60.0, level: 0.9) }
 let loudRadii = dotRadii()
 check(zip(restRadii, loudRadii).allSatisfy { $1 >= $0 && $1 >= active.dotRadius },
       "the dots never shrink while talking (rest \(restRadii), loud \(loudRadii))")
-let strokes = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }
-check(strokes.map(\.lineWidth).max() == active.lineWidth, "the talking wave draws at the active line width")
-check(strokes.allSatisfy { $0.lineCap == .round }, "the wave lines have round caps")
+check(loudRadii.allSatisfy { $0 <= active.dotRadius * 1.15 }, "the orbs pulse gently, not balloon (\(loudRadii))")
+check(zip(restGlow, coronaOpacity()).allSatisfy { $1 > $0 + 0.3 }, "a loud voice brightens every corona (\(restGlow) to \(coronaOpacity()))")
+let strokes = named("wave").compactMap { $0 as? CAShapeLayer }
+check(strokes.count == 2 && strokes.map(\.lineWidth).max() == active.lineWidth,
+      "the talking wave draws at the active line width")
+let glowing = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }
+check(glowing.allSatisfy { $0.lineCap == .round }, "the wave lines have round caps")
+check(named("wave-halo").allSatisfy { ($0 as! CAShapeLayer).lineWidth > active.lineWidth * 2 && $0.opacity > 0.9 },
+      "each line carries a soft energy halo")
+check(named("wave-core").allSatisfy { ($0 as! CAShapeLayer).lineWidth < active.lineWidth / 2 },
+      "each line has a thin hot filament inside")
+check(named("wave-halo").count == 2 && named("wave-core").count == 2, "both lines glow")
 
 let indicator = FloatingIndicator()
 _ = indicator.qaBuildSurface()
 func pillSize() -> (Int, Int) { (indicator.qaState["width"] as? Int ?? 0, indicator.qaState["height"] as? Int ?? 0) }
 check(pillSize() == (52, 18), "the pill rests at 52x18 (got \(pillSize()))")
+func glass() -> CGRect? { indicator.qaGlassFrame }
+check(glass().map { $0.size == CGSize(width: 52, height: 18) } == true, "frosted glass sits behind the resting pill")
 indicator.setState(.recording)
 indicator.qaAdvanceWave(seconds: 1, level: 0.5)
 check(pillSize() == (84, 30), "dictating grows the pill to 84x30 (got \(pillSize()))")
+check(glass().map { $0.size == CGSize(width: 84, height: 30) } == true, "the glass grows with the active pill (\(String(describing: glass())))")
 indicator.setRecording(.voiceAndFrames(3))
 check(pillSize() == (114, 30), "continuous capture widens the pill for its frame count (got \(pillSize()))")
+check(glass().map { $0.width == 114 } == true, "the glass covers the frame count too")
 check(indicator.qaState["recording_badge"] as? String == "● 3", "the pill shows how many frames were recorded")
 indicator.setRecording(.voiceAndFrames(4))
 check(indicator.qaState["recording_badge"] as? String == "● 4", "the frame count updates live")
@@ -197,6 +221,8 @@ indicator.qaAdvanceWave(seconds: 2, level: 0)
 check(pillSize() == (52, 18), "the pill shrinks back to 52x18 at rest (got \(pillSize()))")
 check(indicator.qaState["recording_badge"] as? String == "", "the frame badge leaves with the recording")
 indicator.flashMessage("FLORA · working", seconds: 30)
+RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+check(glass().map { $0.height == 26 } == true, "a flash receipt sits on the same glass (\(String(describing: glass())))")
 indicator.setAgentActivity(.thinking)
 indicator.collapseNow()
 check(pillSize().0 >= 84 && pillSize().1 >= 30,
@@ -210,6 +236,13 @@ indicator.setAnnotating(true)
 indicator.qaAdvanceWave(seconds: 1, level: 0)
 check(pillSize() == (52, 18) && indicator.qaState["wave_mode"] as? String == "marking",
       "draw mode alone keeps the small still pill")
+
+indicator.setAnnotating(false)
+indicator.showGrown(FloatingIndicator.GrownSpec(title: "t", text: "a grown card"))
+check(glass() == nil, "the grown card keeps its own solid surface, no glass")
+indicator.hideGrown()
+RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+check(glass() != nil, "the glass returns when the card folds back into the pill")
 
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("wave_dots: all checks passed")

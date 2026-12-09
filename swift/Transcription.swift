@@ -101,6 +101,29 @@ extension DictationProvider {
         models.contains(chosen) ? models : models + [chosen]
     }
 
+    /// One line under the Settings model row that says how words arrive.
+    /// OpenRouter has no streaming endpoint, but Voice Flow sends each piece
+    /// cut at a pause while the user speaks, so the words are back almost at
+    /// release. Soniox is the only true WebSocket stream.
+    func liveCaption(modelCount: Int) -> String {
+        switch self {
+        case .openRouter:
+            return "Sends pieces live while you speak · \(modelCount) models (WebSocket streaming is under Soniox)"
+        case .soniox: return "Real-time WebSocket streaming (Real-time v6)"
+        case .openai: return "Uploads whole recording on release"
+        case .local: return "Runs on this Mac (no network)"
+        }
+    }
+
+    /// The short tag each model row carries in the model search list.
+    var liveTag: String? {
+        switch self {
+        case .openRouter: return "live"
+        case .soniox: return "WebSocket"
+        case .openai, .local: return nil
+        }
+    }
+
     var service: String {
         switch self {
         case .soniox: return "Soniox"

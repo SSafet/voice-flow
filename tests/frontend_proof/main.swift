@@ -22,17 +22,20 @@ for shot in shots {
     manifest.append(["name": shot.name, "file": url.lastPathComponent, "caption": shot.caption])
     print("rendered \(url.path)")
 }
-let gifURL = output.appendingPathComponent("pill-talking.gif")
-let frames = pillAnimationFrames()
-let gif = CGImageDestinationCreateWithURL(gifURL as CFURL, "com.compuserve.gif" as CFString, frames.count, nil)!
-CGImageDestinationSetProperties(gif, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
-for frame in frames {
-    CGImageDestinationAddImage(gif, frame, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / 30.0]] as CFDictionary)
+for wallpaper in [ProofWallpaper.dark, .bright] {
+    let name = wallpaper == .dark ? "pill-talking" : "pill-talking-bright"
+    let gifURL = output.appendingPathComponent("\(name).gif")
+    let frames = pillAnimationFrames(wallpaper: wallpaper)
+    let gif = CGImageDestinationCreateWithURL(gifURL as CFURL, "com.compuserve.gif" as CFString, frames.count, nil)!
+    CGImageDestinationSetProperties(gif, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+    for frame in frames {
+        CGImageDestinationAddImage(gif, frame, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / 30.0]] as CFDictionary)
+    }
+    guard CGImageDestinationFinalize(gif) else { fatalError("pill GIF did not encode") }
+    manifest.append(["name": name, "file": gifURL.lastPathComponent,
+                     "caption": "Glass pill over a \(wallpaper.rawValue) wallpaper: rest, dictating with a natural voice, FLORA thinking, back to rest"])
+    print("rendered \(gifURL.path)")
 }
-guard CGImageDestinationFinalize(gif) else { fatalError("pill GIF did not encode") }
-manifest.append(["name": "pill-talking", "file": gifURL.lastPathComponent,
-                 "caption": "Rest, then dictating with a natural voice, FLORA thinking, back to rest"])
-print("rendered \(gifURL.path)")
 let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
 try data.write(to: output.appendingPathComponent("manifest.json"))
 print("frontend_proof: \(shots.count) shots in \(output.path)")

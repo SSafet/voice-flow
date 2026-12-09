@@ -134,6 +134,8 @@ class FloatingIndicator: NSObject {
     private var panel: KeyablePanel!
     private var capsuleLayer: CALayer!
     private var pillLayer: CALayer!
+    private var sheenLayer: CAGradientLayer!
+    private var glassView: PillGlassView!
     private var watcherRingLayer: CALayer!
     private var waveView: WaveDotsView!
     private var recordingLayer: CATextLayer!
@@ -168,6 +170,7 @@ class FloatingIndicator: NSObject {
             "wave_mode": String(describing: waveView?.mode ?? .rest),
             "unread_visible": waveView?.unread == true,
             "recording_badge": recordingLayer?.isHidden == false ? (recordingLayer?.string as? String ?? "") : "",
+            "glass_visible": glassView?.isHidden == false,
             "width": Int(panel?.contentView?.bounds.width ?? 0),
             "height": Int(panel?.contentView?.bounds.height ?? 0),
         ]
@@ -200,6 +203,9 @@ class FloatingIndicator: NSObject {
         try png.write(to: url, options: .atomic)
         return (url.path, bitmap.pixelsWide, bitmap.pixelsHigh)
     }
+
+    /// Where the frosted backdrop sits, in surface coordinates, while it shows.
+    var qaGlassFrame: CGRect? { glassView?.isHidden == false ? glassView.frame : nil }
 
     func qaTapSpeaker() { grownSpeakTapped() }
 
@@ -357,6 +363,7 @@ class FloatingIndicator: NSObject {
             let seedX = (shellW - previousWindowW) / 2 + previousCapsule.origin.x
             capsuleLayer.frame = CGRect(x: seedX, y: previousCapsule.origin.y,
                                         width: previousCapsule.width, height: previousCapsule.height)
+            syncGlass()
             grownBackdropLayer.isHidden = true
             hideGrownChrome()
             waveView.isHidden = true
@@ -380,13 +387,38 @@ class FloatingIndicator: NSObject {
             layer.frame = CGRect(x: 0, y: 0, width: width, height: height)
             layer.cornerRadius = height / 2
         }
+        sheenLayer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        syncGlass()
+    }
+
+    /// The frosted backdrop follows the capsule in pill and flash modes. The
+    /// grown card and the reader keep their own solid surfaces.
+    private func syncGlass() {
+        guard let glassView, let capsuleLayer, let pillLayer else { return }
+        let shown = (mode == .pill || mode == .flash) && !capsuleLayer.isHidden && !pillLayer.isHidden
+        let appearing = glassView.isHidden && shown
+        glassView.isHidden = !shown
+        guard shown else { return }
+        let frame = capsuleLayer.frame
+        if glassView.frame.height != frame.height || glassView.maskImage == nil {
+            glassView.maskImage = PillGlassView.capsuleMask(height: frame.height)
+        }
+        if CATransaction.disableActions() || glassView.frame.isEmpty {
+            glassView.frame = frame
+        } else {
+            if appearing { glassView.frame = capsuleLayer.presentation()?.frame ?? frame }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = CATransaction.animationDuration()
+                glassView.animator().frame = frame
+            }
+        }
     }
 
     private func paintPillSkin() {
         withoutAnimation {
-            pillLayer.backgroundColor = Theme.bg.withAlphaComponent(0.97).cgColor
-            pillLayer.borderColor = Theme.border.cgColor
-            pillLayer.borderWidth = 1
+            pillLayer.backgroundColor = PillGlassView.tint.cgColor
+            pillLayer.borderColor = PillGlassView.rim.cgColor
+            pillLayer.borderWidth = 0.75
         }
     }
 
@@ -437,6 +469,7 @@ class FloatingIndicator: NSObject {
             recenter()
             withoutAnimation {
                 capsuleLayer.frame = previousCapsule.offsetBy(dx: (transit.width - previousW) / 2, dy: 0)
+                syncGlass()
             }
         }
         let windowW = wasExpanded == nil ? footprint.width : transit.width
@@ -514,6 +547,7 @@ class FloatingIndicator: NSObject {
                 expandTitleLayer.isHidden = true
                 capsuleLayer.isHidden = true
                 waveView.isHidden = true
+                syncGlass()
             }
             expandedSize = reader.preferredSize
             recenter()
@@ -571,6 +605,7 @@ class FloatingIndicator: NSObject {
         let previousWindowW = panelSize.width
         let previousCapsule = capsuleLayer.frame
         mode = .grown
+        syncGlass()
         let key = spec.contentKey ?? (spec.routesToAssistant ? "assistant" : nil)
         if key == nil || key != grownContentKey {
             composerActive = false
@@ -804,8 +839,14 @@ class FloatingIndicator: NSObject {
         capsuleLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
         root.addSublayer(capsuleLayer)
 
+        glassView = PillGlassView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        rootView.addSubview(glassView, positioned: .below, relativeTo: nil)
+
         pillLayer = CALayer()
+        pillLayer.masksToBounds = true
         capsuleLayer.addSublayer(pillLayer)
+        sheenLayer = PillGlassView.sheen()
+        pillLayer.addSublayer(sheenLayer)
 
         watcherRingLayer = CALayer()
         watcherRingLayer.backgroundColor = NSColor.clear.cgColor
@@ -1078,6 +1119,57 @@ extension FloatingIndicator: NSTextFieldDelegate {
             return true
         }
         return false
+    }
+}
+
+/// Frosted dark glass behind the pill capsule: the window server blurs what
+/// is behind the pill, the capsule layers on top add an obsidian tint, a top
+/// sheen and a light rim. It never takes clicks; the pill below handles them.
+final class PillGlassView: NSVisualEffectView {
+    static let tint = NSColor(r: 13, g: 14, b: 17, a: 105)
+    static let rim = NSColor(r: 255, g: 255, b: 255, a: 62)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        material = .hudWindow
+        blendingMode = .behindWindow
+        state = .active
+        appearance = NSAppearance(named: .darkAqua)
+        wantsLayer = true
+        layer?.zPosition = -10
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    static func capsuleMask(height: CGFloat) -> NSImage {
+        let radius = max(1, height / 2)
+        let image = NSImage(size: NSSize(width: radius * 2 + 1, height: radius * 2), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
+
+    /// A bright fine highlight along the top fading into clear glass, then a
+    /// faint shade at the bottom edge.
+    static func sheen() -> CAGradientLayer {
+        let sheen = CAGradientLayer()
+        sheen.colors = [
+            NSColor(white: 1, alpha: 0.30).cgColor,
+            NSColor(white: 1, alpha: 0.10).cgColor,
+            NSColor(white: 1, alpha: 0.0).cgColor,
+            NSColor(white: 0, alpha: 0.0).cgColor,
+            NSColor(white: 0, alpha: 0.22).cgColor,
+        ]
+        sheen.locations = [0, 0.16, 0.5, 0.62, 1]
+        sheen.startPoint = CGPoint(x: 0.5, y: 1)
+        sheen.endPoint = CGPoint(x: 0.5, y: 0)
+        return sheen
     }
 }
 

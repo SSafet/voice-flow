@@ -408,10 +408,6 @@ private extension DictationProvider {
     }
 }
 
-private extension SpeechModel {
-    var timingLabel: String { streams ? "sent while you speak" : "after you stop" }
-}
-
 private struct DictationSettingsView: View {
     @ObservedObject var store: SettingsStore
     @ObservedObject private var transcriptionModels = OpenRouterTranscriptionCatalog.shared
@@ -484,18 +480,20 @@ private struct DictationSettingsView: View {
                 .pickerStyle(.menu)
 
                 if store.provider != .local {
-                    Picker(selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel)) {
-                        ForEach(store.provider.choices(including: store.dictationModel)) { model in
-                            Text("\(model.label) · \(model.priceLabel) · \(model.timingLabel)").tag(model.id)
-                        }
+                    LabeledContent {
+                        SearchablePicker(label: "Model", prompt: "Search models…",
+                                         choices: SearchableChoice.models(
+                                            store.provider.choices(including: store.dictationModel),
+                                            provider: store.provider),
+                                         selection: Binding(get: { store.dictationModel.id },
+                                                            set: store.setDictationModel),
+                                         width: 260)
                     } label: {
-                        SettingRowLabel(title: "Model", subtitle: (store.dictationModel.streams
-                                        ? "Sent while you speak, so long dictations are ready soon after you let go"
-                                        : "Your words arrive a second or two after you let go")
+                        SettingRowLabel(title: "Model", subtitle: store.provider.liveCaption(
+                                            modelCount: store.provider.choices(including: store.dictationModel).count)
                                         + (store.dictationModel.takesSpecialWords
                                            ? "" : ". Special words are not used with this model"))
                     }
-                    .pickerStyle(.menu)
                     .task(id: store.provider) {
                         guard store.liveProbes, store.provider == .openRouter else { return }
                         await transcriptionModels.refreshIfStale()
@@ -618,13 +616,21 @@ private struct VoiceSettingsView: View {
 
                 LabeledContent {
                     HStack(spacing: 8) {
-                        Picker("Voice", selection: Binding(get: { store.speechVoice },
-                                                           set: { store.speechVoice = $0 })) {
-                            ForEach(provider.voices) { Text($0.label).tag($0.id) }
+                        if provider.voices.count > PanelSettingsView.searchableVoiceThreshold {
+                            SearchablePicker(label: "Voice", prompt: "Search voices…",
+                                             choices: SearchableChoice.voices(provider.voices),
+                                             selection: Binding(get: { store.speechVoice },
+                                                                set: { store.speechVoice = $0 }),
+                                             width: 200)
+                        } else {
+                            Picker("Voice", selection: Binding(get: { store.speechVoice },
+                                                               set: { store.speechVoice = $0 })) {
+                                ForEach(provider.voices) { Text($0.label).tag($0.id) }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 200)
                         }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .frame(width: 200)
                         Button("Preview") { store.previewVoice() }
                             .disabled(!hasKey)
                     }
@@ -1400,6 +1406,55 @@ private struct PanelSettingsRow<Control: View>: View {
             Spacer(minLength: 8)
             control
         }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 36)
+    }
+}
+
+/// A dark grouped card: an optional small caps title over rounded rows.
+private struct SettingsCard<Content: View>: View {
+    var title: String?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title {
+                Text(title.uppercased())
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(Color(nsColor: Theme.text3))
+                    .padding(.leading, 4)
+            }
+            VStack(alignment: .leading, spacing: 0) { content }
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: Theme.surface)))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: Theme.border)))
+        }
+    }
+}
+
+private struct CardDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(Color(nsColor: Theme.border))
+            .frame(height: 1)
+            .padding(.leading, 12)
+    }
+}
+
+private struct CardCaption: View {
+    let text: String
+    var color = Theme.text3
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(Color(nsColor: color))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1414,6 +1469,10 @@ struct PanelSettingsView: View {
     @State private var codexModels: [String] = []
     @State private var claudeModels: [(value: String, label: String)] = []
     @State private var openRouterModels: [OpenRouterModel] = []
+
+    /// Above this many voices the native menu becomes a tall scrolling menu, so
+    /// the Voice row switches to the searchable list.
+    static let searchableVoiceThreshold = 10
 
     private var dictationProviders: [DictationProvider] {
         store.provider == .local ? DictationProvider.allCases : [.openRouter, .soniox, .openai]
@@ -1430,20 +1489,26 @@ struct PanelSettingsView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal, 20)
             .padding(.top, 10)
-            .padding(.bottom, 2)
-            Form {
-                switch state.group {
-                case .voice:
-                    dictation
-                    readAloud
-                case .flora: flora
-                case .shortcuts: shortcuts
-                case .advanced: advanced
+            .padding(.bottom, 8)
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch state.group {
+                    case .voice:
+                        dictation
+                        readAloud
+                    case .flora: flora
+                    case .shortcuts: shortcuts
+                    case .advanced: advanced
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .id(state.group)
         }
+        .font(.system(size: 12))
         .controlSize(.small)
         .tint(Color(nsColor: Theme.accent))
         .preferredColorScheme(.dark)
@@ -1472,8 +1537,10 @@ struct PanelSettingsView: View {
         }
     }
 
+    private var dictationChoices: [SpeechModel] { store.provider.choices(including: store.dictationModel) }
+
     private var dictation: some View {
-        Section("Dictation") {
+        SettingsCard(title: "Dictation") {
             PanelSettingsRow(title: "Microphone") {
                 MicLevelMeter(mic: mic)
                 Picker("Microphone", selection: Binding(
@@ -1489,6 +1556,7 @@ struct PanelSettingsView: View {
                 .labelsHidden()
                 .frame(maxWidth: 190)
             }
+            CardDivider()
             PanelSettingsRow(title: "Provider") {
                 Picker("Provider", selection: $store.provider) {
                     ForEach(dictationProviders, id: \.self) { Text($0.label).tag($0) }
@@ -1498,20 +1566,20 @@ struct PanelSettingsView: View {
                 .fixedSize()
             }
             if store.provider != .local {
+                CardDivider()
                 PanelSettingsRow(title: "Model") {
-                    Picker("Model", selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel)) {
-                        ForEach(store.provider.choices(including: store.dictationModel)) {
-                            Text("\($0.label) · \($0.priceLabel)").tag($0.id)
+                    SearchablePicker(label: "Model", prompt: "Search models…",
+                                     choices: SearchableChoice.models(dictationChoices, provider: store.provider),
+                                     selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel),
+                                     width: 240)
+                        .task(id: store.provider) {
+                            guard store.liveProbes, store.provider == .openRouter else { return }
+                            await transcriptionModels.refreshIfStale()
                         }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: 220)
-                    .task(id: store.provider) {
-                        guard store.liveProbes, store.provider == .openRouter else { return }
-                        await transcriptionModels.refreshIfStale()
-                    }
                 }
             }
+            CardCaption(text: store.provider.liveCaption(modelCount: dictationChoices.count))
+            CardDivider()
             PanelSettingsRow(title: "Vocabulary") {
                 TextField("Vocabulary", text: $store.vocabularyText, prompt: Text("Names, jargon…"))
                     .labelsHidden()
@@ -1519,13 +1587,14 @@ struct PanelSettingsView: View {
                     .frame(maxWidth: 220)
             }
             if let missing = store.missingDictationKey {
+                CardDivider()
                 PanelKeyRow(account: missing, store: store)
             }
         }
     }
 
     private var readAloud: some View {
-        Section("Read aloud") {
+        SettingsCard(title: "Read aloud") {
             PanelSettingsRow(title: "Provider") {
                 Picker("Read aloud provider", selection: $store.speechProvider) {
                     ForEach(SpeechProvider.allCases, id: \.self) {
@@ -1536,15 +1605,24 @@ struct PanelSettingsView: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
+            CardDivider()
             PanelSettingsRow(title: "Voice") {
-                Picker("Voice", selection: Binding(get: { store.speechVoice }, set: { store.speechVoice = $0 })) {
-                    ForEach(store.speechProvider.voices) { Text($0.label).tag($0.id) }
+                let voices = store.speechProvider.voices
+                if voices.count > Self.searchableVoiceThreshold {
+                    SearchablePicker(label: "Voice", prompt: "Search voices…", choices: SearchableChoice.voices(voices),
+                                     selection: Binding(get: { store.speechVoice }, set: { store.speechVoice = $0 }),
+                                     width: 160)
+                } else {
+                    Picker("Voice", selection: Binding(get: { store.speechVoice }, set: { store.speechVoice = $0 })) {
+                        ForEach(voices) { Text($0.label).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 130)
                 }
-                .labelsHidden()
-                .frame(maxWidth: 130)
                 Button("▶ Preview") { store.previewVoice() }
                     .disabled(!store.savedKeys.contains(store.speechProvider.keyAccount))
             }
+            CardDivider()
             PanelSettingsRow(title: "Speed") {
                 Slider(value: $store.ttsSpeed, in: TTSRequest.speedRange, step: 0.1)
                     .frame(maxWidth: 150)
@@ -1554,6 +1632,7 @@ struct PanelSettingsView: View {
                     .foregroundStyle(Color(nsColor: Theme.text2))
                     .frame(width: 34, alignment: .trailing)
             }
+            CardDivider()
             PanelSettingsRow(title: "Style") {
                 Picker("Style", selection: Binding(
                     get: { TTSStylePresets.first { $0.instructions == store.ttsInstructions }?.title ?? "" },
@@ -1569,13 +1648,14 @@ struct PanelSettingsView: View {
                 .frame(maxWidth: 190)
             }
             if !store.savedKeys.contains(store.speechProvider.keyAccount) {
+                CardDivider()
                 PanelKeyRow(account: store.speechProvider.keyAccount, store: store)
             }
         }
     }
 
     private var flora: some View {
-        Section("FLORA") {
+        SettingsCard(title: "FLORA") {
             PanelSettingsRow(title: "Runtime") {
                 Picker("Default runtime", selection: $store.agentBackend) {
                     Text("Codex").tag(AgentBackendCodex)
@@ -1586,7 +1666,9 @@ struct PanelSettingsView: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
+            CardDivider()
             PanelSettingsRow(title: "Model") { floraModel }
+            CardDivider()
             PanelSettingsRow(title: "Effort") {
                 Picker("Reasoning effort", selection: $store.agentReasoningEffort) {
                     ForEach(AgentReasoningEffort.choices, id: \.value) { Text($0.label).tag($0.value) }
@@ -1594,12 +1676,15 @@ struct PanelSettingsView: View {
                 .labelsHidden()
                 .frame(maxWidth: 160)
             }
+            CardDivider()
             PanelSettingsRow(title: "Voice replies") {
                 Toggle("Voice replies", isOn: $store.voiceReplies).labelsHidden().toggleStyle(.switch)
             }
+            CardDivider()
             PanelSettingsRow(title: "Wake by voice") {
                 Toggle("Wake by voice", isOn: $store.assistantWakeEnabled).labelsHidden().toggleStyle(.switch)
             }
+            CardDivider()
             PanelSettingsRow(title: "Wake word") {
                 TextField("Wake word", text: $store.assistantWakeWord, prompt: Text(DefaultAssistantWakeWord))
                     .labelsHidden()
@@ -1644,14 +1729,15 @@ struct PanelSettingsView: View {
 
     private var shortcuts: some View {
         Group {
-            Section("Keyboard shortcuts") {
-                ForEach(ShortcutAction.all, id: \.title) { action in
+            SettingsCard(title: "Keyboard shortcuts") {
+                ForEach(Array(ShortcutAction.all.enumerated()), id: \.element.title) { index, action in
+                    if index > 0 { CardDivider() }
                     PanelShortcutRow(action: action, spec: store.hotkeySpec(action.hotkey)) {
                         store.setHotkey(action.hotkey, $0)
                     }
                 }
             }
-            Section("Phone") {
+            SettingsCard(title: "Phone") {
                 PanelSettingsRow(title: "Phone Sync") {
                     Button("Pair Phone") { onPairPhone() }
                 }
@@ -1660,8 +1746,9 @@ struct PanelSettingsView: View {
     }
 
     private var advanced: some View {
-        Section {
-            ForEach(AdvancedSurface.allCases, id: \.self) { surface in
+        SettingsCard {
+            ForEach(Array(AdvancedSurface.allCases.enumerated()), id: \.element) { index, surface in
+                if index > 0 { CardDivider() }
                 Button {
                     onOpenAdvanced(surface)
                 } label: {
@@ -1670,6 +1757,8 @@ struct PanelSettingsView: View {
                         Spacer()
                         Image(systemName: "chevron.right").foregroundStyle(Color(nsColor: Theme.text3))
                     }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1695,7 +1784,7 @@ private struct PanelKeyRow: View {
                 .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         if let message = store.keyMessages[account] {
-            Text(message).font(.caption).foregroundStyle(Color(nsColor: Theme.coral))
+            CardCaption(text: message, color: Theme.coral)
         }
     }
 }
@@ -1717,7 +1806,8 @@ private struct PanelShortcutRow: View {
             Spacer(minLength: 8)
             KeyRecorderView(spec: spec, onChange: onChange).frame(width: 120)
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 }
 
@@ -1747,10 +1837,19 @@ final class SettingsPanelController {
     let mic = MicLevelMonitor()
     let state = PanelSettingsState()
     private let liveMicLevel: Bool
-    private(set) lazy var view: NSView = NSHostingView(rootView: PanelSettingsView(
+    private(set) lazy var view: NSView = Self.host(PanelSettingsView(
         store: store, mic: mic, state: state,
         onOpenAdvanced: { [weak self] in self?.onOpenAdvanced?($0) },
         onPairPhone: { [weak self] in self?.onPairPhone?() }))
+
+    /// The panel pins every page to its fixed size with constraints. A hosting
+    /// view that also sizes itself to its SwiftUI content fights those
+    /// constraints, so it only fills the frame it is given.
+    static func host<Content: View>(_ root: Content) -> NSHostingView<Content> {
+        let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        return host
+    }
 
     init(liveProbes: Bool = true) {
         store = SettingsStore(liveProbes: liveProbes)
@@ -1770,11 +1869,11 @@ final class SettingsPanelController {
 
     func page(_ surface: AdvancedSurface) -> NSView? {
         switch surface {
-        case .runtimes: return NSHostingView(rootView: AdvancedSettingsPage { AssistantSettingsView(store: store) })
-        case .dictation: return NSHostingView(rootView: AdvancedSettingsPage { DictationSettingsView(store: store) })
-        case .readAloud: return NSHostingView(rootView: AdvancedSettingsPage { VoiceSettingsView(store: store) })
-        case .watcher: return NSHostingView(rootView: AdvancedSettingsPage { WatcherSettingsView(store: store) })
-        case .sync: return NSHostingView(rootView: AdvancedSettingsPage { CloudSyncSettingsView() })
+        case .runtimes: return Self.host(AdvancedSettingsPage { AssistantSettingsView(store: store) })
+        case .dictation: return Self.host(AdvancedSettingsPage { DictationSettingsView(store: store) })
+        case .readAloud: return Self.host(AdvancedSettingsPage { VoiceSettingsView(store: store) })
+        case .watcher: return Self.host(AdvancedSettingsPage { WatcherSettingsView(store: store) })
+        case .sync: return Self.host(AdvancedSettingsPage { CloudSyncSettingsView() })
         case .assistants, .automations, .sources, .queue: return nil
         }
     }
