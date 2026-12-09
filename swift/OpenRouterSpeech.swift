@@ -11,6 +11,7 @@ final class OpenRouterSpeech: NSObject, SpeechSource, URLSessionDataDelegate {
         let line: SpeechLine
         let onEvent: (SpeechEvent) -> Void
         var task: URLSessionDataTask?
+        var deadline: DispatchWorkItem?
         var status = 0
         var isAudio = false
         var body = Data()
@@ -28,8 +29,9 @@ final class OpenRouterSpeech: NSObject, SpeechSource, URLSessionDataDelegate {
     private let apiKey: () -> String?
     private let patience: Patience
     private lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
-    private var active: Active?
-    private var deadline: DispatchWorkItem?
+    /// Every line still streaming, oldest first. Lines run side by side, so the
+    /// next sentence is already generating while the current one plays.
+    private var actives: [Active] = []
     private var warmedAt: (key: String, at: Date)?
 
     init(base: URL = OpenRouterSpeech.defaultBase,
@@ -62,18 +64,19 @@ final class OpenRouterSpeech: NSObject, SpeechSource, URLSessionDataDelegate {
     }
 
     func speak(_ line: SpeechLine, onEvent: @escaping (SpeechEvent) -> Void) {
-        cancel()
         guard let key = apiKey(), !key.isEmpty else { return onEvent(.failed(.noKey)) }
         let next = Active(line: line, onEvent: onEvent)
-        active = next
+        actives.append(next)
         send(next, key: key)
     }
 
     func cancel() {
-        guard let cancelled = active else { return }
-        active = nil
-        deadline?.cancel()
-        cancelled.task?.cancel()
+        let cancelled = actives
+        actives = []
+        for line in cancelled {
+            line.deadline?.cancel()
+            line.task?.cancel()
+        }
     }
 
     func disconnect() {
@@ -103,24 +106,28 @@ final class OpenRouterSpeech: NSObject, SpeechSource, URLSessionDataDelegate {
         let task = session.dataTask(with: request)
         line.task = task
         warmedAt = (key, Date())
-        awaitEvent(within: patience.firstByte)
+        awaitEvent(line, within: patience.firstByte)
         task.resume()
+    }
+
+    private func active(_ task: URLSessionTask) -> Active? {
+        actives.first { $0.task === task }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if let current = active, current.task === dataTask, let http = response as? HTTPURLResponse {
+        if let current = active(dataTask), let http = response as? HTTPURLResponse {
             current.status = http.statusCode
             current.isAudio = (http.value(forHTTPHeaderField: "Content-Type") ?? "").hasPrefix("audio/")
             current.answered = true
-            awaitEvent(within: patience.betweenEvents)
+            awaitEvent(current, within: patience.betweenEvents)
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let current = active, current.task === dataTask else { return }
-        awaitEvent(within: patience.betweenEvents)
+        guard let current = active(dataTask) else { return }
+        awaitEvent(current, within: patience.betweenEvents)
         guard current.status == 200, current.isAudio else { return current.body.append(data) }
         let samples = current.carry + data
         let whole = samples.count - samples.count % 2
@@ -129,37 +136,38 @@ final class OpenRouterSpeech: NSObject, SpeechSource, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let current = active, current.task === task else { return }
+        guard let current = active(task) else { return }
         if let error {
             let failure = SpeechFailure(transport: error, httpStatus: nil)
             if failure == .connectionLost, !current.answered, !current.retried, let key = apiKey() {
                 current.retried = true
                 return send(current, key: key)
             }
-            return settle(.failed(failure))
+            return settle(current, .failed(failure))
         }
         guard current.status == 200, current.isAudio else {
-            return settle(.failed(SpeechFailure(openRouterStatus: current.status, body: current.body)))
+            return settle(current, .failed(SpeechFailure(openRouterStatus: current.status, body: current.body)))
         }
-        settle(.finished)
+        settle(current, .finished)
     }
 
-    private func awaitEvent(within seconds: TimeInterval) {
-        deadline?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.active?.task?.cancel()
-            self?.settle(.failed(.noAnswer))
+    private func awaitEvent(_ line: Active, within seconds: TimeInterval) {
+        line.deadline?.cancel()
+        let work = DispatchWorkItem { [weak self, weak line] in
+            guard let self, let line else { return }
+            line.task?.cancel()
+            self.settle(line, .failed(.noAnswer))
         }
-        deadline = work
+        line.deadline = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func settle(_ event: SpeechEvent) {
-        guard let current = active else { return }
-        active = nil
-        deadline?.cancel()
-        if case .failed = event { current.task?.cancel() }
-        current.onEvent(event)
+    private func settle(_ line: Active, _ event: SpeechEvent) {
+        guard let index = actives.firstIndex(where: { $0 === line }) else { return }
+        actives.remove(at: index)
+        line.deadline?.cancel()
+        if case .failed = event { line.task?.cancel() }
+        line.onEvent(event)
     }
 }
 

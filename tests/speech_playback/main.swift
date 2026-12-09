@@ -389,8 +389,8 @@ do {
     expect(near(opening, 300, 60) && near(closing, 1_200, 150),
            "streamed Gemini audio plays in order, got \(opening) then \(closing) Hz")
     expect(rig.chunks == [0, 1] && rig.finishes == 1, "Gemini sentences are announced in order")
-    expect(rig.openRouter.connections.count == 1,
-           "the warm connection carries every sentence, got \(rig.openRouter.connections.count)")
+    expect(rig.openRouter.connections.count <= 2,
+           "the warm connection is reused; only the sentence generating alongside opens one, got \(rig.openRouter.connections.count)")
 }
 
 let overloaded = #"{"error":{"code":529,"message":"Provider is overloaded."}}"#
@@ -431,7 +431,7 @@ do {
     expect(near(audibleSeconds(heard), 0.8, 0.15), "Gemini audio before a drop is heard, got \(audibleSeconds(heard))")
     expect(rig.failures == ["Connection lost: reading stopped"] && rig.finishes == 0,
            "a dropped Gemini stream is a visible failure, got \(rig.failures)")
-    expect(rig.openRouter.spoken.map(\.text) == ["Dropped."], "the reading stops at the drop")
+    expect(rig.openRouter.spoken.first?.text == "Dropped.", "the reading stops at the drop; the next sentence is never heard")
 }
 
 do {
@@ -472,6 +472,94 @@ do {
     expect(audibleSeconds(rig.listen(0.5)) == 0 && rig.tts.isPaused, "pause silences Gemini at once")
     rig.tts.interrupt()
     expect(!rig.tts.queuedSpeechActive && audibleSeconds(rig.listen(0.3)) == 0, "a recording silences Gemini")
+}
+
+// Gemini sentences generate side by side: while one plays, the next ones are
+// already on their way, so a slow first byte is paid once, not per sentence.
+let pitches: [Double] = [300, 600, 900, 1_200]
+func sentenceOf(_ hz: Double) -> Int? {
+    guard hz > 0 else { return nil }
+    return pitches.indices.min { abs(pitches[$0] - hz) < abs(pitches[$1] - hz) }
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    logged = []
+    let texts = ["First of four.", "Second of four.", "Third of four.", "Fourth of four."]
+    for (index, text) in texts.enumerated() {
+        rig.openRouter.replies[text] = .paced(first: 1.5, every: 0.05, pieces: 2, ms: 600, hertz: pitches[index])
+    }
+    rig.read(texts, speed: 1.3)
+    var heard: [Float] = []
+    var agree = 0
+    var judged = 0
+    while rig.tts.queuedSpeechActive {
+        let window = rig.output.render(seconds: 0.1)
+        spin(0.096)
+        heard += window
+        expect(Double(heard.count) / 24_000 < 20, "a pipelined reading never ended")
+        // A window that straddles two sentences says nothing about which one is heard.
+        guard let sentence = sentenceOf(hertz(Array(window.prefix(1_200)))),
+              sentenceOf(hertz(Array(window.suffix(1_200)))) == sentence,
+              let shown = rig.tts.queuedChunkIndex else { continue }
+        judged += 1
+        if sentence == shown { agree += 1 }
+    }
+    let audible = stride(from: 0, to: heard.count, by: 240).map { start in
+        heard[start..<min(start + 240, heard.count)].contains { abs($0) > 0.02 }
+    }
+    let first = audible.firstIndex(of: true) ?? 0
+    let last = audible.lastIndex(of: true) ?? 0
+    var longestGap = 0
+    var gap = 0
+    for flag in audible[first...last] {
+        gap = flag ? 0 : gap + 1
+        longestGap = max(longestGap, gap)
+    }
+    let spoken = rig.openRouter.spoken.map(\.text)
+    expect(spoken == texts, "every sentence is asked once, in order, got \(spoken)")
+    expect(longestGap * 10 < 250,
+           "at 1.3x no sentence waits for its own first byte, longest silence \(longestGap * 10) ms")
+    expect(rig.chunks == [0, 1, 2, 3] && rig.finishes == 1 && rig.failures.isEmpty,
+           "pipelined sentences are announced in order, got \(rig.chunks)")
+    print("highlight agreement at 1.3x: \(agree) of \(judged) windows, longest silence \(longestGap * 10) ms")
+    expect(judged >= 25 && Double(agree) / Double(judged) >= 0.9,
+           "at 1.3x the announced sentence is the one being heard: \(agree) of \(judged) windows")
+    expect(logged.contains { $0.contains("sentence 4/4") && $0.contains("first audio") },
+           "each sentence's generation time is logged")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    let texts = ["Plays first.", "Breaks second.", "Never third."]
+    rig.openRouter.replies["Plays first."] = .paced(first: 0.3, every: 0.05, pieces: 2, ms: 400, hertz: 300)
+    rig.openRouter.replies["Breaks second."] = .status(500, body: "oops")
+    rig.openRouter.replies["Never third."] = .tone(ms: 400, hertz: 1_200)
+    rig.read(texts)
+    let heard = rig.listenToEnd()
+    expect(near(audibleSeconds(heard), 0.8, 0.15) && near(hertz(heard), 300, 60),
+           "a sentence that fails ahead of time still lets the earlier one play whole, got \(audibleSeconds(heard))")
+    expect(rig.failures == ["Gemini (OpenRouter) error: HTTP 500"] && rig.chunks == [0, 1],
+           "the failure shows when the voice reaches it, got \(rig.failures) \(rig.chunks)")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    let texts = (1...6).map { "Sentence number \($0)." }
+    for text in texts { rig.openRouter.replies[text] = .paced(first: 0.2, every: 0.1, pieces: 4, ms: 300, hertz: 500) }
+    rig.read(texts)
+    waitFor("three Gemini sentences generating") { rig.openRouter.spoken.count == 3 }
+    spin(0.1)
+    expect(rig.openRouter.spoken.count == SpeechProvider.gemini.parallelLines,
+           "no more than \(SpeechProvider.gemini.parallelLines) Gemini sentences generate at once")
+    rig.tts.stop()
+    waitFor("every cancelled stream closes") { rig.openRouter.closedByClient >= 1 }
+    spin(1)
+    expect(rig.openRouter.spoken.count == 3 && rig.tts.lastOutcome == .stopped,
+           "a stop cancels every sentence still generating and asks for nothing more")
 }
 
 settings.speechProvider = .openai

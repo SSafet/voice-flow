@@ -281,7 +281,7 @@ final class ReaderView: NSView {
             restyle(from: nil, to: model.current)
         }
         dots.mode = next.playback
-        titleLabel.stringValue = next.title
+        titleLabel.stringValue = next.playback == .thinking ? "\(next.title) · Generating…" : next.title
         let paused = next.playback == .paused
         playButton.image = Self.symbol(paused ? "play.fill" : "pause.fill", size: 10, weight: .bold)
         playButton.setAccessibilityLabel(paused ? "Resume" : "Pause")

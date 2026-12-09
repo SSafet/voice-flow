@@ -118,6 +118,20 @@ final class TTSController {
         case failed(SpeechFailure)
     }
 
+    /// One sentence on its way: requested, maybe already streaming, and held back
+    /// until every sentence before it is in the tape.
+    private final class Fetch {
+        let chunk: Int
+        let requestedAt = Date()
+        var firstAudioAt: Date?
+        var pending = Data()
+        var playing = false
+        var done = false
+        var failure: SpeechFailure?
+
+        init(chunk: Int) { self.chunk = chunk }
+    }
+
     private final class Run {
         let id: Int
         let provider: SpeechProvider
@@ -137,7 +151,8 @@ final class TTSController {
         var levels: [Float] = []
         var frames: Int64 = 0
         var frame: Int64 = 0
-        var fetching = false
+        var fetches: [Fetch] = []
+        var pumping = false
         var failure: SpeechFailure?
         var paused = false
         var sounding = false
@@ -159,7 +174,7 @@ final class TTSController {
         }
 
         var fetchedEverything: Bool {
-            !fetching && (failure != nil || (!feedOpen && nextChunk >= sentences.count))
+            fetches.isEmpty && (failure != nil || (!feedOpen && nextChunk >= sentences.count))
         }
     }
 
@@ -253,7 +268,7 @@ final class TTSController {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         run.sentences.append(trimmed)
-        fetchNext(run)
+        pump(run)
     }
 
     func endLiveSpeech() {
@@ -377,54 +392,103 @@ final class TTSController {
         run.levels = []
         run.frames = 0
         run.frame = 0
-        run.fetching = false
+        run.fetches = []
         run.failure = nil
         run.sounding = false
         run.outputTake = run.take
         output.begin(take: run.take, rate: run.speed)
-        fetchNext(run)
+        pump(run)
     }
 
-    private func fetchNext(_ run: Run) {
-        guard !run.fetching, run.failure == nil,
-              run.frames - run.frame < Self.lookaheadFrames else { return }
-        while run.nextChunk < run.sentences.count {
-            let chunk = run.nextChunk
-            run.nextChunk += 1
-            run.boundaries.append((chunk: chunk, frame: run.frames))
-            announceChunk(run)
-            guard SpeechPrompt.isSpeakable(run.sentences[chunk]) else { continue }
-            run.fetching = true
-            run.requestedAudio = true
-            let round = run.fetchRound
-            let line = SpeechLine(text: run.sentences[chunk], provider: run.provider, model: run.model,
-                                  voice: run.voice, delivery: run.delivery)
-            stream.speak(line) { [weak self, weak run] event in
-                guard let self, let run, run.fetchRound == round else { return }
-                self.receive(event, for: run)
-            }
-            return
+    /// Keeps up to `parallelLines` sentences generating ahead of the voice and
+    /// moves each one into the tape, in order, once every earlier one is whole.
+    /// The tape boundary of a sentence is set when its first sample can follow
+    /// the previous sentence's last one, so the highlight moves with the voice.
+    private func pump(_ run: Run) {
+        guard !run.pumping else { return }
+        run.pumping = true
+        while true {
+            promoteHead(run)
+            guard run.failure == nil, run.nextChunk < run.sentences.count,
+                  run.fetches.count < run.provider.parallelLines,
+                  run.frames - run.frame < Self.lookaheadFrames else { break }
+            request(run, chunk: run.nextChunk)
         }
+        run.pumping = false
         settleFetch(run)
     }
 
-    private func receive(_ event: SpeechEvent, for run: Run) {
+    private func promoteHead(_ run: Run) {
+        while let head = run.fetches.first {
+            if !head.playing {
+                head.playing = true
+                run.boundaries.append((chunk: head.chunk, frame: run.frames))
+                announceChunk(run)
+                if !head.pending.isEmpty {
+                    play(head.pending, run: run)
+                    head.pending = Data()
+                }
+            }
+            if let failure = head.failure {
+                run.failure = failure
+                run.fetches = []
+                run.fetchRound += 1
+                stream.cancel()
+                return
+            }
+            guard head.done else { return }
+            run.fetches.removeFirst()
+        }
+    }
+
+    private func request(_ run: Run, chunk: Int) {
+        run.nextChunk += 1
+        let fetch = Fetch(chunk: chunk)
+        run.fetches.append(fetch)
+        guard SpeechPrompt.isSpeakable(run.sentences[chunk]) else {
+            fetch.done = true
+            return
+        }
+        run.requestedAudio = true
+        let round = run.fetchRound
+        let line = SpeechLine(text: run.sentences[chunk], provider: run.provider, model: run.model,
+                              voice: run.voice, delivery: run.delivery)
+        stream.speak(line) { [weak self, weak run, weak fetch] event in
+            guard let self, let run, let fetch, run.fetchRound == round else { return }
+            self.receive(event, for: fetch, in: run)
+        }
+    }
+
+    private func receive(_ event: SpeechEvent, for fetch: Fetch, in run: Run) {
         switch event {
         case .audio(let data):
-            if run.frames <= run.frame { run.movedAt = Date() }
-            run.frames += Int64(data.count / SpeechOutput.bytesPerFrame)
-            run.levels += Self.levels(of: data)
-            output.append(data, take: run.take)
-            if run === self.run { publish() }
+            if fetch.firstAudioAt == nil { fetch.firstAudioAt = Date() }
+            if fetch.playing { play(data, run: run) } else { fetch.pending.append(data) }
         case .finished:
-            run.fetching = false
-            fetchNext(run)
+            fetch.done = true
+            logTiming(fetch, in: run)
+            pump(run)
         case .failed(let failure):
             vflog("tts: \(failure)")
-            run.fetching = false
-            run.failure = failure
-            settleFetch(run)
+            fetch.done = true
+            fetch.failure = failure
+            pump(run)
         }
+    }
+
+    private func play(_ data: Data, run: Run) {
+        if run.frames <= run.frame { run.movedAt = Date() }
+        run.frames += Int64(data.count / SpeechOutput.bytesPerFrame)
+        run.levels += Self.levels(of: data)
+        output.append(data, take: run.take)
+        if run === self.run { publish() }
+    }
+
+    private func logTiming(_ fetch: Fetch, in run: Run) {
+        let ms = { (date: Date) in Int(date.timeIntervalSince(fetch.requestedAt) * 1_000) }
+        let first = fetch.firstAudioAt.map { "\(ms($0)) ms" } ?? "none"
+        vflog("tts: sentence \(fetch.chunk + 1)/\(run.sentences.count) (\(run.sentences[fetch.chunk].count) chars) "
+              + "first audio \(first), whole after \(ms(Date())) ms")
     }
 
     private func settleFetch(_ run: Run) {
@@ -476,7 +540,7 @@ final class TTSController {
             vflog("tts: first sound after \(Int(Date().timeIntervalSince(run.startedAt) * 1_000)) ms")
         }
         announceChunk(run)
-        fetchNext(run)
+        pump(run)
         guard run === self.run else { return }
         publish()
     }

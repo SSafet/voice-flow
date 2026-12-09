@@ -38,7 +38,11 @@ from the settings when it starts, and keeps them until it ends.
   `warm` sends an authenticated `GET /api/v1/key` to open the HTTPS connection.
   The model is `gemini_speech_model`, and the voice is `gemini_speech_voice`.
   The key is the OpenRouter key (`agent_api_key`), which the Assistant and
-  dictation also use. In QA builds, `VOICE_FLOW_QA_OPENROUTER_SPEECH_URL`
+  dictation also use. Up to `SpeechProvider.parallelLines` (3) sentences
+  generate at once, so the next sentences are ready while one plays;
+  `TTSController.pump` moves each into the tape in order and sets its
+  highlight boundary there. `app.log` records each sentence's first-audio and
+  whole time (`tts: sentence k/n …`). In QA builds, `VOICE_FLOW_QA_OPENROUTER_SPEECH_URL`
   replaces the API base URL (`https://openrouter.ai/api/v1`).
 
 Both providers share `tts_speed` and `tts_instructions`. Speed is the local
