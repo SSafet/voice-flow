@@ -1655,7 +1655,7 @@ final class AnnotationToolbar {
     var contentView: NSView? { panel?.contentView }
 
     var recordTitle: String { recordButton?.title ?? "" }
-    var recordEnabled: Bool { recordButton?.isEnabled ?? false }
+    var recordEnabled: Bool { recordButton != nil && (recordBadge == nil || recordStoppable) }
 
     func prepare() {
         if panel == nil { build() }
@@ -1677,7 +1677,6 @@ final class AnnotationToolbar {
         ])
         recordButton.layer?.backgroundColor = (live ? Self.recordRed.withAlphaComponent(0.85)
                                                     : NSColor.white.withAlphaComponent(0.1)).cgColor
-        recordButton.isEnabled = !live || recordStoppable
         let key = recordShortcutLabel.isEmpty ? "" : " (\(recordShortcutLabel))"
         recordButton.toolTip = live
             ? (recordStoppable ? "Stop recording and send\(key)" : "Recording your voice. Finish the dictation to send it")
@@ -1916,5 +1915,8 @@ final class AnnotationToolbar {
     @objc private func redoTapped() { onRedo?() }
     @objc private func clearTapped() { onClear?() }
     @objc private func doneTapped() { onDone?() }
-    @objc private func recordTapped() { onRecord?() }
+    @objc private func recordTapped() {
+        guard recordEnabled else { return }
+        onRecord?()
+    }
 }

@@ -1361,6 +1361,7 @@ enum PanelSettingsGroup: String, CaseIterable {
 
 final class PanelSettingsState: ObservableObject {
     @Published var group: PanelSettingsGroup = .voice
+    @Published var shown = 0
 }
 
 struct ShortcutAction: Equatable {
@@ -1445,6 +1446,12 @@ struct PanelSettingsView: View {
             loadModelChoices()
         }
         .onChange(of: store.agentBackend) { _ in loadModelChoices() }
+        .onChange(of: store.agentModel) { _ in loadModelChoices() }
+        .onChange(of: state.group) { _ in loadModelChoices() }
+        .onChange(of: state.shown) { _ in loadModelChoices() }
+        .onReceive(NotificationCenter.default.publisher(for: ClaudeModelCatalog.didChange)) { _ in
+            loadModelChoices()
+        }
         .onReceive(NotificationCenter.default.publisher(for: AudioRecorder.micListChanged)) { _ in
             mics = AudioRecorder.availableMicrophones()
         }
@@ -1742,6 +1749,7 @@ final class SettingsPanelController {
         if visible {
             store.reloadAssistantSettings()
             store.reloadVoiceSettings()
+            state.shown += 1
             if liveMicLevel { mic.start(microphone: store.micDeviceUID) }
         } else {
             mic.stop()

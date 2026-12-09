@@ -280,8 +280,15 @@ class FloatingIndicator: NSObject {
     }
 
     private func fitPill() {
-        guard mode == .pill, expandedSize == nil, let waveView, let panel else { return }
+        guard mode == .pill, let waveView, let panel else { return }
         let size = pillFootprint
+        if expandedSize != nil {
+            let windowW = panel.frame.width
+            capsuleLayer.frame = CGRect(x: ((windowW - size.width) / 2).rounded(), y: 0,
+                                        width: size.width, height: size.height)
+            layoutCapsule(width: size.width, height: size.height)
+            return
+        }
         if panel.frame.size != size {
             recenter()
             waveView.frame = NSRect(x: 0, y: 0, width: size.width - badgeWidth, height: size.height)
@@ -419,8 +426,20 @@ class FloatingIndicator: NSObject {
         grownBackdropLayer.isHidden = true
         paintPillSkin()
 
-        let windowW = wasExpanded?.width ?? pillFootprint.width
         let footprint = pillFootprint
+        let active = WaveDotsStyle.pillActive.size
+        let previousW = wasExpanded?.width ?? footprint.width
+        let transit = NSSize(width: max(previousW, active.width + badgeWidth),
+                             height: max(wasExpanded?.height ?? footprint.height, active.height))
+        if wasExpanded != nil, transit != wasExpanded {
+            let previousCapsule = capsuleLayer.frame
+            expandedSize = transit
+            recenter()
+            withoutAnimation {
+                capsuleLayer.frame = previousCapsule.offsetBy(dx: (transit.width - previousW) / 2, dy: 0)
+            }
+        }
+        let windowW = wasExpanded == nil ? footprint.width : transit.width
         pillLayer.isHidden = false
         watcherRingLayer.isHidden = false
         capsuleLayer.frame = CGRect(x: (windowW - footprint.width) / 2, y: 0,
@@ -428,8 +447,9 @@ class FloatingIndicator: NSObject {
         layoutCapsule(width: footprint.width, height: footprint.height)
         waveView.activeStyle = .pillActive
         waveView.isHidden = false
-        waveView.frame = NSRect(x: (windowW - footprint.width) / 2, y: 0,
-                                width: footprint.width - badgeWidth, height: footprint.height)
+        waveView.frame = wasExpanded == nil
+            ? NSRect(x: 0, y: 0, width: footprint.width - badgeWidth, height: footprint.height)
+            : NSRect(x: 0, y: 0, width: windowW - badgeWidth, height: transit.height)
 
         let finish = { [weak self] in
             guard let self, self.transitionGeneration == generation else { return }
