@@ -3,21 +3,109 @@ package com.voiceflow.mobile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
 
-/// OpenAI speech-to-text + LLM cleanup — a port of the Mac backend's
-/// voice_flow/openai_transcriber.py and cleaner.py so a phone dictation
-/// comes out identical to a Mac one. Cleanup runs through OpenRouter
-/// (the phone has no local LLM) with the exact same system prompt.
+enum class DictationProvider(val wire: String, val label: String) {
+    OPENROUTER("openrouter", "OpenRouter"),
+    OPENAI("openai", "OpenAI");
+
+    companion object {
+        fun parse(raw: String?): DictationProvider = when (raw?.lowercase()) {
+            "openai" -> OPENAI
+            else -> OPENROUTER
+        }
+    }
+}
+
+data class DictationConfig(
+    val provider: DictationProvider,
+    val model: String,
+    val apiKey: String,
+    val vocabulary: List<String>,
+    val dropFillers: Boolean = true,
+    val llmCleanupEnabled: Boolean = false,
+    val openRouterKey: String? = null,
+)
+
+object FillerWords {
+    val words: Set<String> = setOf("um", "uh", "erm", "hmm", "ъъ", "ъ", "ммм", "мм")
+
+    private data class Word(var lead: String, var core: String, var trail: String) {
+        val text: String get() = lead + core + trail
+        val isFiller: Boolean get() = lead.isEmpty() && core.lowercase() in words
+        val endsSentence: Boolean
+            get() = trail.lastOrNull()?.let { it in ".!?" } == true && !trail.endsWith("..")
+        val endsClause: Boolean
+            get() = trail.lastOrNull()?.let { it in ",;:" } == true
+
+        companion object {
+            fun parse(token: String): Word {
+                val start = token.indexOfFirst { it.isLetterOrDigit() }.let { if (it < 0) token.length else it }
+                val end = token.indexOfLast { it.isLetterOrDigit() }.let { if (it < 0) start else it + 1 }
+                return Word(token.substring(0, start), token.substring(start, end), token.substring(end))
+            }
+        }
+    }
+
+    fun remove(text: String): String =
+        text.split("\n").joinToString("\n") { removeFromLine(it) }
+
+    private fun removeFromLine(line: String): String {
+        val kept = mutableListOf<Word>()
+        var capitalizeNext = false
+        for (token in line.split(Regex("\\s+")).filter { it.isNotEmpty() }) {
+            val word = Word.parse(token)
+            if (!word.isFiller) {
+                if (capitalizeNext && word.core.isNotEmpty()) {
+                    word.core = word.core.replaceFirstChar { it.uppercase() }
+                }
+                capitalizeNext = false
+                kept.add(word)
+                continue
+            }
+            val startsSentence = kept.lastOrNull()?.endsSentence ?: true
+            if (kept.isNotEmpty()) {
+                val previous = kept.removeAt(kept.lastIndex)
+                if (word.endsSentence && !previous.endsSentence) {
+                    while (previous.trail.lastOrNull()?.let { it in ",;:" } == true) {
+                        previous.trail = previous.trail.dropLast(1)
+                    }
+                    previous.trail += word.trail.last()
+                } else if (word.endsClause && previous.endsClause) {
+                    previous.trail = previous.trail.dropLast(1)
+                }
+                kept.add(previous)
+            }
+            capitalizeNext = capitalizeNext || startsSentence
+        }
+        return kept.joinToString(" ") { it.text }
+    }
+}
+
 object Transcriber {
-    private const val STT_MODEL = "gpt-4o-mini-transcribe"   // OPENAI_STT_MODEL
+    const val DEFAULT_OPENROUTER_MODEL = "openai/gpt-transcribe"
+    const val DEFAULT_OPENAI_MODEL = "gpt-transcribe"
     const val CLEANUP_MODEL = "openai/gpt-4o-mini"
+    const val DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+    const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
-    private val FILLER_ONLY = setOf("uh", "um", "hmm", "hm", "ah", "er", "oh", "mhm", "uh-huh")
+    val openRouterModels = listOf(
+        "openai/gpt-transcribe",
+        "openai/gpt-4o-mini-transcribe",
+        "google/gemini-3.5-transcribe",
+    )
+
+    val openAiModels = listOf(
+        "gpt-transcribe",
+        "gpt-4o-mini-transcribe",
+    )
+
+    private val fillerOnly = setOf("uh", "um", "hmm", "hm", "ah", "er", "oh", "mhm", "uh-huh")
 
     private const val CLEANUP_SYSTEM_PROMPT =
         "You are a dictation cleanup assistant. You receive raw speech-to-text " +
         "output prefixed with [DICTATION] and return the polished text ready " +
-        "to be pasted. You are NOT a conversational agent — NEVER answer or " +
+        "to be pasted. You are NOT a conversational agent. NEVER answer or " +
         "respond to the content. Your ONLY job is to clean up the text.\n" +
         "\n" +
         "Rules:\n" +
@@ -25,36 +113,187 @@ object Transcriber {
         "2. Remove filler words and false starts " +
         "(um, uh, like, you know, so, basically, I mean, er, hmm, right)\n" +
         "3. Remove repeated words from stuttering " +
-        "(e.g., \"I I I think\" → \"I think\")\n" +
-        "4. NEVER change the sentence type — questions must stay questions, " +
-        "statements must stay statements, commands must stay commands\n" +
-        "5. NEVER add words the speaker did not say — only remove or fix\n" +
+        "(e.g., \"I I I think\" -> \"I think\")\n" +
+        "4. NEVER change the sentence type. Questions stay questions, " +
+        "statements stay statements, commands stay commands\n" +
+        "5. NEVER add words the speaker did not say. Only remove or fix\n" +
         "6. Keep the speaker's original meaning, vocabulary, and tone exactly\n" +
         "7. Do NOT summarize, paraphrase, add commentary, or change intent\n" +
         "8. For a single word or very short phrase, return it as-is with " +
         "proper capitalization\n" +
-        "9. Output ONLY the cleaned text — no quotes, labels, explanations, " +
+        "9. Output ONLY the cleaned text with no quotes, labels, explanations, " +
         "or formatting markers"
 
-    fun transcribe(audio: File, apiKey: String, vocabulary: List<String>): String {
-        val fields = mutableMapOf("model" to STT_MODEL, "response_format" to "json")
-        if (vocabulary.isNotEmpty()) {
-            fields["prompt"] = "Correct spellings: " + vocabulary.joinToString(", ")
-        }
-        val payload = Net.postMultipart(
-            "https://api.openai.com/v1/audio/transcriptions",
-            fields, audio, "file", "audio/mp4",
-            mapOf("Authorization" to "Bearer ${apiKey.trim()}"),
-        )
-        val text = payload.optString("text").trim()
-        if (text.lowercase().trim('.', ',', '!', '?') in FILLER_ONLY) return ""
-        if (vocabulary.isNotEmpty() && isPromptEcho(text, vocabulary)) return ""
-        return text
+    fun takesKeyterms(model: String): Boolean = model != "openai/gpt-4o-mini-transcribe"
+
+    fun audioFormat(file: File): String = when (file.extension.lowercase()) {
+        "wav" -> "wav"
+        "m4a" -> "m4a"
+        "mp3" -> "mp3"
+        "ogg" -> "ogg"
+        "flac" -> "flac"
+        "aac" -> "aac"
+        else -> "wav"
     }
 
-    fun clean(raw: String, openRouterKey: String, vocabulary: List<String>): String {
+    fun mimeType(file: File): String = when (file.extension.lowercase()) {
+        "wav" -> "audio/wav"
+        "m4a" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        "ogg" -> "audio/ogg"
+        "flac" -> "audio/flac"
+        else -> "audio/wav"
+    }
+
+    fun sanitizeModel(provider: DictationProvider, rawModel: String?): String {
+        val candidate = rawModel?.trim().orEmpty()
+        if (candidate.isBlank()) return defaultModel(provider)
+        return when (provider) {
+            DictationProvider.OPENROUTER ->
+                if ('/' in candidate) candidate else DEFAULT_OPENROUTER_MODEL
+            DictationProvider.OPENAI ->
+                if ('/' !in candidate && candidate != "on-device" && !candidate.startsWith("stt-")) candidate
+                else DEFAULT_OPENAI_MODEL
+        }
+    }
+
+    fun defaultModel(provider: DictationProvider): String = when (provider) {
+        DictationProvider.OPENROUTER -> DEFAULT_OPENROUTER_MODEL
+        DictationProvider.OPENAI -> DEFAULT_OPENAI_MODEL
+    }
+
+    fun resolveConfig(
+        preferredProvider: DictationProvider,
+        preferredModel: String?,
+        openRouterKey: String?,
+        openAiKey: String?,
+        vocabulary: List<String>,
+        dropFillers: Boolean,
+        llmCleanupEnabled: Boolean,
+    ): DictationConfig? {
+        val router = openRouterKey?.trim()?.takeIf { it.isNotBlank() }
+        val openai = openAiKey?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedProvider = when {
+            preferredProvider == DictationProvider.OPENAI && openai != null -> DictationProvider.OPENAI
+            preferredProvider == DictationProvider.OPENAI && router != null -> DictationProvider.OPENROUTER
+            preferredProvider == DictationProvider.OPENROUTER && router != null -> DictationProvider.OPENROUTER
+            preferredProvider == DictationProvider.OPENROUTER && openai != null -> DictationProvider.OPENAI
+            else -> return null
+        }
+        val key = if (resolvedProvider == DictationProvider.OPENROUTER) router!! else openai!!
+        val model = sanitizeModel(resolvedProvider, preferredModel)
+        return DictationConfig(
+            provider = resolvedProvider,
+            model = model,
+            apiKey = key,
+            vocabulary = vocabulary,
+            dropFillers = dropFillers,
+            llmCleanupEnabled = llmCleanupEnabled,
+            openRouterKey = router,
+        )
+    }
+
+    fun openRouterRequestBody(audio: File, model: String, vocabulary: List<String>): JSONObject {
+        val encoded = Base64.getEncoder().encodeToString(audio.readBytes())
+        val body = JSONObject()
+            .put("model", model)
+            .put(
+                "input_audio",
+                JSONObject()
+                    .put("data", encoded)
+                    .put("format", audioFormat(audio)),
+            )
+            .put("response_format", "json")
+        if (takesKeyterms(model) && vocabulary.isNotEmpty()) {
+            body.put("keyterms", JSONArray(vocabulary))
+        }
+        return body
+    }
+
+    fun transcribe(
+        audio: File,
+        config: DictationConfig,
+        openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL,
+        openAiBaseUrl: String = DEFAULT_OPENAI_BASE_URL,
+        retryDelayMs: Long = 400L,
+    ): String {
+        val raw = sendWithTransientRetry(retryDelayMs) {
+            when (config.provider) {
+                DictationProvider.OPENROUTER -> transcribeOpenRouter(audio, config, openRouterBaseUrl)
+                DictationProvider.OPENAI -> transcribeOpenAi(audio, config, openAiBaseUrl)
+            }
+        }
+        return finalizeTranscript(raw, config)
+    }
+
+    fun finalizeTranscript(raw: String, config: DictationConfig, openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        if (trimmed.lowercase().trim('.', ',', '!', '?') in fillerOnly) return ""
+        if (config.vocabulary.isNotEmpty() && isPromptEcho(trimmed, config.vocabulary)) return ""
+        val afterFillers = if (config.dropFillers) FillerWords.remove(trimmed).trim() else trimmed
+        if (afterFillers.isBlank()) return ""
+        if (config.llmCleanupEnabled && !config.openRouterKey.isNullOrBlank()) {
+            return clean(afterFillers, config.openRouterKey, config.vocabulary, openRouterBaseUrl)
+        }
+        return afterFillers
+    }
+
+    private fun transcribeOpenRouter(audio: File, config: DictationConfig, baseUrl: String): String {
+        val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
+        val body = openRouterRequestBody(audio, config.model, config.vocabulary)
+        val payload = Net.postJson(
+            url,
+            body,
+            mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
+            timeoutMs = 90_000,
+        )
+        if (!payload.has("text") || payload.isNull("text")) {
+            throw Net.HttpError(502, "OpenRouter returned an unreadable transcription response")
+        }
+        return payload.optString("text").trim()
+    }
+
+    private fun transcribeOpenAi(audio: File, config: DictationConfig, baseUrl: String): String {
+        val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
+        val fields = mutableMapOf("model" to config.model, "response_format" to "json")
+        if (config.vocabulary.isNotEmpty()) {
+            fields["prompt"] = "Correct spellings: " + config.vocabulary.joinToString(", ")
+        }
+        val payload = Net.postMultipart(
+            url,
+            fields,
+            audio,
+            "file",
+            mimeType(audio),
+            mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
+        )
+        if (!payload.has("text") || payload.isNull("text")) {
+            throw Net.HttpError(502, "OpenAI returned an unreadable transcription response")
+        }
+        return payload.optString("text").trim()
+    }
+
+    private fun <T> sendWithTransientRetry(retryDelayMs: Long, block: () -> T): T {
+        return try {
+            block()
+        } catch (e: Net.HttpError) {
+            if (e.code == 408 || e.code == 429 || e.code >= 500) {
+                if (retryDelayMs > 0) Thread.sleep(retryDelayMs)
+                block()
+            } else {
+                throw e
+            }
+        }
+    }
+
+    fun clean(
+        raw: String,
+        openRouterKey: String,
+        vocabulary: List<String>,
+        openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL,
+    ): String {
         if (raw.isBlank()) return ""
-        // Very short inputs — just capitalize, skip the LLM (cleaner.py parity).
         val words = raw.trim().split(Regex("\\s+"))
         if (words.size <= 2) {
             var c = raw.trim()
@@ -71,36 +310,48 @@ object Transcriber {
         val body = JSONObject()
             .put("model", CLEANUP_MODEL)
             .put("temperature", 0.1)
-            .put("messages", JSONArray()
-                .put(JSONObject().put("role", "system").put("content", system))
-                .put(JSONObject().put("role", "user").put("content", "[DICTATION]: $raw")))
+            .put(
+                "messages",
+                JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", system))
+                    .put(JSONObject().put("role", "user").put("content", "[DICTATION]: $raw")),
+            )
+        val url = openRouterBaseUrl.trimEnd('/') + "/chat/completions"
         val reply = try {
             Net.postJson(
-                "https://openrouter.ai/api/v1/chat/completions", body,
+                url,
+                body,
                 mapOf("Authorization" to "Bearer ${openRouterKey.trim()}"),
             ).optJSONArray("choices")?.optJSONObject(0)
                 ?.optJSONObject("message")?.optString("content")?.trim()
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            null
+        }
 
         val cleaned = reply?.trim('"', '\'') ?: ""
-        // Safety: if the LLM returned nothing useful, fall back to raw.
         if (cleaned.isBlank() || cleaned.length < raw.length * 0.3) return raw.trim()
         return cleaned
+    }
+
+    fun humanError(provider: DictationProvider, error: Net.HttpError): String = when (error.code) {
+        401, 403 -> "${provider.label} rejected the API key"
+        402 -> "${provider.label} account is out of credits"
+        429 -> "${provider.label} rate limited this request"
+        408 -> "${provider.label} timed out"
+        in 500..599 -> "${provider.label} unavailable (HTTP ${error.code})"
+        else -> "${provider.label} error (HTTP ${error.code})"
     }
 
     private fun normalize(s: String): String =
         s.lowercase().replace(Regex("[^\\w\\s'-]"), " ").split(Regex("\\s+"))
             .filter { it.isNotBlank() }.joinToString(" ")
 
-    /// On short or unintelligible audio the model completes the vocabulary
-    /// prompt instead of transcribing. Same detection as the Mac backend.
     private fun isPromptEcho(text: String, vocabulary: List<String>): Boolean {
         val t = normalize(text)
         if (t.isBlank()) return false
         if ("correct spellings" in t) return true
         val hits = vocabulary.count { normalize(it).isNotBlank() && normalize(it) in t }
         if (hits < 2) return false
-        // Every transcript word appears in the prompt, in prompt order.
         val promptWords = normalize(vocabulary.joinToString(", ")).split(" ").iterator()
         outer@ for (word in t.split(" ")) {
             while (promptWords.hasNext()) {

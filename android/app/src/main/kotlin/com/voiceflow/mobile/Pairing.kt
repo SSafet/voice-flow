@@ -8,10 +8,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArraySet
 
-/// Zero-typing setup. The Mac advertises _voiceflow-sync._tcp on the LAN
-/// and opens a short pairing window from its menu bar ("Pair Phone");
-/// POST /pair during that window returns everything the phone needs —
-/// token, host list (Tailscale first), port. The user never sees any of it.
 class Pairing(private val context: Context, private val keys: Keys) {
     private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
     private val discovered = CopyOnWriteArraySet<String>()
@@ -39,7 +35,7 @@ class Pairing(private val context: Context, private val keys: Keys) {
                 manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
-                        info.host?.hostAddress?.let { discovered.add(it) }
+                        LocalSyncDiscovery.ipv4FromServiceInfo(info).forEach(discovered::add)
                     }
                 })
             }
@@ -47,7 +43,9 @@ class Pairing(private val context: Context, private val keys: Keys) {
         listener = l
         try {
             manager.discoverServices("_voiceflow-sync._tcp.", NsdManager.PROTOCOL_DNS_SD, l)
-        } catch (_: Exception) { listener = null }
+        } catch (_: Exception) {
+            listener = null
+        }
     }
 
     fun stopDiscovery() {
@@ -55,8 +53,6 @@ class Pairing(private val context: Context, private val keys: Keys) {
         listener = null
     }
 
-    /// Hosts worth knocking on: anything Bonjour found, previously paired
-    /// hosts, and the emulator's host-loopback alias.
     private fun candidates(): List<String> {
         val known = savedHosts()
         return (discovered.toList() + known + listOf("10.0.2.2")).distinct()
@@ -67,10 +63,6 @@ class Pairing(private val context: Context, private val keys: Keys) {
         return List(arr.length()) { arr.getString(it) }.filter { it.isNotBlank() }
     }
 
-    /// One pairing attempt across all candidates. Returns a status string:
-    /// "paired:<mac name>" on success, "window-closed" if a Mac answered but
-    /// pairing isn't open, null if no Mac was reachable at all.
-    /// Blocking — background executor only.
     fun tryPair(): String? {
         if (CloudPreferences(context).let { it.chosen && it.transport != SyncTransport.LOCAL }) return null
         var sawMac = false
@@ -80,7 +72,8 @@ class Pairing(private val context: Context, private val keys: Keys) {
                 Net.postJson(
                     "http://$host:$port/pair",
                     JSONObject().put("device", "${Build.MANUFACTURER} ${Build.MODEL}".trim()),
-                    emptyMap(), timeoutMs = 4_000,
+                    emptyMap(),
+                    timeoutMs = 4_000,
                 )
             } catch (e: Net.HttpError) {
                 if (e.code == 403) sawMac = true
@@ -96,7 +89,7 @@ class Pairing(private val context: Context, private val keys: Keys) {
             payload.optJSONArray("hosts")?.let { arr ->
                 for (i in 0 until arr.length()) hosts.add(arr.getString(i))
             }
-            if (host !in hosts) hosts.add(host)   // the address that actually worked
+            if (host !in hosts) hosts.add(host)
             prefs.edit()
                 .putString("sync_hosts", JSONArray(hosts).toString())
                 .putString("sync_port", payload.optInt("port", 8793).toString())

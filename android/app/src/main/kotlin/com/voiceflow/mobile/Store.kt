@@ -10,15 +10,12 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-/// One dictation record. `kind` mirrors the Mac's CaptureDestination raw
-/// values: "pasted" for a normal dictation, "kept" for an idea capture —
-/// "kept" is what the Mac's tickets intake reads as brain-dump material.
 data class DictationEntry(
     val id: String,
-    val time: String,      // HH:mm:ss, same shape the Mac writes
-    val date: String,      // yyyy-MM-dd, phone-local bookkeeping
+    val time: String,
+    val date: String,
     val text: String,
-    val kind: String,      // "pasted" | "kept"
+    val kind: String,
     var synced: Boolean,
 ) {
     fun toJson(): JSONObject = JSONObject()
@@ -48,7 +45,7 @@ data class DictationEntry(
 
 data class ChatMessage(
     val id: String,
-    val role: String,      // "user" | "assistant"
+    val role: String,
     val text: String,
     val ts: Long,
     var synced: Boolean,
@@ -69,29 +66,79 @@ data class ChatMessage(
     }
 }
 
-/// A recording waiting for transcription (store-and-forward: survives the
-/// app dying and the network being gone — audio sits on disk until it works).
-data class QueueItem(
-    val id: String,
-    val file: String,      // absolute path of the .m4a
-    val mode: String,      // "pasted" | "kept" | "assistant"
-    val createdAt: Long,
-) {
-    fun toJson(): JSONObject = JSONObject()
-        .put("id", id).put("file", file).put("mode", mode).put("createdAt", createdAt)
+enum class QueueStatus(val wire: String) {
+    PENDING("pending"),
+    FAILED("failed");
 
     companion object {
-        fun fromJson(o: JSONObject) = QueueItem(
-            o.optString("id"), o.optString("file"),
-            o.optString("mode", "pasted"), o.optLong("createdAt"),
-        )
+        fun parse(raw: String?): QueueStatus =
+            entries.firstOrNull { it.wire == raw } ?: PENDING
     }
 }
 
-/// JSON-file persistence in filesDir, newest-first like the Mac stores.
-/// Activity, bubble and scheduled sync share the same transaction lock.
-class Store(private val context: Context) {
-    companion object { val lock = Any() }
+data class QueueItem(
+    val id: String,
+    val file: String,
+    val mode: String,
+    val createdAt: Long,
+    val status: QueueStatus = QueueStatus.PENDING,
+    val error: String? = null,
+    val updatedAt: Long = createdAt,
+    val durationMs: Long = 0L,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("file", file)
+        .put("mode", mode)
+        .put("createdAt", createdAt)
+        .put("status", status.wire)
+        .put("updatedAt", updatedAt)
+        .put("durationMs", durationMs)
+        .apply { if (!error.isNullOrBlank()) put("error", error) }
+
+    companion object {
+        fun fromJson(o: JSONObject): QueueItem {
+            val createdAt = o.optLong("createdAt")
+            return QueueItem(
+                id = o.optString("id"),
+                file = o.optString("file"),
+                mode = o.optString("mode", "pasted"),
+                createdAt = createdAt,
+                status = QueueStatus.parse(o.optString("status", "pending")),
+                error = o.optString("error", "").takeIf { it.isNotBlank() },
+                updatedAt = o.optLong("updatedAt", createdAt),
+                durationMs = o.optLong("durationMs", 0L),
+            )
+        }
+    }
+}
+
+class QueueClaimer {
+    private val claimed = HashSet<String>()
+
+    fun tryClaim(id: String): Boolean = synchronized(claimed) { claimed.add(id) }
+
+    fun release(id: String) {
+        synchronized(claimed) { claimed.remove(id) }
+    }
+
+    fun isClaimed(id: String): Boolean = synchronized(claimed) { id in claimed }
+}
+
+interface QueueRepository {
+    fun queue(): MutableList<QueueItem>
+    fun dequeue(id: String)
+    fun markFailed(id: String, reason: String)
+    fun markPending(id: String, note: String?)
+    fun resetForRetry(id: String): Boolean
+}
+
+class Store(private val context: Context) : QueueRepository {
+    companion object {
+        val lock = Any()
+        val claims = QueueClaimer()
+    }
+
     private val dictationsFile get() = File(context.filesDir, "dictations.json")
     private val chatFile get() = File(context.filesDir, "chat.json")
     private val queueFile get() = File(context.filesDir, "queue.json")
@@ -104,12 +151,15 @@ class Store(private val context: Context) {
     private fun writeArray(f: File, arr: JSONArray) {
         val atomic = AtomicFile(f)
         val out = atomic.startWrite()
-        try { out.write(arr.toString().toByteArray(Charsets.UTF_8)); atomic.finishWrite(out) }
-        catch (error: Throwable) { atomic.failWrite(out); throw error }
+        try {
+            out.write(arr.toString().toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(out)
+        } catch (error: Throwable) {
+            atomic.failWrite(out)
+            throw error
+        }
     }
 
-    /** Strict one-time cloud import, including all retained rows before UI
-     * caps. Original bytes stay backed up; generated IDs commit before queueing. */
     private fun legacyForCloud(file: File): JSONArray = synchronized(lock) {
         if (!file.exists()) return@synchronized JSONArray()
         val bytes = file.readBytes()
@@ -117,29 +167,40 @@ class Store(private val context: Context) {
         val backup = File(context.filesDir, "cloud-import-backup/${file.name}")
         if (!backup.exists()) {
             backup.parentFile!!.mkdirs()
-            val atomic = AtomicFile(backup); val out = atomic.startWrite()
-            try { out.write(bytes); atomic.finishWrite(out) } catch (error: Throwable) { atomic.failWrite(out); throw error }
+            val atomic = AtomicFile(backup)
+            val out = atomic.startWrite()
+            try {
+                out.write(bytes)
+                atomic.finishWrite(out)
+            } catch (error: Throwable) {
+                atomic.failWrite(out)
+                throw error
+            }
         }
         val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         var changed = false
         for (index in 0 until array.length()) {
             val row = array.getJSONObject(index)
             if (!row.has("id") || row.optString("id").isBlank()) {
-                row.put("id", CloudDatabase.get(context).importedId("${file.name}:$hash:$index")); changed = true
+                row.put("id", CloudDatabase.get(context).importedId("${file.name}:$hash:$index"))
+                changed = true
             }
             CloudWire.id(row.getString("id"))
         }
         if (changed) writeArray(file, array)
         array
     }
+
     fun legacyDictationsForCloud(): List<DictationEntry> = synchronized(lock) {
-        val values = legacyForCloud(dictationsFile); List(values.length()) { DictationEntry.fromJson(values.getJSONObject(it)) }
-    }
-    fun legacyChatForCloud(): List<ChatMessage> = synchronized(lock) {
-        val values = legacyForCloud(chatFile); List(values.length()) { ChatMessage.fromJson(values.getJSONObject(it)) }
+        val values = legacyForCloud(dictationsFile)
+        List(values.length()) { DictationEntry.fromJson(values.getJSONObject(it)) }
     }
 
-    // ── dictations ──
+    fun legacyChatForCloud(): List<ChatMessage> = synchronized(lock) {
+        val values = legacyForCloud(chatFile)
+        List(values.length()) { ChatMessage.fromJson(values.getJSONObject(it)) }
+    }
+
     fun dictations(): MutableList<DictationEntry> = synchronized(lock) {
         val arr = readArray(dictationsFile)
         val local = MutableList(arr.length()) { DictationEntry.fromJson(arr.getJSONObject(it)) }
@@ -149,16 +210,29 @@ class Store(private val context: Context) {
         val state = cloud.engine.state(partition)
         val rows = state.records.values.filter { it.collection == CloudCollection.DICTATIONS }.mapNotNull { row ->
             val payload = row.payload as? CloudPayload.Dictation ?: return@mapNotNull null
-            val date = runCatching { java.time.OffsetDateTime.parse(payload.modifiedAt ?: payload.createdAt).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime() }.getOrNull()
+            val date = runCatching {
+                java.time.OffsetDateTime.parse(payload.modifiedAt ?: payload.createdAt)
+                    .atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime()
+            }.getOrNull()
             val legacy = payload.legacyTimestamp?.split("T")
-            DictationEntry(row.recordId, date?.toLocalTime()?.withNano(0)?.toString() ?: legacy?.getOrNull(1) ?: "",
-                date?.toLocalDate()?.toString() ?: legacy?.firstOrNull() ?: "", payload.text, payload.destination, row.pending.isEmpty() && row.conflicts.isEmpty())
+            DictationEntry(
+                row.recordId,
+                date?.toLocalTime()?.withNano(0)?.toString() ?: legacy?.getOrNull(1) ?: "",
+                date?.toLocalDate()?.toString() ?: legacy?.firstOrNull() ?: "",
+                payload.text,
+                payload.destination,
+                row.pending.isEmpty() && row.conflicts.isEmpty(),
+            )
         }.associateBy { it.id }.toMutableMap()
         state.reviewCopies.filter { !it.corrected && it.collection == CloudCollection.DICTATIONS }.forEach { review ->
             val value = JSONObject(review.portableJSON)
             rows[review.recordId] = DictationEntry(review.recordId, "", "", value.optString("text"), value.optString("destination", "pasted"), false)
         }
-        if (!state.imported) local.filter { cloud.engine.sourceOwner(CloudCollection.DICTATIONS, it.id).let { owner -> owner == null || owner == partition } }.forEach { rows[it.id] = it }
+        if (!state.imported) {
+            local.filter {
+                cloud.engine.sourceOwner(CloudCollection.DICTATIONS, it.id).let { owner -> owner == null || owner == partition }
+            }.forEach { rows[it.id] = it }
+        }
         rows.values.sortedWith(compareByDescending<DictationEntry> { it.date }.thenByDescending { it.time }).take(500).toMutableList()
     }
 
@@ -171,15 +245,12 @@ class Store(private val context: Context) {
     fun addDictation(entry: DictationEntry) = synchronized(lock) {
         CloudSync(context).let { it.capture(listOf(it.dictation(entry))) }
         val list = dictations()
-        list.removeAll { it.id == entry.id }; list.add(0, entry)
+        list.removeAll { it.id == entry.id }
+        list.add(0, entry)
         saveDictations(list)
         if (!entry.synced) SyncJob.request(context)
     }
 
-    /// Continue-append (ticket #36): the new transcript joins the existing
-    /// entry with a paragraph break; time/date refresh to now and the entry
-    /// moves to the top, marked unsynced so the next sync UPDATES the Mac's
-    /// copy (matched by id). Returns false when the entry is gone.
     fun appendToDictation(id: String, text: String): Boolean = synchronized(lock) {
         val list = dictations()
         val idx = list.indexOfFirst { it.id == id }
@@ -199,15 +270,15 @@ class Store(private val context: Context) {
         return@synchronized true
     }
 
-    // ── assistant chat ──
     fun chat(): MutableList<ChatMessage> = synchronized(lock) {
         val arr = readArray(chatFile)
         val local = MutableList(arr.length()) { ChatMessage.fromJson(arr.getJSONObject(it)) }
-        val cloud = CloudSync(context); val partition = cloud.preferences.partition
+        val cloud = CloudSync(context)
+        val partition = cloud.preferences.partition
         if (cloud.preferences.transport != SyncTransport.CLOUD || partition == null) return@synchronized local
-        // Synced remote branches are read in Cloud threads. They never become
-        // this installation's live assistant context implicitly.
-        local.filter { cloud.engine.sourceOwner(CloudCollection.MESSAGES, it.id).let { owner -> owner == null || owner == partition } }.toMutableList()
+        local.filter {
+            cloud.engine.sourceOwner(CloudCollection.MESSAGES, it.id).let { owner -> owner == null || owner == partition }
+        }.toMutableList()
     }
 
     fun saveChat(list: List<ChatMessage>) = synchronized(lock) {
@@ -228,10 +299,9 @@ class Store(private val context: Context) {
         dictations().count { !it.synced } + chat().count { !it.synced }
     }
 
-    // ── pending-audio queue ──
-    fun queue(): MutableList<QueueItem> = synchronized(lock) {
+    override fun queue(): MutableList<QueueItem> = synchronized(lock) {
         val arr = readArray(queueFile)
-        return@synchronized MutableList(arr.length()) { QueueItem.fromJson(arr.getJSONObject(it)) }
+        MutableList(arr.length()) { QueueItem.fromJson(arr.getJSONObject(it)) }
     }
 
     fun saveQueue(list: List<QueueItem>) = synchronized(lock) {
@@ -242,13 +312,41 @@ class Store(private val context: Context) {
 
     fun enqueue(item: QueueItem) = synchronized(lock) {
         val list = queue()
+        list.removeAll { it.id == item.id }
         list.add(item)
         saveQueue(list)
     }
 
-    fun dequeue(id: String) = synchronized(lock) {
+    override fun dequeue(id: String) = synchronized(lock) {
         val list = queue()
         list.firstOrNull { it.id == id }?.let { File(it.file).delete() }
         saveQueue(list.filterNot { it.id == id })
+    }
+
+    override fun markFailed(id: String, reason: String) = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        val updated = queue().map { item ->
+            if (item.id == id) item.copy(status = QueueStatus.FAILED, error = reason, updatedAt = now) else item
+        }
+        saveQueue(updated)
+    }
+
+    override fun markPending(id: String, note: String?) = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        val updated = queue().map { item ->
+            if (item.id == id) item.copy(status = QueueStatus.PENDING, error = note, updatedAt = now) else item
+        }
+        saveQueue(updated)
+    }
+
+    override fun resetForRetry(id: String): Boolean = synchronized(lock) {
+        val list = queue()
+        val exists = list.any { it.id == id }
+        if (!exists) return@synchronized false
+        val now = System.currentTimeMillis()
+        saveQueue(list.map { item ->
+            if (item.id == id) item.copy(status = QueueStatus.PENDING, error = null, updatedAt = now) else item
+        })
+        true
     }
 }

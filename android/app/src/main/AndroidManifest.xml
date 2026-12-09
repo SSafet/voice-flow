@@ -54,6 +54,14 @@
             android:excludeFromRecents="true"
             android:noHistory="true" />
 
+        <activity
+            android:name=".CopyTextActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
+
         <!-- Invisible alias that jumps straight into quick capture. It holds
              the ASSIST role so the side-key LONG press starts dictation
              directly (Settings > Apps > Choose default apps > Digital

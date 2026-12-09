@@ -3,16 +3,21 @@ package com.voiceflow.mobile
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
-/// Shared HTTP plumbing for the three backends (OpenAI STT, OpenRouter
-/// chat, Mac sync). Blocking; always called from the background executor.
 object Net {
     class HttpError(val code: Int, message: String) : Exception(message)
 
-    fun postJson(url: String, body: JSONObject, headers: Map<String, String>, timeoutMs: Int = 90_000, connectTimeoutMs: Int = 15_000): JSONObject {
+    fun postJson(
+        url: String,
+        body: JSONObject,
+        headers: Map<String, String>,
+        timeoutMs: Int = 90_000,
+        connectTimeoutMs: Int = 15_000,
+    ): JSONObject {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.connectTimeout = connectTimeoutMs
@@ -22,13 +27,46 @@ object Net {
         conn.setRequestProperty("Content-Type", "application/json")
         headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
         try {
-            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             return readResponse(conn)
-        } finally { conn.disconnect() }
+        } finally {
+            conn.disconnect()
+        }
     }
 
-    /// multipart/form-data upload, same layout as the Mac backend's
-    /// _build_multipart_body in voice_flow/openai_transcriber.py.
+    fun postJsonForAudioStream(
+        url: String,
+        body: JSONObject,
+        headers: Map<String, String>,
+        timeoutMs: Int = 30_000,
+        connectTimeoutMs: Int = 15_000,
+        onConnection: (HttpURLConnection) -> Unit = {},
+        onStream: (InputStream) -> Unit,
+    ) {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        onConnection(conn)
+        conn.requestMethod = "POST"
+        conn.connectTimeout = connectTimeoutMs
+        conn.instanceFollowRedirects = false
+        conn.readTimeout = timeoutMs
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val contentType = conn.contentType ?: ""
+            if (code !in 200..299 || !contentType.lowercase().startsWith("audio/")) {
+                val errBody = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText() ?: ""
+                throw HttpError(if (code in 200..299) 502 else code, formatErrorMessage(code, errBody))
+            }
+            conn.inputStream.use(onStream)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun postMultipart(
         url: String,
         fields: Map<String, String>,
@@ -39,7 +77,7 @@ object Net {
     ): JSONObject {
         val boundary = "voiceflow-${UUID.randomUUID().toString().replace("-", "")}"
         val out = ByteArrayOutputStream()
-        fun line(s: String) = out.write((s + "\r\n").toByteArray())
+        fun line(s: String) = out.write((s + "\r\n").toByteArray(Charsets.UTF_8))
         fields.forEach { (name, value) ->
             line("--$boundary")
             line("Content-Disposition: form-data; name=\"$name\"")
@@ -57,12 +95,17 @@ object Net {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.connectTimeout = 15_000
+        conn.instanceFollowRedirects = false
         conn.readTimeout = 90_000
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-        conn.outputStream.use { it.write(out.toByteArray()) }
-        return readResponse(conn)
+        try {
+            conn.outputStream.use { it.write(out.toByteArray()) }
+            return readResponse(conn)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun readResponse(conn: HttpURLConnection): JSONObject {
@@ -70,11 +113,21 @@ object Net {
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText() ?: ""
         if (code !in 200..299) {
-            val message = try {
-                JSONObject(body).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() } ?: body
-            } catch (_: Exception) { body }
-            throw HttpError(code, "HTTP $code: ${message.take(300)}")
+            throw HttpError(code, formatErrorMessage(code, body))
         }
-        return try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        return try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun formatErrorMessage(code: Int, body: String): String {
+        val message = try {
+            JSONObject(body).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() } ?: body
+        } catch (_: Exception) {
+            body
+        }
+        return "HTTP $code: ${message.take(300)}"
     }
 }

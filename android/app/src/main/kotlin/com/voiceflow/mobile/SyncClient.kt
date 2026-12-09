@@ -4,11 +4,55 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-/// Talks to the Mac's sync server (swift/Sync.swift, port 8793, bearer
-/// token) over the local network. Pushes unsynced dictations + chat, pulls the
-/// Mac's recent dictation history plus settings parity (custom_vocabulary,
-/// agent_model). The Mac stays the source of truth; the phone only ever
-/// re-sends what the Mac hasn't acknowledged.
+object SyncSettingsApplicator {
+    fun apply(
+        response: JSONObject,
+        readKey: (String) -> String?,
+        saveKey: (String, String) -> Unit,
+        putString: (String, String) -> Unit,
+        putBoolean: (String, Boolean) -> Unit,
+    ) {
+        response.optJSONObject("keys")?.let { served ->
+            val servedOpenAi = served.optString("openai").trim()
+            if (servedOpenAi.isNotBlank() && readKey(Keys.OPENAI) != servedOpenAi) {
+                saveKey(Keys.OPENAI, servedOpenAi)
+            }
+            val servedAgent = served.optString("agent").trim()
+            if (servedAgent.isNotBlank() && readKey(Keys.AGENT) != servedAgent) {
+                saveKey(Keys.AGENT, servedAgent)
+            }
+        }
+
+        response.optJSONArray("vocabulary")?.let {
+            putString("vocabulary", it.toString())
+        }
+        response.optString("agent_model").trim().takeIf { it.isNotBlank() }?.let {
+            putString("agent_model", it)
+        }
+        if (response.has("cleanup_enabled")) {
+            putBoolean("cleanup_enabled", response.optBoolean("cleanup_enabled", true))
+        }
+        val rawProvider = response.optString("dictation_provider").trim()
+        if (rawProvider.isNotBlank()) {
+            val resolved = DictationProvider.parse(rawProvider)
+            putString("dictation_provider", resolved.wire)
+            val rawModel = response.optString("dictation_model").trim()
+            if (rawModel.isNotBlank()) {
+                putString("dictation_model", Transcriber.sanitizeModel(resolved, rawModel))
+            }
+        }
+        if (response.has("dictation_drop_fillers")) {
+            putBoolean("dictation_drop_fillers", response.optBoolean("dictation_drop_fillers", true))
+        }
+        response.optString("gemini_speech_model").trim().takeIf { it.isNotBlank() }?.let {
+            putString("gemini_speech_model", it)
+        }
+        response.optString("gemini_speech_voice").trim().takeIf { it.isNotBlank() }?.let {
+            putString("gemini_speech_voice", it)
+        }
+    }
+}
+
 class SyncClient(private val context: Context, private val store: Store, private val keys: Keys) {
     private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
 
@@ -22,13 +66,18 @@ class SyncClient(private val context: Context, private val store: Store, private
             SyncTransport.OFF -> false
         }
 
-    fun hasPendingDelivery(): Boolean = if (CloudPreferences(context).transport == SyncTransport.CLOUD) CloudSync(context).hasDelivery() else store.pendingSyncCount() > 0
+    fun hasPendingDelivery(): Boolean =
+        if (CloudPreferences(context).transport == SyncTransport.CLOUD) CloudSync(context).hasDelivery()
+        else store.pendingSyncCount() > 0
+
     fun retryable(): Boolean = configured() && (lastError != null || hasPendingDelivery())
 
-    fun macName(): String = if (CloudPreferences(context).transport == SyncTransport.CLOUD) "Atika" else prefs.getString("mac_name", "Mac") ?: "Mac"
+    fun macName(): String =
+        if (CloudPreferences(context).transport == SyncTransport.CLOUD) "Atika"
+        else prefs.getString("mac_name", "Mac") ?: "Mac"
 
     private fun hosts(): List<String> {
-        val arr = try { org.json.JSONArray(prefs.getString("sync_hosts", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+        val arr = try { JSONArray(prefs.getString("sync_hosts", "[]")) } catch (_: Exception) { JSONArray() }
         return List(arr.length()) { arr.getString(it) }.filter { it.isNotBlank() }
     }
 
@@ -40,11 +89,12 @@ class SyncClient(private val context: Context, private val store: Store, private
     fun agentModel(): String =
         prefs.getString("agent_model", null)?.takeIf { it.isNotBlank() } ?: Assistant.DEFAULT_MODEL
 
-    /// One sync round trip. Returns a human status line; null on "nothing to do
-    /// and not configured". Blocking — background executor only.
     fun sync(trigger: String = "activity"): String? = synchronized(syncLock) {
         when (CloudPreferences(context).transport) {
-            SyncTransport.OFF -> { lastError = null; return@synchronized "Local only" }
+            SyncTransport.OFF -> {
+                lastError = null
+                return@synchronized "Local only"
+            }
             SyncTransport.CLOUD -> {
                 val cloud = CloudSync(context)
                 val status = cloud.sync(trigger)
@@ -56,23 +106,32 @@ class SyncClient(private val context: Context, private val store: Store, private
         val started = System.currentTimeMillis()
         prefs.edit().putLong("sync_last_attempt", started).putString("sync_last_trigger", trigger).apply()
         android.util.Log.i("VoiceFlowSync", "start trigger=$trigger pending=${store.pendingSyncCount()}")
-        try { syncOnce() }
-        catch (e: Exception) { lastError = "Sync could not finish; changes remain on this phone"; throw e }
-        finally {
+        try {
+            syncOnce()
+        } catch (e: Exception) {
+            lastError = "Sync could not finish; changes remain on this phone"
+            throw e
+        } finally {
             val pending = store.pendingSyncCount()
             prefs.edit().putString("sync_last_error", lastError).putInt("sync_pending", pending).apply()
-            android.util.Log.i("VoiceFlowSync", "finish trigger=$trigger success=${lastError == null} pending=$pending elapsedMs=${System.currentTimeMillis() - started}")
+            android.util.Log.i(
+                "VoiceFlowSync",
+                "finish trigger=$trigger success=${lastError == null} pending=$pending elapsedMs=${System.currentTimeMillis() - started}",
+            )
         }
     }
 
     private fun syncOnce(): String? {
-        if (!configured()) { lastError = "Pair this phone with VoiceFlow on the Mac"; return null }
+        if (!configured()) {
+            lastError = "Pair this phone with VoiceFlow on the Mac"
+            return null
+        }
         val port = prefs.getString("sync_port", "8793")!!.trim().ifBlank { "8793" }
         val token = keys.load(Keys.SYNC_TOKEN) ?: return null
 
         val dictations = store.dictations()
         val chat = store.chat()
-        val outDictations = dictations.filter { !it.synced }.asReversed()  // oldest first
+        val outDictations = dictations.filter { !it.synced }.asReversed()
         val outChat = chat.filter { !it.synced }
 
         val body = JSONObject()
@@ -80,11 +139,9 @@ class SyncClient(private val context: Context, private val store: Store, private
             .put("dictations", JSONArray().also { arr -> outDictations.forEach { arr.put(it.toJson()) } })
             .put("chat", JSONArray().also { arr -> outChat.forEach { arr.put(it.toJson()) } })
 
-        // Rediscovery repairs DHCP changes. A fresh HMAC challenge proves the
-        // candidate knows our pairing secret before it receives that secret or history.
         val discovered = runCatching { LocalSyncDiscovery.hosts(context) }.getOrDefault(emptyList())
         val candidates = (discovered + hosts()).distinct().take(8).toMutableList()
-        lastError = "Mac unavailable — check Wi-Fi, VoiceFlow, and the Mac firewall"
+        lastError = "Mac unavailable; check Wi-Fi, VoiceFlow, and the Mac firewall"
 
         var payload: JSONObject? = null
         var candidateIndex = 0
@@ -103,47 +160,34 @@ class SyncClient(private val context: Context, private val store: Store, private
                 Net.postJson("http://$host:$port/sync", body, mapOf("Authorization" to "Bearer $token"), 20_000, 2_000)
                     .also {
                         check(it.optBoolean("ok") && it.optJSONArray("dictations") != null) { "Invalid sync response" }
-                        prefs.edit().putString("sync_hosts", JSONArray(listOf(host) + hosts().filter { it != host }).toString()).apply()
+                        prefs.edit().putString("sync_hosts", JSONArray(listOf(host) + hosts().filter { h -> h != host }).toString()).apply()
                     }
-            } catch (e: Net.HttpError) {
-                // A stale address may now belong to another device; it must
-                // never revoke this phone's pairing or acknowledge its uploads.
+            } catch (_: Net.HttpError) {
                 continue
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 continue
             }
             break
         }
-        val response = payload ?: return null   // Mac unreachable — offline is a delay, not a failure
+        val response = payload ?: return null
         lastError = null
 
         return synchronized(Store.lock) {
-            // Reload after the network request so a concurrent capture/append survives.
-            val dictations = store.dictations()
-            val chat = store.chat()
-            val pulled = SyncMerge.apply(dictations, chat, outDictations, outChat, response)
-            store.saveDictations(dictations)
-            store.saveChat(chat)
+            val freshDictations = store.dictations()
+            val freshChat = store.chat()
+            val pulled = SyncMerge.apply(freshDictations, freshChat, outDictations, outChat, response)
+            store.saveDictations(freshDictations)
+            store.saveChat(freshChat)
 
-            // Adopt the Mac's API keys for any slot still empty on the phone.
-            response.optJSONObject("keys")?.let { served ->
-                if (keys.load(Keys.OPENAI).isNullOrBlank() && served.optString("openai").isNotBlank())
-                    keys.save(Keys.OPENAI, served.optString("openai"))
-                if (keys.load(Keys.AGENT).isNullOrBlank() && served.optString("agent").isNotBlank())
-                    keys.save(Keys.AGENT, served.optString("agent"))
-            }
-
-            response.optJSONArray("vocabulary")?.let {
-                prefs.edit().putString("vocabulary", it.toString()).apply()
-            }
-            response.optString("agent_model").takeIf { it.isNotBlank() }?.let {
-                prefs.edit().putString("agent_model", it).apply()
-            }
-            if (response.has("cleanup_enabled")) {
-                prefs.edit().putBoolean("cleanup_enabled", response.optBoolean("cleanup_enabled", true)).apply()
-            }
-
-            prefs.edit().putLong("sync_last_success", System.currentTimeMillis()).apply()
+            val edit = prefs.edit()
+            SyncSettingsApplicator.apply(
+                response = response,
+                readKey = keys::load,
+                saveKey = keys::save,
+                putString = { k, v -> edit.putString(k, v) },
+                putBoolean = { k, v -> edit.putBoolean(k, v) },
+            )
+            edit.putLong("sync_last_success", System.currentTimeMillis()).apply()
             "synced ↑${outDictations.size + outChat.size} ↓$pulled"
         }
     }

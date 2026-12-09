@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.VoiceFlow" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#141414</item>
-        <item name="android:colorAccent">#E8A33D</item>
-        <item name="android:statusBarColor">#141414</item>
-        <item name="android:navigationBarColor">#141414</item>
-        <item name="android:textColorPrimary">#ECECEC</item>
-        <item name="android:textColorSecondary">#9A9A9A</item>
+        <item name="android:windowBackground">#0D0E11</item>
+        <item name="android:colorAccent">#F0A83C</item>
+        <item name="android:statusBarColor">#0D0E11</item>
+        <item name="android:navigationBarColor">#0D0E11</item>
+        <item name="android:textColorPrimary">#F2F2F4</item>
+        <item name="android:textColorSecondary">#8E929E</item>
     </style>
 </resources>
