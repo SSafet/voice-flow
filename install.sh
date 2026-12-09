@@ -198,7 +198,9 @@ if pgrep -x voice-flow >/dev/null 2>&1; then
     if [ "$RELAUNCH" = true ]; then
         pkill -x voice-flow 2>/dev/null || true
         sleep 1
-        open "$APP_DEST"
+        # `open` passes this shell's environment to the app; start it clean, as the
+        # Dock would, so a calling agent session's variables cannot get it killed.
+        env -i HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" PATH=/usr/bin:/bin:/usr/sbin:/sbin open "$APP_DEST"
         echo "  ↻ Relaunched Voice Flow on the new build"
     else
         echo "  ⚠ Voice Flow is still running the previous build. Quit and reopen it before"
