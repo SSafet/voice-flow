@@ -728,6 +728,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.syncWorkflowWatcher()
             self?.nextQueue?.applySettings()
             self?.chatPanel?.setControlAllowed(UserSettings.shared.assistantComputerUse)
+            self?.ttsController?.warm()
+        }
+        settingsWindow.onPreviewVoice = { [weak self] sample in
+            let settings = UserSettings.shared
+            self?.speakTextThroughPlayer(
+                sample, source: .text(title: "Voice preview"),
+                request: TTSRequest(text: sample, voice: settings.speechProvider.chosenVoice,
+                                    speed: settings.ttsSpeed, instructions: settings.ttsInstructions),
+                showSettingsOnMissingKey: false)
         }
         settingsWindow.onHotkeyChanged = { [weak self] spec in
             self?.hotkeyManager.updateSpec(spec)

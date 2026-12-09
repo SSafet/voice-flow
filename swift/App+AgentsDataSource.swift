@@ -316,7 +316,7 @@ extension AppDelegate: AgentsDataSource {
                 instructions: instructions,
                 editableInstructions: spec.instructionsSource != .none,
                 instructionsNote: usesTTSInstructions
-                    ? "Delivery instructions sent with every spoken request (the `tts_instructions` setting). Voice and speed live in Settings → Speech."
+                    ? "Delivery instructions sent with every spoken request (the `tts_instructions` setting). Provider, voice and speed live in Settings → Voice."
                     : nil,
                 instructionsContract: spec.instructionsContract,
                 usesDefaults: config.usesDefaultModel && config.usesDefaultEffort

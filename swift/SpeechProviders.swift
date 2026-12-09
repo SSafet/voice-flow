@@ -147,7 +147,7 @@ enum SpeechProvider: String, CaseIterable {
         switch self {
         case .openai:
             return [SpeechModel(id: "gpt-realtime-2.1-mini", label: "Realtime 2.1 mini", streams: true,
-                                dollarsPerMinute: nil)]
+                                dollarsPerMinute: 0.024)]
         case .gemini:
             return [
                 SpeechModel(id: "gemini-3.8-flash-tts", label: "3.8 Flash TTS", streams: true,

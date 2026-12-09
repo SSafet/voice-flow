@@ -14,6 +14,7 @@ final class SettingsStore: ObservableObject {
     var onSnapshotHotkeyChanged: ((HotkeySpec) -> Void)?
     var onAnnotateHotkeyChanged: ((HotkeySpec) -> Void)?
     var onSettingsChanged: (() -> Void)?
+    var onPreviewVoice: ((String) -> Void)?
 
     @Published var provider: DictationProvider { didSet { commit() } }
     @Published var micDeviceUID: String { didSet { commit() } }
@@ -24,6 +25,10 @@ final class SettingsStore: ObservableObject {
     @Published var doubleTapMs: Double { didSet { commit() } }
     @Published var ttsVoice: String { didSet { commit() } }
     @Published var ttsSpeed: Double { didSet { commit() } }
+    @Published var speechProvider: SpeechProvider { didSet { commit() } }
+    @Published var geminiSpeechModel: String { didSet { commit() } }
+    @Published var geminiSpeechVoice: String { didSet { commit() } }
+    @Published var ttsInstructions: String { didSet { commitStyle() } }
     @Published var agentModel: String { didSet { commit() } }
     @Published var agentReasoningEffort: String { didSet { commit() } }
     @Published var openCodeAutoUpdate: Bool { didSet { commit() } }
@@ -54,6 +59,9 @@ final class SettingsStore: ObservableObject {
     @Published var agentKeyDraft = ""
     @Published var openAIKeyMessage: String?
     @Published var agentKeyMessage: String?
+    @Published var savedKeys: Set<APIKeyAccount>
+    @Published var keyDrafts: [APIKeyAccount: String] = [:]
+    @Published var keyMessages: [APIKeyAccount: String] = [:]
 
     // Hotkeys (display state; commits happen via setHotkey)
     @Published var hotkey: HotkeySpec
@@ -76,6 +84,10 @@ final class SettingsStore: ObservableObject {
         doubleTapMs = Double(s.doubleTapMs)
         ttsVoice = s.ttsVoice
         ttsSpeed = s.ttsSpeed
+        speechProvider = s.speechProvider
+        geminiSpeechModel = s.geminiSpeechModel
+        geminiSpeechVoice = s.geminiSpeechVoice
+        ttsInstructions = s.ttsInstructions
         agentModel = s.agentModel
         agentReasoningEffort = s.agentReasoningEffort
         openCodeAutoUpdate = s.openCodeAutoUpdate
@@ -100,6 +112,7 @@ final class SettingsStore: ObservableObject {
         watcherCameraId = s.watcherCameraId
         hasOpenAIKey = KeychainStore.shared.hasOpenAIAPIKey
         hasAgentKey = KeychainStore.shared.hasAgentAPIKey
+        savedKeys = Set(APIKeyAccount.allCases.filter(KeychainStore.shared.has))
         hotkey = s.hotkey
         handsFreeHotkey = s.handsFreeHotkey
         ttsHotkey = s.ttsHotkey
@@ -136,7 +149,37 @@ final class SettingsStore: ObservableObject {
         let settings = UserSettings.shared
         ttsVoice = settings.ttsVoice
         ttsSpeed = settings.ttsSpeed
+        speechProvider = settings.speechProvider
+        geminiSpeechModel = settings.geminiSpeechModel
+        geminiSpeechVoice = settings.geminiSpeechVoice
+        ttsInstructions = settings.ttsInstructions
+        savedKeys = Set(APIKeyAccount.allCases.filter(KeychainStore.shared.has))
         loaded = true
+    }
+
+    var speechVoice: String {
+        get { speechProvider == .gemini ? geminiSpeechVoice : ttsVoice }
+        set { if speechProvider == .gemini { geminiSpeechVoice = newValue } else { ttsVoice = newValue } }
+    }
+
+    func previewVoice() {
+        let languages = UserSettings.shared.dictationLanguages
+        let first = (languages.isEmpty ? SpokenLanguages.codes(Locale.preferredLanguages) : languages).first
+        onPreviewVoice?(Self.previewSentence(language: first))
+    }
+
+    static func previewSentence(language: String?) -> String {
+        language == "bg"
+            ? "Здравей! Така звучи гласът, който избра за четене на глас."
+            : "Hi! This is how the voice you picked sounds when it reads aloud."
+    }
+
+    private func commitStyle() {
+        guard loaded else { return }
+        let trimmed = ttsInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserSettings.shared.ttsInstructions = trimmed.isEmpty ? DefaultTTSInstructions : trimmed
+        UserSettings.shared.save()
+        onSettingsChanged?()
     }
 
     private func commit() {
@@ -154,6 +197,9 @@ final class SettingsStore: ObservableObject {
         s.doubleTapMs = Int(doubleTapMs)
         s.ttsVoice = ttsVoice
         s.ttsSpeed = ttsSpeed
+        s.speechProvider = speechProvider
+        s.geminiSpeechModel = SpeechProvider.gemini.model(geminiSpeechModel).id
+        s.geminiSpeechVoice = SpeechProvider.gemini.voice(geminiSpeechVoice)
         let model = agentModel.trimmingCharacters(in: .whitespacesAndNewlines)
         s.agentModel = model.isEmpty ? DefaultAgentModel : model
         s.agentReasoningEffort =
@@ -214,6 +260,30 @@ final class SettingsStore: ObservableObject {
     }
 
     // ── Keychain actions ──
+
+    func saveKey(_ account: APIKeyAccount) {
+        let key = (keyDrafts[account] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        if KeychainStore.shared.save(key, for: account) {
+            keyDrafts[account] = nil
+            savedKeys.insert(account)
+            keyMessages[account] = nil
+            onSettingsChanged?()
+        } else {
+            Desktop.beep()
+            keyMessages[account] = "Couldn't save the key to your Keychain. Please try again."
+        }
+    }
+
+    func removeKey(_ account: APIKeyAccount) {
+        if KeychainStore.shared.remove(account) {
+            savedKeys.remove(account)
+            keyMessages[account] = nil
+        } else {
+            Desktop.beep()
+            keyMessages[account] = "Couldn't remove the saved key."
+        }
+    }
 
     func saveOpenAIKey() {
         let key = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -322,6 +392,7 @@ private struct APIKeyRow: View {
     let message: String?
     let onSave: () -> Void
     let onRemove: () -> Void
+    var subtitle: String? = nil
 
     var body: some View {
         if hasKey {
@@ -331,7 +402,8 @@ private struct APIKeyRow: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.seal.fill")
                         .foregroundStyle(.green)
-                    SettingRowLabel(title: label, subtitle: "Saved securely in your Mac's Keychain")
+                    SettingRowLabel(title: label, subtitle: ["Saved securely in your Mac's Keychain", subtitle]
+                        .compactMap { $0 }.joined(separator: ". "))
                 }
             }
         } else {
@@ -345,7 +417,7 @@ private struct APIKeyRow: View {
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             } label: {
-                SettingRowLabel(title: label)
+                SettingRowLabel(title: label, subtitle: subtitle)
             }
         }
         if let message {
@@ -353,6 +425,20 @@ private struct APIKeyRow: View {
                 .font(.caption)
                 .foregroundStyle(.orange)
         }
+    }
+}
+
+extension APIKeyRow {
+    init(account: APIKeyAccount, store: SettingsStore, subtitle: String? = nil) {
+        self.init(
+            label: "\(account.service) API key",
+            placeholder: account.placeholder,
+            hasKey: store.savedKeys.contains(account),
+            draft: Binding(get: { store.keyDrafts[account] ?? "" }, set: { store.keyDrafts[account] = $0 }),
+            message: store.keyMessages[account],
+            onSave: { store.saveKey(account) },
+            onRemove: { store.removeKey(account) },
+            subtitle: subtitle)
     }
 }
 
@@ -502,24 +588,43 @@ private struct DictationSettingsView: View {
 private struct VoiceSettingsView: View {
     @ObservedObject var store: SettingsStore
 
+    private var provider: SpeechProvider { store.speechProvider }
+    private var hasKey: Bool { store.savedKeys.contains(provider.keyAccount) }
+
     var body: some View {
         Form {
             Section {
-                Picker(selection: $store.ttsVoice) {
-                    ForEach(SpeechProvider.openai.voices.map(\.id), id: \.self) { voice in
-                        Text(voice.capitalized).tag(voice)
-                    }
+                Picker(selection: $store.speechProvider) {
+                    ForEach(SpeechProvider.allCases, id: \.self) { Text($0.label).tag($0) }
                 } label: {
-                    SettingRowLabel(title: "Voice")
+                    SettingRowLabel(title: "Read aloud with")
                 }
                 .pickerStyle(.menu)
 
+                APIKeyRow(account: provider.keyAccount, store: store,
+                          subtitle: "Also used for \(provider.label) dictation")
+
+                modelRow
+
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Picker("Voice", selection: Binding(get: { store.speechVoice },
+                                                           set: { store.speechVoice = $0 })) {
+                            ForEach(provider.voices) { Text($0.label).tag($0.id) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 200)
+                        Button("Preview") { store.previewVoice() }
+                            .disabled(!hasKey)
+                    }
+                } label: {
+                    SettingRowLabel(title: "Voice", subtitle: hasKey ? nil : "Add the key above to preview")
+                }
+
                 LabeledContent {
                     HStack(spacing: 10) {
-                        // Same range the engine clamps to (TTSRequest.normalized)
-                        // and the pill's speed chip can reach — a narrower
-                        // slider would silently rewrite a pill-set value.
-                        Slider(value: $store.ttsSpeed, in: 0.25...4.0, step: 0.05)
+                        Slider(value: $store.ttsSpeed, in: TTSRequest.speedRange, step: 0.05)
                             .frame(width: 180)
                         Text(String(format: "%.2f×", store.ttsSpeed))
                             .font(.caption.monospacedDigit())
@@ -527,15 +632,61 @@ private struct VoiceSettingsView: View {
                             .frame(width: 52, alignment: .trailing)
                     }
                 } label: {
-                    SettingRowLabel(title: "Speaking speed")
+                    SettingRowLabel(title: "Speaking speed", subtitle: "Applied on this Mac, so it costs nothing extra")
                 }
             } header: {
                 Text("Read aloud")
             } footer: {
                 Text("Used when Voice Flow reads text aloud — with the Read Aloud shortcut or when the assistant speaks its replies.")
             }
+
+            Section {
+                Picker(selection: Binding(
+                    get: { TTSStylePresets.first { $0.instructions == store.ttsInstructions }?.title ?? "" },
+                    set: { title in
+                        if let preset = TTSStylePresets.first(where: { $0.title == title }) {
+                            store.ttsInstructions = preset.instructions
+                        }
+                    })) {
+                    Text("Your own").tag("")
+                    ForEach(TTSStylePresets, id: \.title) { Text($0.title).tag($0.title) }
+                } label: {
+                    SettingRowLabel(title: "Style")
+                }
+                .pickerStyle(.menu)
+
+                TextField("Speaking style", text: $store.ttsInstructions, prompt: Text(DefaultTTSInstructions),
+                          axis: .vertical)
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(3...6)
+            } header: {
+                Text("Speaking style")
+            } footer: {
+                Text("Describe the tone and pace you want. It shapes how the text sounds and is never read aloud. The same style is shown on the Speech system agent.")
+            }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder private var modelRow: some View {
+        if provider == .gemini {
+            Picker(selection: $store.geminiSpeechModel) {
+                ForEach(provider.models) { Text("\($0.label) · \($0.priceLabel)").tag($0.id) }
+            } label: {
+                SettingRowLabel(title: "Model")
+            }
+            .pickerStyle(.menu)
+        } else {
+            let model = provider.models.first { $0.id == CurrentTTSModel }
+            LabeledContent {
+                Text(model.map { "\($0.label) · \($0.priceLabel)" } ?? CurrentTTSModel)
+                    .foregroundStyle(.secondary)
+            } label: {
+                SettingRowLabel(title: "Model", subtitle: "Change it on the Speech system agent under Assistants")
+            }
+        }
     }
 }
 
@@ -1203,6 +1354,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onSnapshotHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onSnapshotHotkeyChanged = onSnapshotHotkeyChanged } }
     var onAnnotateHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onAnnotateHotkeyChanged = onAnnotateHotkeyChanged } }
     var onSettingsChanged: (() -> Void)? { didSet { store.onSettingsChanged = onSettingsChanged } }
+    var onPreviewVoice: ((String) -> Void)? { didSet { store.onPreviewVoice = onPreviewVoice } }
     var onWindowClosed: (() -> Void)?
 
     private let store = SettingsStore()
@@ -1222,7 +1374,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         tabController.tabStyle = .toolbar
         addTab("Dictation", symbol: "mic.fill", height: 680,
                view: DictationSettingsView(store: store))
-        addTab("Voice", symbol: "speaker.wave.2.fill", height: 300,
+        addTab("Voice", symbol: "speaker.wave.2.fill", height: 560,
                view: VoiceSettingsView(store: store))
         addTab("Assistant", symbol: "sparkles", height: 780,
                view: AssistantSettingsView(store: store))
