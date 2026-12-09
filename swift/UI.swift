@@ -824,8 +824,6 @@ class FloatingIndicator: NSObject {
         composerActive = false
     }
 
-    // ── Read aloud ──────────────────────────────────────
-
     var onReaderSkip: ((_ reading: Int, _ sentence: Int) -> Void)?
     var onPlayerToggle: (() -> Void)?
     var onPlayerSpeed: ((Double) -> Void)?
