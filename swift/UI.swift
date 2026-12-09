@@ -2966,10 +2966,7 @@ final class TTSView: NSView {
         ttsHeader.addArrangedSubview(ttsStatusLabel)
 
         ttsVoicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for voice in SpeechProvider.openai.voices.map(\.id) {
-            ttsVoicePopup.addItem(withTitle: voice)
-        }
-        ttsVoicePopup.selectItem(withTitle: UserSettings.shared.ttsVoice)
+        reloadTTSVoices()
         ttsVoicePopup.target = self
         ttsVoicePopup.action = #selector(ttsControlsChanged)
         ttsVoicePopup.setAccessibilityLabel("Speech voice")
@@ -3110,14 +3107,22 @@ final class TTSView: NSView {
     func currentTTSRequest() -> TTSRequest {
         TTSRequest(
             text: ttsTextView?.string ?? "",
-            voice: ttsVoicePopup?.selectedItem?.title ?? UserSettings.shared.ttsVoice,
+            voice: ttsVoicePopup?.selectedItem?.title ?? UserSettings.shared.speechProvider.chosenVoice,
             speed: ttsSpeedSlider?.doubleValue ?? UserSettings.shared.ttsSpeed,
             instructions: ttsInstructionsField?.stringValue ?? UserSettings.shared.ttsInstructions
         ).normalized()
     }
 
+    func reloadTTSVoices() {
+        let provider = UserSettings.shared.speechProvider
+        ttsVoicePopup?.removeAllItems()
+        ttsVoicePopup?.addItems(withTitles: provider.voices.map(\.id))
+        ttsVoicePopup?.selectItem(withTitle: provider.chosenVoice)
+    }
+
     func applyTTSRequest(_ request: TTSRequest) {
         let normalized = request.normalized()
+        reloadTTSVoices()
         ttsTextView?.string = normalized.text
         ttsVoicePopup?.selectItem(withTitle: normalized.voice)
         ttsSpeedSlider?.doubleValue = normalized.speed
@@ -3178,7 +3183,9 @@ final class TTSView: NSView {
 
     private func persistTTSControls() {
         let settings = UserSettings.shared
-        settings.ttsVoice = ttsVoicePopup?.selectedItem?.title ?? settings.ttsVoice
+        if let voice = ttsVoicePopup?.selectedItem?.title {
+            if settings.speechProvider == .gemini { settings.geminiSpeechVoice = voice } else { settings.ttsVoice = voice }
+        }
         settings.ttsSpeed = ttsSpeedSlider?.doubleValue ?? settings.ttsSpeed
         settings.ttsInstructions = ttsInstructionsField?.stringValue ?? settings.ttsInstructions
         settings.save()

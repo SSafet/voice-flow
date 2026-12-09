@@ -729,6 +729,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.nextQueue?.applySettings()
             self?.chatPanel?.setControlAllowed(UserSettings.shared.assistantComputerUse)
             self?.ttsController?.warm()
+            self?.chatPanel?.reloadTTSVoices()
         }
         settingsWindow.onPreviewVoice = { [weak self] sample in
             let settings = UserSettings.shared
@@ -925,7 +926,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let initialTTSRequest = TTSRequest(
             text: "",
-            voice: UserSettings.shared.ttsVoice,
+            voice: UserSettings.shared.speechProvider.chosenVoice,
             speed: UserSettings.shared.ttsSpeed,
             instructions: UserSettings.shared.ttsInstructions
         )

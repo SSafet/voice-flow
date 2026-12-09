@@ -591,7 +591,7 @@ final class AgentReplySpeaker {
         let settings = UserSettings.shared
         do {
             try tts.beginLiveSpeech(
-                voice: voiceOverride ?? settings.ttsVoice,
+                voice: voiceOverride ?? settings.speechProvider.chosenVoice,
                 speed: settings.ttsSpeed,
                 instructions: settings.ttsInstructions
             )
