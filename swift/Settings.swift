@@ -724,8 +724,8 @@ private struct AssistantSettingsView: View {
     }
 
     private var codexStatus: String {
-        guard CodexExecBackend.findBinary() != nil else { return "Not installed" }
-        return CodexExecBackend.isLoggedIn ? "Signed in with ChatGPT" : "Installed — not signed in"
+        guard let binary = CodexCLI.findBinary() else { return "Not installed" }
+        return CodexCLI.isLoggedIn ? "Signed in with ChatGPT · runs over ACP with \(binary)" : "Installed — not signed in"
     }
 
     /// `claude auth status` spawns a process, so it runs off the main

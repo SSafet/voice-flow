@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct AgentRuntimeCapabilities: Equatable {
     let images: Bool
@@ -120,4 +121,39 @@ protocol AgentRuntime: AnyObject {
              binding: RuntimeBinding?,
              emit: @escaping (AgentRuntimeEvent) -> Void) async throws -> AgentTurnResult
     func cancel(turnID: UUID) async
+}
+
+enum ProcessTree {
+    static func descendants(of parent: pid_t) -> [pid_t] {
+        var result: [pid_t] = []
+        var queue: [pid_t] = [parent]
+        var seen: Set<pid_t> = [parent]
+        while let current = queue.first {
+            queue.removeFirst()
+            var children = [pid_t](repeating: 0, count: 128)
+            let bytes = proc_listchildpids(
+                current, &children,
+                Int32(children.count * MemoryLayout<pid_t>.size))
+            guard bytes > 0 else { continue }
+            let count = min(Int(bytes) / MemoryLayout<pid_t>.size, children.count)
+            for child in children.prefix(count) where child > 0 && !seen.contains(child) {
+                seen.insert(child)
+                result.append(child)
+                queue.append(child)
+            }
+        }
+        return result
+    }
+
+    static func terminate(_ pid: pid_t) {
+        let descendants = descendants(of: pid)
+        descendants.reversed().forEach { kill($0, SIGTERM) }
+        kill(pid, SIGTERM)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1) {
+            descendants.reversed().forEach { child in
+                if kill(child, 0) == 0 { kill(child, SIGKILL) }
+            }
+            if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        }
+    }
 }

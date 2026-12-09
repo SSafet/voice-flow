@@ -784,14 +784,14 @@
     {
       "id": "RUN-02",
       "area": "runtime",
-      "name": "Codex starts and resumes sessions (app-server, exec fallback)",
+      "name": "Codex starts, resumes, and cancels sessions over ACP",
       "kind": "existing",
       "risk": "critical",
       "tests": [
         "tests/test_backend_protocol.py",
         "tests/codex_runtime/main.swift",
         "live:codex_new_resume",
-        "tests/codex_appserver/main.swift"
+        "tests/codex_acp/main.swift"
       ]
     },
     {
@@ -1275,7 +1275,9 @@
       "kind": "new",
       "risk": "critical",
       "tests": [
-        "tests/agent_tool_mcp/main.swift"
+        "tests/agent_tool_mcp/main.swift",
+        "tests/codex_acp/main.swift",
+        "live:codex_acp_screen_tool"
       ]
     },
     {

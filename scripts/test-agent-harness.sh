@@ -286,14 +286,16 @@ compile_and_run assistant_continuity swift/VoiceFlowPaths.swift swift/AgentRunti
     swift/SystemAgents.swift swift/AssistantContinuity.swift swift/ContinuityAPIFallback.swift tests/assistant_continuity/main.swift
 compile_and_run codex_runtime swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
     swift/AgentRuntimeTypes.swift swift/AssistantThreadMetadata.swift swift/AssistantHistory.swift swift/AgentRuntime.swift swift/Codex.swift \
-    swift/AgentCapabilities.swift swift/AgentPromptComposer.swift swift/CodexAppServer.swift \
-    swift/CodexAgentRuntime.swift tests/codex_runtime/main.swift
-compile_and_run codex_appserver swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
+    swift/AgentCapabilities.swift swift/AgentPromptComposer.swift swift/AgentPermissionPolicy.swift swift/AgentTools.swift \
+    swift/AgentToolServer.swift swift/CodexACP.swift swift/CodexAgentRuntime.swift tests/codex_runtime/main.swift -framework Security
+compile_and_run codex_acp swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
     swift/AgentRuntimeTypes.swift swift/AssistantThreadMetadata.swift swift/AssistantHistory.swift swift/AgentRuntime.swift swift/Codex.swift \
-    swift/CodexAppServer.swift tests/codex_appserver/main.swift
+    swift/AgentCapabilities.swift swift/AgentPermissionPolicy.swift swift/AgentTools.swift swift/AgentToolServer.swift \
+    swift/CodexACP.swift tests/codex_acp/main.swift -framework Security
 compile_and_run claude_code_runtime swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
     swift/AgentRuntimeTypes.swift swift/AssistantThreadMetadata.swift swift/AssistantHistory.swift swift/AgentRuntime.swift swift/Codex.swift \
-    swift/CodexAppServer.swift swift/ClaudeCode.swift tests/claude_code_runtime/main.swift
+    swift/AgentCapabilities.swift swift/AgentPermissionPolicy.swift swift/AgentTools.swift swift/AgentToolServer.swift \
+    swift/ClaudeCode.swift tests/claude_code_runtime/main.swift -framework Security
 compile_and_run opencode_runtime swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
     swift/AgentRuntimeTypes.swift swift/AssistantThreadMetadata.swift swift/AssistantHistory.swift swift/AgentRuntime.swift \
     swift/AgentCapabilities.swift swift/AgentPromptComposer.swift swift/AgentPermissionPolicy.swift swift/AgentTools.swift swift/AgentToolServer.swift \
@@ -367,9 +369,12 @@ case "$MODE" in
             swift/ModelGateway.swift swift/OpenRouterModels.swift swift/Sandbox.swift swift/EgressProxy.swift swift/OpenCodeUpdater.swift swift/OpenCodeSupervisor.swift tests/opencode_supervisor/main.swift -framework Security
         compile_only codex_live_turn swift/VoiceFlowPaths.swift swift/AssistantWake.swift swift/Assistants.swift \
             swift/AgentRuntimeTypes.swift swift/AssistantThreadMetadata.swift swift/AssistantHistory.swift swift/AgentRuntime.swift \
-            swift/Codex.swift swift/AgentCapabilities.swift swift/AgentPromptComposer.swift swift/CodexAppServer.swift \
-            swift/CodexAgentRuntime.swift tests/codex_live_turn/main.swift
+            swift/Codex.swift swift/AgentCapabilities.swift swift/AgentPromptComposer.swift swift/AgentPermissionPolicy.swift \
+            swift/AgentTools.swift swift/AgentToolServer.swift swift/CodexACP.swift \
+            swift/CodexAgentRuntime.swift tests/codex_live_turn/main.swift -framework Security
+        run_step prepare_codex_acp scripts/prepare-codex-acp-runtime.sh "$BUILD_DIR/CodexACP"
         run_step codex_live_turn env VOICE_FLOW_CONFIG_ROOT="$BUILD_DIR/codex-live-config" \
+            VOICE_FLOW_CODEX_ACP_RUNTIME="$BUILD_DIR/CodexACP" \
             VOICE_FLOW_CANARY_CODEX_REPORT="$BUILD_DIR/codex-canary.json" \
             "$BUILD_DIR/codex_live_turn"
         record_suite codex_live_turn
