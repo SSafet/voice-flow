@@ -3,8 +3,22 @@ import AppKit
 import Darwin
 
 var CurrentTTSModel: String { SystemAgentStore.shared.model(for: .speech) }
-let OpenAITTSVoices = ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"]
-let DefaultTTSVoice = "marin"
+
+extension SpeechProvider {
+    var chosenModel: String {
+        switch self {
+        case .openai: return CurrentTTSModel
+        case .gemini: return model(UserSettings.shared.geminiSpeechModel).id
+        }
+    }
+
+    var chosenVoice: String {
+        switch self {
+        case .openai: return voice(UserSettings.shared.ttsVoice)
+        case .gemini: return voice(UserSettings.shared.geminiSpeechVoice)
+        }
+    }
+}
 let DefaultTTSInstructions = "Speak with bright, alert energy. Conversational and crisp. Keep a steady forward pace, clear emphasis, and short pauses. Avoid sleepy or drawn-out delivery."
 
 struct TTSStylePreset {
@@ -12,7 +26,7 @@ struct TTSStylePreset {
     let instructions: String
 }
 
-let OpenAITTSStylePresets: [TTSStylePreset] = [
+let TTSStylePresets: [TTSStylePreset] = [
     TTSStylePreset(
         title: "Bright Narrator",
         instructions: DefaultTTSInstructions
@@ -41,11 +55,13 @@ struct TTSRequest: Equatable {
     var speed: Double
     var instructions: String
 
+    static let speedRange = 0.25...4.0
+
     func normalized() -> TTSRequest {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedVoice = [voice, UserSettings.shared.ttsVoice].first(where: OpenAITTSVoices.contains)
-            ?? DefaultTTSVoice
-        let normalizedSpeed = min(max(speed, 0.25), 4.0)
+        let provider = UserSettings.shared.speechProvider
+        let normalizedVoice = provider.voices.contains { $0.id == voice } ? voice : provider.chosenVoice
+        let normalizedSpeed = min(max(speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
         let normalizedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         return TTSRequest(
             text: trimmedText,
@@ -83,14 +99,14 @@ struct TTSStatusSnapshot {
 
 enum TTSError: LocalizedError {
     case emptyText
-    case missingAPIKey
+    case missingAPIKey(SpeechProvider)
 
     var errorDescription: String? {
         switch self {
         case .emptyText:
             return "Text is empty."
-        case .missingAPIKey:
-            return "OpenAI API key is not configured."
+        case .missingAPIKey(let provider):
+            return "\(provider.label) API key is not configured."
         }
     }
 }
@@ -103,6 +119,8 @@ final class TTSController {
     }
 
     private final class Run {
+        let provider: SpeechProvider
+        let model: String
         let voice: String
         let delivery: String
         let startedAt = Date()
@@ -125,8 +143,10 @@ final class TTSController {
         var announcedChunk: Int?
         var movedAt = Date()
 
-        init(voice: String, delivery: String, speed: Double, sentences: [String],
-             feedOpen: Bool, nextChunk: Int) {
+        init(provider: SpeechProvider, model: String, voice: String, delivery: String, speed: Double,
+             sentences: [String], feedOpen: Bool, nextChunk: Int) {
+            self.provider = provider
+            self.model = model
             self.voice = voice
             self.delivery = delivery
             self.speed = speed
@@ -150,7 +170,7 @@ final class TTSController {
     var onFailure: ((String) -> Void)?
     private(set) var lastOutcome: Outcome?
 
-    private let stream: SpeechStream
+    private let stream: SpeechSource
     private let makeOutput: () -> SpeechOutput
     private let outputPatience: TimeInterval
     private let interruptionGrace: TimeInterval
@@ -164,7 +184,7 @@ final class TTSController {
     private(set) var status = TTSStatusSnapshot(
         phase: .idle, message: "Idle", currentTime: 0, duration: 0, hasAudio: false)
 
-    init(stream: SpeechStream = SpeechStream(),
+    init(stream: SpeechSource = SpeechRouter(),
          makeOutput: @escaping () -> SpeechOutput = { SpeechOutput() },
          outputPatience: TimeInterval = 5,
          interruptionGrace: TimeInterval = 2) {
@@ -194,7 +214,7 @@ final class TTSController {
     }
 
     func warm() {
-        stream.warm(model: CurrentTTSModel)
+        stream.warm(model: UserSettings.shared.speechProvider.chosenModel)
     }
 
     var queuedSpeechActive: Bool { run != nil }
@@ -311,7 +331,7 @@ final class TTSController {
 
     func setQueuedSpeed(_ speed: Double) {
         guard let run else { return }
-        run.speed = max(0.25, min(4.0, speed))
+        run.speed = min(max(speed, TTSRequest.speedRange.lowerBound), TTSRequest.speedRange.upperBound)
         output.setRate(run.speed)
     }
 
@@ -326,10 +346,12 @@ final class TTSController {
 
     private func begin(sentences: [String], feedOpen: Bool, voice: String, speed: Double,
                        instructions: String, startAt index: Int) throws {
-        guard stream.hasKey else { throw TTSError.missingAPIKey }
+        let provider = UserSettings.shared.speechProvider
+        guard stream.hasKey else { throw TTSError.missingAPIKey(provider) }
         stop()
         let request = TTSRequest(text: "", voice: voice, speed: speed, instructions: instructions).normalized()
-        let next = Run(voice: request.voice, delivery: request.instructions, speed: request.speed,
+        let next = Run(provider: provider, model: provider.chosenModel, voice: request.voice,
+                       delivery: request.instructions, speed: request.speed,
                        sentences: sentences, feedOpen: feedOpen, nextChunk: index)
         run = next
         lastOutcome = nil
@@ -368,8 +390,8 @@ final class TTSController {
             run.fetching = true
             run.requestedAudio = true
             let round = run.fetchRound
-            let line = SpeechLine(text: run.sentences[chunk], voice: run.voice,
-                                  delivery: run.delivery, model: CurrentTTSModel)
+            let line = SpeechLine(text: run.sentences[chunk], provider: run.provider, model: run.model,
+                                  voice: run.voice, delivery: run.delivery)
             stream.speak(line) { [weak self, weak run] event in
                 guard let self, let run, run.fetchRound == round else { return }
                 self.receive(event, for: run)
@@ -379,7 +401,7 @@ final class TTSController {
         settleFetch(run)
     }
 
-    private func receive(_ event: SpeechStream.Event, for run: Run) {
+    private func receive(_ event: SpeechEvent, for run: Run) {
         switch event {
         case .audio(let data):
             if run.frames <= run.frame { run.movedAt = Date() }
@@ -460,8 +482,9 @@ final class TTSController {
         case .stopped:
             publish()
         case .failed(let failure):
-            publish(failure: failure)
-            onFailure?(failure.message)
+            let message = failure.message(ended.provider)
+            publish(failure: message)
+            onFailure?(message)
         }
     }
 
@@ -499,11 +522,11 @@ final class TTSController {
         end(.failed(.soundOutput))
     }
 
-    private func publish(failure: SpeechFailure? = nil) {
+    private func publish(failure: String? = nil) {
         let phase: TTSPlaybackPhase
         let message: String
         if let failure {
-            (phase, message) = (.error, failure.message)
+            (phase, message) = (.error, failure)
         } else if let run {
             if run.paused {
                 (phase, message) = (.ready, "Paused")

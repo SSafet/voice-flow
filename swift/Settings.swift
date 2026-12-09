@@ -506,7 +506,7 @@ private struct VoiceSettingsView: View {
         Form {
             Section {
                 Picker(selection: $store.ttsVoice) {
-                    ForEach(OpenAITTSVoices, id: \.self) { voice in
+                    ForEach(SpeechProvider.openai.voices.map(\.id), id: \.self) { voice in
                         Text(voice.capitalized).tag(voice)
                     }
                 } label: {

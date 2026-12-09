@@ -10,11 +10,15 @@ final class UserSettings {
     var ttsVoice = "marin"
     var ttsSpeed = 1.0
     var ttsInstructions = ""
+    var speechProvider = SpeechProvider.openai
+    var geminiSpeechModel = SpeechProvider.gemini.models[0].id
+    var geminiSpeechVoice = SpeechProvider.gemini.defaultVoice
 }
 
 final class KeychainStore {
     static let shared = KeychainStore()
     func loadOpenAIAPIKey() -> String? { nil }
+    func load(_ account: APIKeyAccount) -> String? { nil }
 }
 
 func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -160,19 +164,191 @@ final class FakeRealtimeServer {
     }
 }
 
+final class FakeGeminiServer {
+    enum Reply {
+        case tone(ms: Int, hertz: Double)
+        case paced(first: Double, every: Double, pieces: Int, ms: Int, hertz: Double)
+        case status(Int, body: String)
+        case malformed
+        case partialThenDrop(ms: Int)
+        case silent
+        case finish(ms: Int, reason: String)
+    }
+
+    struct Request {
+        let method: String
+        let path: String
+        let key: String?
+        let body: [String: Any]
+
+        var text: String? { part?["text"] as? String }
+        var style: String? { (part?["speech_metadata"] as? [String: Any])?["style"] as? String }
+        var voice: String? {
+            ((((body["generationConfig"] as? [String: Any])?["speechConfig"] as? [String: Any])?["voiceConfig"]
+                as? [String: Any])?["voice"]) as? String
+        }
+
+        private var part: [String: Any]? {
+            ((body["contents"] as? [[String: Any]])?.first?["parts"] as? [[String: Any]])?.first
+        }
+    }
+
+    var replies: [String: Reply] = [:]
+    private(set) var requests: [Request] = []
+    private(set) var connections: [NWConnection] = []
+    private(set) var closedByClient = 0
+    private let listener: NWListener
+
+    init() {
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        listener = try! NWListener(using: parameters)
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        listener.start(queue: .main)
+        waitFor("fake Gemini server") { self.listener.port != nil && self.listener.port != 0 }
+    }
+
+    var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/v1beta")! }
+    var spoken: [Request] { requests.filter { $0.method == "POST" } }
+
+    private func accept(_ connection: NWConnection) {
+        connections.append(connection)
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .cancelled = state { return }
+            if case .failed = state { self?.closedByClient += 1 }
+        }
+        connection.start(queue: .main)
+        read(on: connection, buffer: Data())
+    }
+
+    private func read(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
+            guard let self else { return }
+            var buffer = buffer + (data ?? Data())
+            while let request = self.parse(&buffer) { self.handle(request, on: connection) }
+            if done || error != nil {
+                self.closedByClient += 1
+                return
+            }
+            self.read(on: connection, buffer: buffer)
+        }
+    }
+
+    private func parse(_ buffer: inout Data) -> Request? {
+        guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else { return nil }
+        let head = String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
+        let lines = head.components(separatedBy: "\r\n")
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headers[line[..<colon].lowercased()] = line[line.index(after: colon)...]
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let length = Int(headers["content-length"] ?? "0") ?? 0
+        guard buffer.count - (end.upperBound - buffer.startIndex) >= length else { return nil }
+        let body = buffer[end.upperBound..<(end.upperBound + length)]
+        buffer = Data(buffer[(end.upperBound + length)...])
+        let parts = lines[0].split(separator: " ")
+        return Request(method: String(parts[0]), path: String(parts[1]), key: headers["x-goog-api-key"],
+                       body: (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:])
+    }
+
+    private func handle(_ request: Request, on connection: NWConnection) {
+        requests.append(request)
+        guard request.method == "POST" else {
+            return respond(status: 200, body: #"{"name":"models/fixture"}"#, on: connection)
+        }
+        switch replies[request.text ?? ""] ?? .tone(ms: 1_000, hertz: 440) {
+        case .tone(let ms, let hertz):
+            startStream(on: connection)
+            sendAudio(tone(ms: ms, hertz: hertz), on: connection)
+            event(["candidates": [["finishReason": "STOP"]]], on: connection)
+            endStream(on: connection)
+        case .paced(let first, let every, let pieces, let ms, let hertz):
+            startStream(on: connection)
+            for piece in 0..<pieces {
+                DispatchQueue.main.asyncAfter(deadline: .now() + first + every * Double(piece)) { [self] in
+                    sendAudio(tone(ms: ms, hertz: hertz), on: connection)
+                    guard piece == pieces - 1 else { return }
+                    event(["candidates": [["finishReason": "STOP"]]], on: connection)
+                    endStream(on: connection)
+                }
+            }
+        case .status(let code, let body):
+            respond(status: code, body: body, on: connection)
+        case .malformed:
+            startStream(on: connection)
+            chunk(Data("data: {\"candidates\": [\n\n".utf8), on: connection)
+            endStream(on: connection)
+        case .partialThenDrop(let ms):
+            startStream(on: connection)
+            sendAudio(tone(ms: ms, hertz: 440), on: connection)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { connection.cancel() }
+        case .silent:
+            break
+        case .finish(let ms, let reason):
+            startStream(on: connection)
+            sendAudio(tone(ms: ms, hertz: 440), on: connection)
+            event(["candidates": [["finishReason": reason]]], on: connection)
+            endStream(on: connection)
+        }
+    }
+
+    private func respond(status: Int, body: String, on connection: NWConnection) {
+        let head = "HTTP/1.1 \(status) Fixture\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n"
+        connection.send(content: Data((head + body).utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func startStream(on connection: NWConnection) {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func sendAudio(_ audio: Data, on connection: NWConnection) {
+        for start in stride(from: 0, to: audio.count, by: 9_601) {
+            let piece = audio[start..<min(start + 9_601, audio.count)]
+            event(["candidates": [["content": ["role": "model", "parts": [["inlineData": [
+                "mimeType": "audio/l16;rate=24000", "data": piece.base64EncodedString()]]]]]]], on: connection)
+        }
+    }
+
+    private func event(_ object: [String: Any], on connection: NWConnection) {
+        let json = try! JSONSerialization.data(withJSONObject: object)
+        chunk(Data("data: ".utf8) + json + Data("\r\n\r\n".utf8), on: connection)
+    }
+
+    private func chunk(_ data: Data, on connection: NWConnection) {
+        let framed = Data(String(format: "%x\r\n", data.count).utf8) + data + Data("\r\n".utf8)
+        connection.send(content: framed, completion: .contentProcessed { _ in })
+    }
+
+    private func endStream(on connection: NWConnection) {
+        connection.send(content: Data("0\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+    }
+}
+
 final class Rig {
     let server = FakeRealtimeServer()
+    let gemini = FakeGeminiServer()
+    var geminiKey: String? = "fixture"
     var output: SpeechOutput!
     var tts: TTSController!
     var failures: [String] = []
     var finishes = 0
     var chunks: [Int] = []
 
-    init(url: URL? = nil, patience: SpeechStream.Patience = .init(),
+    init(url: URL? = nil, patience: SpeechStream.Patience = .init(), routed: Bool = false,
+         geminiURL: URL? = nil, geminiPatience: GeminiSpeech.Patience = .init(),
          outputPatience: TimeInterval = 5, interruptionGrace: TimeInterval = 2) {
         let endpoint = url ?? server.url
+        let openAI = SpeechStream(endpoint: { _ in endpoint }, apiKey: { "fixture" }, patience: patience)
+        let stream: SpeechSource = routed
+            ? SpeechRouter(openAI: openAI,
+                           gemini: GeminiSpeech(base: geminiURL ?? gemini.url, apiKey: { [unowned self] in self.geminiKey },
+                                                patience: geminiPatience))
+            : openAI
         tts = TTSController(
-            stream: SpeechStream(endpoint: { _ in endpoint }, apiKey: { "fixture" }, patience: patience),
+            stream: stream,
             makeOutput: { [weak self] in
                 let output = SpeechOutput(manualRendering: true)
                 self?.output = output
