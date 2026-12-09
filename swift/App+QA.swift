@@ -51,6 +51,10 @@ extension AppDelegate {
         return value
     }
 
+    private var qaAssistantSettingsVisible: Bool {
+        chatPanel.isVisible && chatPanel.route == .advanced(.runtimes)
+    }
+
     func handleQAControl(method: String, path: String,
                                  body: Data) -> LocalAPIResponse {
         guard let payload = qaObject(body) else {
@@ -60,12 +64,7 @@ extension AppDelegate {
         case ("POST", "/__qa/workspace"):
             DispatchQueue.main.sync {
                 self.chatPanel.show(focusInput: false)
-                if let width = payload["width"] as? Double, let height = payload["height"] as? Double {
-                    self.chatPanel.qaSetWorkspaceSize(width: width, height: height)
-                }
-                if let raw = payload["destination"] as? String, let destination = WorkspaceDestination(rawValue: raw) {
-                    self.chatPanel.showWorkspaceDestination(destination)
-                }
+                if let raw = payload["destination"] as? String { _ = self.chatPanel.qaOpen(destination: raw) }
                 if let type = payload["consumer_type"] as? String, let id = payload["consumer_id"] as? String {
                     if type == "assistant" { self.chatPanel.showSourceConsumer(.assistant(slug: id)) }
                     if type == "automation" { self.chatPanel.showSourceConsumer(.automation(jobID: id)) }
@@ -453,14 +452,16 @@ extension AppDelegate {
             DispatchQueue.main.sync {
                 switch action {
                 case "open":
-                    self.settingsWindow.qaShowAssistant()
+                    self.chatPanel.show(focusInput: false)
+                    self.chatPanel.open(.advanced(.runtimes))
+                    self.chatPanel.qaContentView.layoutSubtreeIfNeeded()
                     response = .accepted(["opening": true])
                 case "close":
-                    self.settingsWindow.qaClose()
+                    self.chatPanel.hide()
                     response = .accepted(["closing": true])
                 case "select_model":
                     guard let id = payload["model_id"] as? String,
-                          self.settingsWindow.qaSelectModel(id: id) else {
+                          self.settingsPanel.qaSelectModel(id: id, in: self.chatPanel.qaContentView) else {
                         response = .error(400, "model_id is not in the Settings catalog.")
                         return
                     }
@@ -473,9 +474,9 @@ extension AppDelegate {
         case ("POST", "/__qa/settings/snapshot"):
             var response = LocalAPIResponse.error(409, "Assistant Settings is not visible.")
             DispatchQueue.main.sync {
-                guard self.settingsWindow.qaAssistantVisible else { return }
+                guard self.qaAssistantSettingsVisible else { return }
                 do {
-                    let shot = try self.settingsWindow.qaSnapshot()
+                    let shot = try self.chatPanel.qaSnapshot()
                     response = .ok([
                         "path": shot.path, "width": shot.width, "height": shot.height,
                     ])
@@ -673,11 +674,9 @@ extension AppDelegate {
                 case "voice_replies_on":
                     UserSettings.shared.voiceRepliesEnabled = true
                     UserSettings.shared.save()
-                    self.chatPanel.setVoiceReplies(true)
                 case "voice_replies_off":
                     UserSettings.shared.voiceRepliesEnabled = false
                     UserSettings.shared.save()
-                    self.chatPanel.setVoiceReplies(false)
                 case "live_begin": self.replySpeaker.begin()
                 case "live_feed":
                     guard let text = payload["text"] as? String, !text.isEmpty else {
@@ -697,7 +696,7 @@ extension AppDelegate {
                     self.chatPanel.hide()
                 } else {
                     self.chatPanel.show(focusInput: false)
-                    if tab == "inbox" { self.chatPanel.selectTab(.inbox) }
+                    if tab == "inbox" { self.chatPanel.open(.inbox) }
                     else if tab == "agents" {
                         let destination = payload["agents_destination"] as? String ?? "now"
                         _ = self.chatPanel.qaShowAgents(
@@ -706,7 +705,6 @@ extension AppDelegate {
                             jobID: payload["job_id"] as? String,
                             threadSource: payload["thread_source"] as? String,
                             threadID: payload["thread_id"] as? String,
-                            threadFilter: payload["thread_filter"] as? String,
                             systemAgent: payload["system_agent"] as? String)
                     }
                 }
@@ -938,12 +936,6 @@ extension AppDelegate {
                     "source": id.source.rawValue,
                     "id": id.value,
                     "title": row.name,
-                    "group": AgentsThreadProjection.group(for: AgentsThreadProjectionInput(
-                        id: id, title: row.name, owner: row.owner,
-                        preview: row.preview, updatedAt: row.updatedAt,
-                        unread: row.unread, pendingAsk: row.pendingAsk,
-                        live: row.live, archived: row.archived,
-                        running: row.running)).label.lowercased(),
                     "unread": row.unread,
                     "pending": row.pendingAsk,
                     "live": row.live,
@@ -1011,9 +1003,9 @@ extension AppDelegate {
                     "selected_effort": editor.selectedReasoningEffort ?? "",
                 ] as [String: Any]
             }
-            state["settings_assistant_visible"] = self.settingsWindow.qaAssistantVisible
-            if self.settingsWindow.qaAssistantVisible {
-                state["settings_assistant"] = self.settingsWindow.qaAssistantState
+            state["settings_assistant_visible"] = self.qaAssistantSettingsVisible
+            if self.qaAssistantSettingsVisible {
+                state["settings_assistant"] = self.settingsPanel.qaAssistantState(in: self.chatPanel.qaContentView)
             }
             state["capture"] = [
                 "state": self.state.rawValue,

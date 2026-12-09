@@ -1,10 +1,6 @@
 import Cocoa
 import SwiftUI
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Settings Window — native macOS preferences
-//  (toolbar tabs + System Settings-style grouped forms)
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+import AVFoundation
 
 final class SettingsStore: ObservableObject {
     var onHotkeyChanged: ((HotkeySpec) -> Void)?
@@ -55,6 +51,8 @@ final class SettingsStore: ObservableObject {
     @Published var watcherKeepDays: Double { didSet { commit() } }
     @Published var watcherActionsEnabled: Bool { didSet { commit() } }
     @Published var watcherCameraId: String { didSet { commit() } }
+    @Published var voiceReplies: Bool { didSet { commit() } }
+    let liveProbes: Bool
 
     // Keychain state
     @Published private(set) var savedKeys: Set<APIKeyAccount>
@@ -71,8 +69,10 @@ final class SettingsStore: ObservableObject {
 
     private var loaded = false
 
-    init() {
+    init(liveProbes: Bool = true) {
+        self.liveProbes = liveProbes
         let s = UserSettings.shared
+        voiceReplies = s.voiceRepliesEnabled
         provider = s.dictationProvider
         dictationModels = s.dictationModels
         sonioxRegion = s.sonioxRegion
@@ -143,6 +143,7 @@ final class SettingsStore: ObservableObject {
         codexModel = settings.codexModel
         agentRunCommands = settings.agentRunCommands
         assistantComputerUse = settings.assistantComputerUse
+        voiceReplies = settings.voiceRepliesEnabled
         savedKeys = Set(APIKeyAccount.allCases.filter(KeychainStore.shared.has))
         loaded = true
     }
@@ -237,6 +238,7 @@ final class SettingsStore: ObservableObject {
         s.watcherKeepDays = Int(watcherKeepDays)
         s.watcherActionsEnabled = watcherActionsEnabled
         s.watcherCameraId = watcherCameraId
+        s.voiceRepliesEnabled = voiceReplies
         s.save()
         onSettingsChanged?()
     }
@@ -331,22 +333,6 @@ private struct SettingRowLabel: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-    }
-}
-
-private struct ShortcutRow: View {
-    let title: String
-    let subtitle: String
-    let spec: HotkeySpec
-    let onChange: (HotkeySpec) -> Void
-
-    var body: some View {
-        LabeledContent {
-            KeyRecorderView(spec: spec, onChange: onChange)
-                .frame(width: 170)
-        } label: {
-            SettingRowLabel(title: title, subtitle: subtitle)
         }
     }
 }
@@ -724,6 +710,7 @@ private struct AssistantSettingsView: View {
     }
 
     private var codexStatus: String {
+        guard store.liveProbes else { return "Not checked" }
         guard let binary = CodexCLI.findBinary() else { return "Not installed" }
         guard CodexCLI.isLoggedIn else { return "Installed — not signed in" }
         guard CodexACPRuntimeFiles.findNode() != nil else { return "Signed in · needs Node.js (brew install node)" }
@@ -984,11 +971,13 @@ private struct AssistantSettingsView: View {
         }
         .formStyle(.grouped)
         .task {
+            guard store.liveProbes else { return }
             await refreshOpenCodeStatus()
             await refreshClaudeStatus()
             await loadOpenRouterModels()
         }
         .onChange(of: store.agentBackend) { _ in
+            guard store.liveProbes else { return }
             Task { await refreshClaudeStatus() }
         }
     }
@@ -1271,87 +1260,384 @@ private struct ClaudeConnectionRow: View {
     }
 }
 
-// ── Shortcuts tab ──
+final class MicLevelMonitor: ObservableObject {
+    @Published var level: Float = 0
+    private var recorder: AudioRecorder?
+    private var restart: Timer?
 
-private struct ShortcutsSettingsView: View {
-    @ObservedObject var store: SettingsStore
-
-    var body: some View {
-        Form {
-            Section {
-                ShortcutRow(title: "Dictate",
-                            subtitle: "Hold to talk, release to type what you said",
-                            spec: store.hotkey) { store.setHotkey(.dictate, $0) }
-                ShortcutRow(title: "Toggle dictate to Inbox",
-                            subtitle: "Press twice quickly to start, once to stop — uses Dictate but never pastes or sends",
-                            spec: store.handsFreeHotkey) { store.setHotkey(.handsFree, $0) }
-                ShortcutRow(title: "Dictate + snapshot",
-                            subtitle: "Hold to speak and capture the screen at release",
-                            spec: store.snapshotHotkey) { store.setHotkey(.snapshot, $0) }
-                ShortcutRow(title: "Continuous dictate + snapshots",
-                            subtitle: "Toggle voice and deduped screen capture; saves an ordered bundle",
-                            spec: store.continuousCaptureHotkey) { store.setHotkey(.continuousCapture, $0) }
-            } header: {
-                Text("Capture")
-            } footer: {
-                Text("An open assistant or session receives the capture. Otherwise Dictate pastes, while the toggle shortcut keeps the words only in Inbox.")
-            }
-
-            Section {
-                ShortcutRow(title: "Read aloud",
-                            subtitle: "Speaks the selected text — press again to stop speaking",
-                            spec: store.ttsHotkey) { store.setHotkey(.tts, $0) }
-                ShortcutRow(title: "Draw on the screen",
-                            subtitle: "Circle or write on the screen — your marks appear in every screenshot Claude sees",
-                            spec: store.annotateHotkey) { store.setHotkey(.annotate, $0) }
-            } header: {
-                Text("Other")
-            } footer: {
-                Text("Click a shortcut, then press the key or combination you'd like to use. Press Esc to cancel.")
-            }
+    func start(microphone: String) {
+        stop()
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        let recorder = AudioRecorder()
+        self.recorder = recorder
+        recorder.start(microphone: microphone)
+        recorder.tap { [weak self] chunk in
+            let tail = chunk.suffix(3_200)
+            let level = min(1, Float(AudioRecorder.peak(Data(tail))) / 12_000)
+            DispatchQueue.main.async { self?.level = level }
         }
-        .formStyle(.grouped)
+        restart = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+            self?.start(microphone: microphone)
+        }
+    }
+
+    func stop() {
+        restart?.invalidate()
+        restart = nil
+        recorder?.cancel()
+        recorder = nil
+        level = 0
     }
 }
 
-// ── Window controller (public API unchanged) ──
+struct MicLevelBars: View {
+    let level: Float
 
-private struct WorkspaceSettingsContent: View {
-    @ObservedObject var store: SettingsStore
-    @State private var section = 0
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Picker("Settings section", selection: $section) {
-                Text("Dictation").tag(0)
-                Text("Voice").tag(1)
-                Text("Assistant").tag(2)
-                Text("Watcher").tag(3)
-                Text("Shortcuts").tag(4)
-                Text("Sync").tag(5)
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(0..<8, id: \.self) { index in
+                let threshold = Float(index) / 8
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Color(nsColor: level > threshold ? Theme.accent : Theme.text3.withAlphaComponent(0.5)))
+                    .frame(width: 2.5, height: 4 + CGFloat(index) * 1.6)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("Settings section")
-            Group {
-                switch section {
-                case 0: DictationSettingsView(store: store)
-                case 1: VoiceSettingsView(store: store)
-                case 2: AssistantSettingsView(store: store)
-                case 3: WatcherSettingsView(store: store)
-                case 5: CloudSyncSettingsView()
-                default: ShortcutsSettingsView(store: store)
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(22)
+        .frame(height: 16)
+        .accessibilityElement()
+        .accessibilityLabel("Microphone level")
+        .accessibilityValue("\(Int(level * 100)) percent")
+    }
+}
+
+enum PanelSettingsGroup: String, CaseIterable {
+    case dictation, readAloud, flora, shortcuts, advanced
+
+    var title: String {
+        switch self {
+        case .dictation: return "Dictation"
+        case .readAloud: return "Read aloud"
+        case .flora: return "FLORA"
+        case .shortcuts: return "Shortcuts & Phone Sync"
+        case .advanced: return "Advanced"
+        }
+    }
+}
+
+final class PanelSettingsState: ObservableObject {
+    @Published var advancedExpanded = false
+    @Published var scrollTarget: PanelSettingsGroup?
+}
+
+private struct PanelSettingsRow<Control: View>: View {
+    let title: String
+    @ViewBuilder let control: Control
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).foregroundStyle(Color(nsColor: Theme.text))
+            Spacer(minLength: 8)
+            control
+        }
+    }
+}
+
+struct PanelSettingsView: View {
+    @ObservedObject var store: SettingsStore
+    @ObservedObject var mic: MicLevelMonitor
+    @ObservedObject var state: PanelSettingsState
+    let onOpenAdvanced: (AdvancedSurface) -> Void
+    let onPairPhone: () -> Void
+    @State private var mics: [(id: String, name: String)] = []
+
+    private var dictationProviders: [DictationProvider] {
+        store.provider == .local ? DictationProvider.allCases : [.openRouter, .soniox, .openai]
+    }
+
+    private var floraRuntime: AgentRuntimeKind { AgentRuntimeKind.fromBackendSetting(store.agentBackend) }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            Form {
+                dictation.id(PanelSettingsGroup.dictation)
+                readAloud.id(PanelSettingsGroup.readAloud)
+                flora.id(PanelSettingsGroup.flora)
+                shortcuts.id(PanelSettingsGroup.shortcuts)
+                advanced.id(PanelSettingsGroup.advanced)
+            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .onChange(of: state.scrollTarget) { target in
+                guard let target else { return }
+                proxy.scrollTo(target, anchor: .top)
+            }
+        }
+        .controlSize(.small)
         .tint(Color(nsColor: Theme.accent))
         .preferredColorScheme(.dark)
+        .onAppear { mics = store.liveProbes ? AudioRecorder.availableMicrophones() : [] }
+        .onReceive(NotificationCenter.default.publisher(for: AudioRecorder.micListChanged)) { _ in
+            mics = AudioRecorder.availableMicrophones()
+        }
+    }
+
+    private var dictation: some View {
+        Section(PanelSettingsGroup.dictation.title) {
+            PanelSettingsRow(title: "Microphone") {
+                MicLevelBars(level: mic.level)
+                Picker("Microphone", selection: Binding(
+                    get: { mics.contains(where: { $0.id == store.micDeviceUID }) ? store.micDeviceUID : "" },
+                    set: { picked in
+                        store.micDeviceUID = picked
+                        store.micDeviceName = mics.first(where: { $0.id == picked })?.name ?? ""
+                    })) {
+                    Text("System default").tag("")
+                    ForEach(mics, id: \.id) { Text($0.name).tag($0.id) }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 190)
+            }
+            PanelSettingsRow(title: "Provider") {
+                Picker("Provider", selection: $store.provider) {
+                    ForEach(dictationProviders, id: \.self) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
+            if store.provider != .local {
+                PanelSettingsRow(title: "Model") {
+                    Picker("Model", selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel)) {
+                        ForEach(store.provider.models) { Text("\($0.label) · \($0.priceLabel)").tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 220)
+                }
+            }
+            PanelSettingsRow(title: "Vocabulary") {
+                TextField("Vocabulary", text: $store.vocabularyText, prompt: Text("Names, jargon…"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+            }
+            if let missing = store.missingDictationKey {
+                PanelKeyRow(account: missing, store: store)
+            }
+        }
+    }
+
+    private var readAloud: some View {
+        Section(PanelSettingsGroup.readAloud.title) {
+            PanelSettingsRow(title: "Provider") {
+                Picker("Read aloud provider", selection: $store.speechProvider) {
+                    ForEach(SpeechProvider.allCases, id: \.self) {
+                        Text($0 == .gemini ? "Gemini" : $0.label).tag($0)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
+            PanelSettingsRow(title: "Voice") {
+                Picker("Voice", selection: Binding(get: { store.speechVoice }, set: { store.speechVoice = $0 })) {
+                    ForEach(store.speechProvider.voices) { Text($0.label).tag($0.id) }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 130)
+                Button("▶ Preview") { store.previewVoice() }
+                    .disabled(!store.savedKeys.contains(store.speechProvider.keyAccount))
+            }
+            PanelSettingsRow(title: "Speed") {
+                Slider(value: $store.ttsSpeed, in: TTSRequest.speedRange, step: 0.1)
+                    .frame(maxWidth: 150)
+                    .accessibilityLabel("Speaking speed")
+                Text(String(format: "%.1f×", store.ttsSpeed))
+                    .monospacedDigit()
+                    .foregroundStyle(Color(nsColor: Theme.text2))
+                    .frame(width: 34, alignment: .trailing)
+            }
+            PanelSettingsRow(title: "Style") {
+                Picker("Style", selection: Binding(
+                    get: { TTSStylePresets.first { $0.instructions == store.ttsInstructions }?.title ?? "" },
+                    set: { title in
+                        if let preset = TTSStylePresets.first(where: { $0.title == title }) {
+                            store.ttsInstructions = preset.instructions
+                        }
+                    })) {
+                    Text("Your own").tag("")
+                    ForEach(TTSStylePresets, id: \.title) { Text($0.title).tag($0.title) }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 190)
+            }
+            if !store.savedKeys.contains(store.speechProvider.keyAccount) {
+                PanelKeyRow(account: store.speechProvider.keyAccount, store: store)
+            }
+        }
+    }
+
+    private var flora: some View {
+        Section(PanelSettingsGroup.flora.title) {
+            PanelSettingsRow(title: "Runtime") {
+                Picker("Default runtime", selection: $store.agentBackend) {
+                    Text("Codex").tag(AgentBackendCodex)
+                    Text("Claude Code").tag(AgentBackendClaude)
+                    Text("OpenCode").tag(AgentBackendOpenCode)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
+            PanelSettingsRow(title: "Model") { floraModel }
+            PanelSettingsRow(title: "Effort") {
+                Picker("Reasoning effort", selection: $store.agentReasoningEffort) {
+                    ForEach(AgentReasoningEffort.choices, id: \.value) { Text($0.label).tag($0.value) }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 160)
+            }
+            PanelSettingsRow(title: "Voice replies") {
+                Toggle("Voice replies", isOn: $store.voiceReplies).labelsHidden().toggleStyle(.switch)
+            }
+            PanelSettingsRow(title: "Wake by voice") {
+                Toggle("Wake by voice", isOn: $store.assistantWakeEnabled).labelsHidden().toggleStyle(.switch)
+            }
+            PanelSettingsRow(title: "Wake word") {
+                TextField("Wake word", text: $store.assistantWakeWord, prompt: Text(DefaultAssistantWakeWord))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 140)
+                    .disabled(!store.assistantWakeEnabled)
+            }
+        }
+    }
+
+    @ViewBuilder private var floraModel: some View {
+        switch floraRuntime {
+        case .codex:
+            Picker("FLORA model", selection: $store.codexModel) {
+                Text("Codex default").tag("")
+                ForEach(CodexModelCatalog.installedSlugs(), id: \.self) { Text($0).tag($0) }
+                if !store.codexModel.isEmpty, !CodexModelCatalog.installedSlugs().contains(store.codexModel) {
+                    Text(store.codexModel).tag(store.codexModel)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 190)
+        case .claude:
+            Picker("FLORA model", selection: $store.claudeCodeModel) {
+                Text("Claude default").tag("")
+                ForEach(ClaudeModelCatalog.choices(), id: \.value) { Text($0.label).tag($0.value) }
+                if !store.claudeCodeModel.isEmpty,
+                   !ClaudeModelCatalog.choices().contains(where: { $0.value == store.claudeCodeModel }) {
+                    Text(store.claudeCodeModel).tag(store.claudeCodeModel)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 190)
+        case .opencode:
+            OpenRouterModelPicker(
+                selection: $store.agentModel,
+                models: OpenRouterModelCatalog.shared.cachedResult(including: [store.agentModel]).models)
+                .frame(maxWidth: 220, minHeight: 22)
+        }
+    }
+
+    private var shortcuts: some View {
+        Section(PanelSettingsGroup.shortcuts.title) {
+            PanelShortcutRow(title: "Dictate", spec: store.hotkey) { store.setHotkey(.dictate, $0) }
+            PanelShortcutRow(title: "Dictate to Inbox", spec: store.handsFreeHotkey) { store.setHotkey(.handsFree, $0) }
+            PanelShortcutRow(title: "Dictate + snapshot", spec: store.snapshotHotkey) { store.setHotkey(.snapshot, $0) }
+            PanelShortcutRow(title: "Continuous capture", spec: store.continuousCaptureHotkey) {
+                store.setHotkey(.continuousCapture, $0)
+            }
+            PanelShortcutRow(title: "Read aloud", spec: store.ttsHotkey) { store.setHotkey(.tts, $0) }
+            PanelShortcutRow(title: "Draw on the screen", spec: store.annotateHotkey) { store.setHotkey(.annotate, $0) }
+            PanelSettingsRow(title: "Phone") {
+                Button("Pair Phone") { onPairPhone() }
+            }
+        }
+    }
+
+    private var advanced: some View {
+        Section {
+            Button {
+                state.advancedExpanded.toggle()
+            } label: {
+                HStack {
+                    Text(PanelSettingsGroup.advanced.title).foregroundStyle(Color(nsColor: Theme.text))
+                    Spacer()
+                    Image(systemName: state.advancedExpanded ? "chevron.down" : "chevron.right")
+                        .foregroundStyle(Color(nsColor: Theme.text3))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(state.advancedExpanded ? "Collapse Advanced" : "Expand Advanced")
+            if state.advancedExpanded {
+                ForEach(AdvancedSurface.allCases, id: \.self) { surface in
+                    Button {
+                        onOpenAdvanced(surface)
+                    } label: {
+                        HStack {
+                            Text(surface.title).foregroundStyle(Color(nsColor: Theme.text2))
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(Color(nsColor: Theme.text3))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open \(surface.title)")
+                }
+            }
+        }
     }
 }
 
-class SettingsWindowController: NSWindowController, NSWindowDelegate {
+private struct PanelKeyRow: View {
+    let account: APIKeyAccount
+    @ObservedObject var store: SettingsStore
+
+    var body: some View {
+        let draft = store.keyDraft(account)
+        PanelSettingsRow(title: "\(account.service) key") {
+            SecureField("\(account.service) API key", text: draft, prompt: Text(account.placeholder))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 190)
+                .onSubmit { store.saveKey(account) }
+            Button("Save") { store.saveKey(account) }
+                .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        if let message = store.keyMessages[account] {
+            Text(message).font(.caption).foregroundStyle(Color(nsColor: Theme.coral))
+        }
+    }
+}
+
+private struct PanelShortcutRow: View {
+    let title: String
+    let spec: HotkeySpec
+    let onChange: (HotkeySpec) -> Void
+
+    var body: some View {
+        PanelSettingsRow(title: title) {
+            KeyRecorderView(spec: spec, onChange: onChange).frame(width: 150)
+        }
+    }
+}
+
+private struct AdvancedSettingsPage<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        content
+            .scrollContentBackground(.hidden)
+            .tint(Color(nsColor: Theme.accent))
+            .preferredColorScheme(.dark)
+    }
+}
+
+final class SettingsPanelController {
     var onHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onHotkeyChanged = onHotkeyChanged } }
     var onHandsFreeHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onHandsFreeHotkeyChanged = onHandsFreeHotkeyChanged } }
     var onTTSHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onTTSHotkeyChanged = onTTSHotkeyChanged } }
@@ -1360,73 +1646,52 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onAnnotateHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onAnnotateHotkeyChanged = onAnnotateHotkeyChanged } }
     var onSettingsChanged: (() -> Void)? { didSet { store.onSettingsChanged = onSettingsChanged } }
     var onPreviewVoice: ((String) -> Void)? { didSet { store.onPreviewVoice = onPreviewVoice } }
-    var onWindowClosed: (() -> Void)?
+    var onOpenAdvanced: ((AdvancedSurface) -> Void)?
+    var onPairPhone: (() -> Void)?
 
-    private let store = SettingsStore()
-    private let tabController = NSTabViewController()
+    let store: SettingsStore
+    let mic = MicLevelMonitor()
+    let state = PanelSettingsState()
+    private let liveMicLevel: Bool
+    private(set) lazy var view: NSView = NSHostingView(rootView: PanelSettingsView(
+        store: store, mic: mic, state: state,
+        onOpenAdvanced: { [weak self] in self?.onOpenAdvanced?($0) },
+        onPairPhone: { [weak self] in self?.onPairPhone?() }))
 
-    init() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 520),
-            styleMask: [.titled, .closable],
-            backing: .buffered, defer: false
-        )
-        window.title = "Settings"
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        window.delegate = self
-
-        tabController.tabStyle = .toolbar
-        addTab("Dictation", symbol: "mic.fill", height: 680,
-               view: DictationSettingsView(store: store))
-        addTab("Voice", symbol: "speaker.wave.2.fill", height: 560,
-               view: VoiceSettingsView(store: store))
-        addTab("Assistant", symbol: "sparkles", height: 780,
-               view: AssistantSettingsView(store: store))
-        addTab("Watcher", symbol: "eye.fill", height: 560,
-               view: WatcherSettingsView(store: store))
-        addTab("Shortcuts", symbol: "keyboard.fill", height: 560,
-               view: ShortcutsSettingsView(store: store))
-        addTab("Sync", symbol: "arrow.triangle.2.circlepath", height: 620,
-               view: CloudSyncSettingsView())
-
-        window.contentViewController = tabController
-        window.center()
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func prepareForPresentation() {
-        store.reloadAssistantSettings()
-        store.reloadVoiceSettings()
+    init(liveProbes: Bool = true) {
+        store = SettingsStore(liveProbes: liveProbes)
+        liveMicLevel = liveProbes
     }
 
-    func makeWorkspaceView() -> NSView {
-        NSHostingView(rootView: WorkspaceSettingsContent(store: store))
+    func setVisible(_ visible: Bool) {
+        if visible {
+            store.reloadAssistantSettings()
+            store.reloadVoiceSettings()
+            if liveMicLevel { mic.start(microphone: store.micDeviceUID) }
+        } else {
+            mic.stop()
+        }
     }
 
-    private func addTab<V: View>(_ label: String, symbol: String, height: CGFloat, view: V) {
-        let hosting = NSHostingController(rootView: view.frame(width: 680))
-        hosting.preferredContentSize = NSSize(width: 680, height: height)
-        let item = NSTabViewItem(viewController: hosting)
-        item.label = label
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-        tabController.addTabViewItem(item)
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
-        onWindowClosed?()
-        return false
+    func page(_ surface: AdvancedSurface) -> NSView? {
+        switch surface {
+        case .runtimes: return NSHostingView(rootView: AdvancedSettingsPage { AssistantSettingsView(store: store) })
+        case .dictation: return NSHostingView(rootView: AdvancedSettingsPage { DictationSettingsView(store: store) })
+        case .readAloud: return NSHostingView(rootView: AdvancedSettingsPage { VoiceSettingsView(store: store) })
+        case .watcher: return NSHostingView(rootView: AdvancedSettingsPage { WatcherSettingsView(store: store) })
+        case .sync: return NSHostingView(rootView: AdvancedSettingsPage { CloudSyncSettingsView() })
+        case .assistants, .automations, .sources, .queue: return nil
+        }
     }
 
 #if VOICE_FLOW_QA
-    var qaAssistantVisible: Bool {
-        window?.isVisible == true && tabController.selectedTabViewItemIndex == 2
+    func qaSelectModel(id: String, in root: NSView) -> Bool {
+        guard let combo = qaDescendants(of: root).compactMap({ $0 as? OpenRouterModelComboBox }).first else { return false }
+        return combo.selectModel(id: id)
     }
 
-    var qaAssistantState: [String: Any] {
-        guard let content = window?.contentView else { return [:] }
-        let views = qaDescendants(of: content)
+    func qaAssistantState(in root: NSView) -> [String: Any] {
+        let views = qaDescendants(of: root)
         let combo = views.compactMap { $0 as? OpenRouterModelComboBox }.first
         return [
             "model_accessibility_label": combo?.accessibilityLabel() ?? "",
@@ -1438,55 +1703,12 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         ]
     }
 
-    func qaShowAssistant() {
-        prepareForPresentation()
-        tabController.selectedTabViewItemIndex = 2
-        window?.orderFront(nil)
-        Desktop.focus(window)
-        window?.contentView?.layoutSubtreeIfNeeded()
-    }
-
-    func qaClose() { window?.orderOut(nil) }
-
-    @discardableResult
-    func qaSelectModel(id: String) -> Bool {
-        guard let content = window?.contentView,
-              let combo = qaDescendants(of: content)
-                .compactMap({ $0 as? OpenRouterModelComboBox }).first else { return false }
-        return combo.selectModel(id: id)
-    }
-
-    func qaSnapshot() throws -> (path: String, width: Int, height: Int) {
-        guard let view = window?.contentView else {
-            throw NSError(
-                domain: "VoiceFlowQA", code: 41,
-                userInfo: [NSLocalizedDescriptionKey: "Settings content view is unavailable."])
-        }
-        view.layoutSubtreeIfNeeded()
-        view.displayIfNeeded()
-        let bounds = view.bounds
-        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: bounds) else {
-            throw NSError(
-                domain: "VoiceFlowQA", code: 42,
-                userInfo: [NSLocalizedDescriptionKey: "Settings bitmap allocation failed."])
-        }
-        view.cacheDisplay(in: bounds, to: bitmap)
-        guard let png = bitmap.representation(using: .png, properties: [:]) else {
-            throw NSError(
-                domain: "VoiceFlowQA", code: 43,
-                userInfo: [NSLocalizedDescriptionKey: "Settings PNG encoding failed."])
-        }
-        let url = VoiceFlowPaths.shared.directory("qa-artifacts")
-            .appendingPathComponent("settings-opencode-model-picker.png")
-        try png.write(to: url, options: .atomic)
-        return (url.path, bitmap.pixelsWide, bitmap.pixelsHigh)
-    }
-
     private func qaDescendants(of view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(qaDescendants(of:))
     }
 #endif
 }
+
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Permissions Window — friendly onboarding checklist

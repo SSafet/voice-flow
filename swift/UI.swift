@@ -55,40 +55,16 @@ extension NSColor {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class MenuBarManager: NSObject {
-    var onShowHistory: (() -> Void)?
     var onShowSettings: (() -> Void)?
     var onShowPermissions: (() -> Void)?
-    var onToggleSession: (() -> Void)?
-    var onToggleWatcher: (() -> Void)?
-    var onRunReview: (() -> Void)?
-    var onOpenLatestReview: (() -> Void)?
-    var onOpenWatcherFolder: (() -> Void)?
-    /// Live one-liner for the watcher submenu, rebuilt every time it opens
-    /// (e.g. "Watching — 71 frames today").
-    var watcherStatusProvider: (() -> String)?
-    var onCopyCapturePrompt: (() -> Void)?
     var onToggleAnnotate: (() -> Void)?
-    var onShowQueue: (() -> Void)?
     var onShowChat: (() -> Void)?
     var onPairPhone: (() -> Void)?
     var onQuit: (() -> Void)?
-    /// Connected Claude Code sessions for the "Voice Goes To" submenu,
-    /// rebuilt every time it opens.
-    var claudeSessionsProvider: (() -> [(id: String, title: String, isTarget: Bool)])?
-    var onSelectClaudeSession: ((String) -> Void)?
-    /// Pending inbox messages, shown live on the copy-queued-messages item.
-    var inboxCountProvider: (() -> Int)?
-    var onCopyInbox: (() -> Void)?
 
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
-    private var sessionMenuItem: NSMenuItem!
-    private var watcherMenu: NSMenu!
-    private var watcherStatusItem: NSMenuItem!
-    private var watcherToggleItem: NSMenuItem!
-    private var claudeSessionsMenu: NSMenu!
-    private var mainMenu: NSMenu!
-    private var inboxMenuItem: NSMenuItem!
+    private(set) var menu: NSMenu!
 
     override init() {
         super.init()
@@ -105,117 +81,37 @@ class MenuBarManager: NSObject {
                 btn.title = "🎤"
             }
         }
-
-        let menu = NSMenu()
-        statusMenuItem = menu.addItem(withTitle: "Voice Flow — Loading…", action: nil, keyEquivalent: "")
-        statusMenuItem.isEnabled = false
-        menu.addItem(.separator())
-        sessionMenuItem = menu.addItem(withTitle: "Start Continuous Capture", action: #selector(toggleSessionAction), keyEquivalent: "")
-        sessionMenuItem.target = self
-        let watcherRootItem = menu.addItem(withTitle: "Workflow Watcher", action: nil, keyEquivalent: "")
-        watcherMenu = NSMenu(title: "Workflow Watcher")
-        watcherMenu.delegate = self
-        watcherStatusItem = watcherMenu.addItem(withTitle: "Off", action: nil, keyEquivalent: "")
-        watcherStatusItem.isEnabled = false
-        watcherToggleItem = watcherMenu.addItem(withTitle: "Watch Workflow", action: #selector(toggleWatcherAction), keyEquivalent: "")
-        watcherToggleItem.target = self
-        watcherMenu.addItem(.separator())
-        watcherMenu.addItem(withTitle: "Run Review Now", action: #selector(runReviewAction), keyEquivalent: "").target = self
-        watcherMenu.addItem(withTitle: "Open Latest Review", action: #selector(openLatestReviewAction), keyEquivalent: "").target = self
-        watcherMenu.addItem(withTitle: "Open Data Folder", action: #selector(openWatcherFolderAction), keyEquivalent: "").target = self
-        menu.setSubmenu(watcherMenu, for: watcherRootItem)
-        menu.addItem(withTitle: "Copy Prompt for Latest Capture", action: #selector(copyCaptureAction), keyEquivalent: "").target = self
-        inboxMenuItem = menu.addItem(withTitle: "No Queued Messages for Claude", action: nil, keyEquivalent: "")
-        let voiceTargetItem = menu.addItem(withTitle: "Voice Goes To", action: nil, keyEquivalent: "")
-        claudeSessionsMenu = NSMenu(title: "Voice Goes To")
-        claudeSessionsMenu.delegate = self
-        menu.setSubmenu(claudeSessionsMenu, for: voiceTargetItem)
-        menu.addItem(withTitle: "Annotate Screen", action: #selector(annotateAction), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Show Next Queue", action: #selector(showQueueAction), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Edit Next Queue…", action: #selector(editQueueAction), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Show Chat", action: #selector(chatAction), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Dictation History", action: #selector(historyAction), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Pair Phone", action: #selector(pairPhoneAction), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Permissions…", action: #selector(permissionsAction), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Settings…", action: #selector(settingsAction), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Voice Flow", action: #selector(quitAction), keyEquivalent: "").target = self
-        menu.delegate = self
-        mainMenu = menu
+        menu = Self.makeMenu(target: self)
+        statusMenuItem = menu.items.first
         statusItem.menu = menu
+    }
+
+    static func makeMenu(target: AnyObject?) -> NSMenu {
+        let menu = NSMenu()
+        let status = menu.addItem(withTitle: "Voice Flow — Loading…", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Open Voice Flow", action: #selector(chatAction), keyEquivalent: "").target = target
+        menu.addItem(withTitle: "Annotate Screen", action: #selector(annotateAction), keyEquivalent: "").target = target
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Pair Phone", action: #selector(pairPhoneAction), keyEquivalent: "").target = target
+        menu.addItem(withTitle: "Permissions…", action: #selector(permissionsAction), keyEquivalent: "").target = target
+        menu.addItem(withTitle: "Settings…", action: #selector(settingsAction), keyEquivalent: ",").target = target
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Voice Flow", action: #selector(quitAction), keyEquivalent: "q").target = target
+        return menu
     }
 
     func setState(_ state: AppState) {
         statusMenuItem?.title = "Voice Flow — \(Theme.stateLabel(state))"
     }
 
-    func setSessionActive(_ active: Bool) {
-        sessionMenuItem?.title = active ? "End Continuous Capture" : "Start Continuous Capture"
-        sessionMenuItem?.state = active ? .on : .off
-    }
-
-    func setWatcherActive(_ active: Bool) {
-        watcherToggleItem?.state = active ? .on : .off
-    }
-
-    @objc private func historyAction() { onShowHistory?() }
     @objc private func permissionsAction() { onShowPermissions?() }
     @objc private func pairPhoneAction() { onPairPhone?() }
     @objc private func settingsAction() { onShowSettings?() }
-    @objc private func toggleSessionAction() { onToggleSession?() }
-    @objc private func toggleWatcherAction() { onToggleWatcher?() }
-    @objc private func runReviewAction() { onRunReview?() }
-    @objc private func openLatestReviewAction() { onOpenLatestReview?() }
-    @objc private func openWatcherFolderAction() { onOpenWatcherFolder?() }
-    @objc private func copyCaptureAction() { onCopyCapturePrompt?() }
-    @objc private func copyInboxAction() { onCopyInbox?() }
     @objc private func annotateAction() { onToggleAnnotate?() }
-    @objc private func showQueueAction() { onShowQueue?() }
-    @objc private func editQueueAction() { NextQueue.shared?.showEditor() }
     @objc private func chatAction() { onShowChat?() }
     @objc private func quitAction() { onQuit?() }
-    @objc private func selectClaudeSessionAction(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        onSelectClaudeSession?(id)
-    }
-}
-
-extension MenuBarManager: NSMenuDelegate {
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        if menu === mainMenu {
-            let count = inboxCountProvider?() ?? 0
-            if count > 0 {
-                inboxMenuItem.title = "Copy \(count) Queued Message\(count == 1 ? "" : "s") for Claude"
-                inboxMenuItem.action = #selector(copyInboxAction)
-                inboxMenuItem.target = self
-            } else {
-                inboxMenuItem.title = "No Queued Messages for Claude"
-                inboxMenuItem.action = nil
-                inboxMenuItem.target = nil
-            }
-            return
-        }
-        if menu === watcherMenu {
-            watcherStatusItem.title = watcherStatusProvider?() ?? "Off"
-            return
-        }
-        guard menu === claudeSessionsMenu else { return }
-        menu.removeAllItems()
-        let sessions = claudeSessionsProvider?() ?? []
-        guard !sessions.isEmpty else {
-            let empty = menu.addItem(withTitle: "No Claude Code sessions connected", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            return
-        }
-        for session in sessions {
-            let item = menu.addItem(withTitle: session.title,
-                                    action: #selector(selectClaudeSessionAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = session.id
-            item.state = session.isTarget ? .on : .off
-        }
-    }
 }
 
 class FloatingIndicator: NSObject {
@@ -1166,27 +1062,26 @@ struct HistoryEntry: Codable {
 final class DictationsView: NSView, NSGestureRecognizerDelegate {
     /// Synchronous portable persistence hook, installed by the cloud adapter.
     static var onPersist: (([HistoryEntry]) -> Void)?
-    /// The Inbox filters — views over HistoryEntry.destination.
-    private enum InboxFilter: Int, CaseIterable {
-        case all, kept, pasted, assistant
+    enum InboxFilter: Int, CaseIterable {
+        case all, kept, failed
         var label: String {
             switch self {
-            case .all: return "All"; case .kept: return "Kept"
-            case .pasted: return "Pasted"; case .assistant: return "Assistant"
+            case .all: return "All"; case .kept: return "Kept"; case .failed: return "Failed"
             }
         }
         func matches(_ entry: HistoryEntry) -> Bool {
             switch self {
             case .all: return true
             case .kept: return entry.effectiveDestination == .kept
-            case .pasted: return entry.effectiveDestination == .pasted
-            case .assistant: return entry.effectiveDestination == .assistant
+            case .failed: return false
             }
         }
+        var showsRecordings: Bool { self != .kept }
     }
 
     private var entries: [HistoryEntry] = []
-    private var filter: InboxFilter = .all
+    private(set) var filter: InboxFilter = .all
+    var pasteboard: NSPasteboard = Desktop.pasteboard
     private var chipButtons: [NSButton] = []
     private var contentStack: NSView!          // flipped document view
     private var emptyView: NSView!
@@ -1201,6 +1096,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     var unrevisitedCount: Int { entries.filter { $0.isUnrevisited }.count + undelivered.count }
     var onRetryRecording: ((UUID) -> Void)?
     var onDeleteRecording: ((UUID) -> Void)?
+    var onPlayRecording: ((UUID) -> Void)?
     var undelivered: [PendingRecording] = [] {
         didSet {
             styleChips()
@@ -1235,12 +1131,11 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             let chip = PaddedInlineButton(title: f.label, target: self, action: #selector(chipTapped(_:)))
             chip.tag = f.rawValue
             chip.isBordered = false
-            chip.font = .systemFont(ofSize: 10.5, weight: .semibold)
             chip.wantsLayer = true
-            chip.layer?.cornerRadius = 10
+            chip.layer?.cornerRadius = 11
             chip.layer?.borderWidth = 1
             chip.translatesAutoresizingMaskIntoConstraints = false
-            chip.heightAnchor.constraint(equalToConstant: 20).isActive = true
+            chip.heightAnchor.constraint(equalToConstant: 22).isActive = true
             chipButtons.append(chip)
             chipsRow.addArrangedSubview(chip)
         }
@@ -1263,8 +1158,8 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         addSubview(scrollView)
 
         NSLayoutConstraint.activate([
-            chipsRow.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            chipsRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            chipsRow.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            chipsRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             scrollView.topAnchor.constraint(equalTo: chipsRow.bottomAnchor, constant: 8),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
@@ -1274,21 +1169,34 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     }
 
     private func styleChips() {
+        let keptUnread = entries.filter { $0.isUnrevisited }.count
         for chip in chipButtons {
-            let isOn = chip.tag == filter.rawValue
-            if chip.tag == InboxFilter.kept.rawValue, unrevisitedCount > 0 {
-                chip.title = "Kept \(unrevisitedCount)"
-            } else if chip.tag == InboxFilter.kept.rawValue {
-                chip.title = "Kept"
+            guard let item = InboxFilter(rawValue: chip.tag) else { continue }
+            let isOn = item == filter
+            let count = item == .kept ? keptUnread : item == .failed ? undelivered.count : 0
+            let title = count > 0 ? "\(item.label)  \(count)" : item.label
+            let attributed = NSMutableAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                .foregroundColor: isOn ? Theme.bg : Theme.text2,
+            ])
+            if count > 0 {
+                attributed.addAttribute(.foregroundColor, value: isOn ? Theme.bg : item == .failed ? Theme.coral : Theme.accent,
+                                        range: NSRange(location: item.label.count + 2, length: title.count - item.label.count - 2))
             }
-            chip.contentTintColor = isOn ? Theme.bg : Theme.text2
-            chip.layer?.backgroundColor = isOn ? Theme.accent.cgColor : NSColor.clear.cgColor
-            chip.layer?.borderColor = isOn ? Theme.accent.cgColor : Theme.borderHover.cgColor
+            chip.attributedTitle = attributed
+            chip.layer?.backgroundColor = isOn ? Theme.text.cgColor : NSColor.clear.cgColor
+            chip.layer?.borderColor = isOn ? Theme.text.cgColor : Theme.border.cgColor
+            chip.setAccessibilityLabel("Show \(item.label)")
+            chip.setAccessibilityValue(isOn ? "Selected" : "")
         }
     }
 
     @objc private func chipTapped(_ sender: NSButton) {
-        filter = InboxFilter(rawValue: sender.tag) ?? .all
+        select(InboxFilter(rawValue: sender.tag) ?? .all)
+    }
+
+    func select(_ next: InboxFilter) {
+        filter = next
         styleChips()
         rebuildContent()
     }
@@ -1388,7 +1296,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             .filter { filter.matches($0.element) }
             .prefix(renderCap)
 
-        let waiting = filter == .all || filter == .kept ? undelivered : []
+        let waiting = filter.showsRecordings ? undelivered : []
         if visible.isEmpty && waiting.isEmpty {
             contentStack.addSubview(emptyView)
             NSLayoutConstraint.activate([
@@ -1405,7 +1313,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             card.translatesAutoresizingMaskIntoConstraints = false
             contentStack.addSubview(card)
             NSLayoutConstraint.activate([
-                card.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+                card.topAnchor.constraint(equalTo: topAnchor, constant: card is InboxCard ? 1 : 6),
                 card.leadingAnchor.constraint(equalTo: contentStack.leadingAnchor),
                 card.trailingAnchor.constraint(equalTo: contentStack.trailingAnchor),
             ])
@@ -1421,53 +1329,56 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     private func makeUndeliveredCard(_ recording: PendingRecording) -> NSView {
         let card = NSView()
         card.wantsLayer = true
-        card.layer?.cornerRadius = 8
-        card.layer?.backgroundColor = Theme.card.cgColor
+        card.layer?.cornerRadius = 10
+        card.layer?.backgroundColor = Theme.coral.withAlphaComponent(0.08).cgColor
         card.layer?.borderWidth = 1
-        card.layer?.borderColor = Theme.accent.cgColor
+        card.layer?.borderColor = Theme.coral.withAlphaComponent(0.35).cgColor
+        card.setAccessibilityElement(true)
+        card.setAccessibilityRole(.group)
+        card.setAccessibilityLabel("Recording not sent")
 
-        let when = recording.recordedAt.formatted(date: .abbreviated, time: .shortened)
-        let title = NSTextField(labelWithString: "Not sent: \(Int(recording.seconds.rounded())) s recording, \(when)")
+        let wave = NSImageView(image: NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) ?? NSImage())
+        wave.contentTintColor = Theme.coral
+        let total = Int(recording.seconds.rounded())
+        let title = NSTextField(labelWithString: "Not sent")
         title.font = .systemFont(ofSize: 13, weight: .medium)
         title.textColor = Theme.text
+        let length = NSTextField(labelWithString: "· \(total / 60):\(String(format: "%02d", total % 60))")
+        length.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+        length.textColor = Theme.text3
         var reason = "Not transcribed yet"
         if case .failed(let message) = recording.status { reason = message }
-        let detail = NSTextField(wrappingLabelWithString: reason)
-        detail.font = .systemFont(ofSize: 12)
-        detail.textColor = Theme.text2
-        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let words = NSStackView(views: [title, detail])
-        words.orientation = .vertical
-        words.alignment = .leading
-        words.spacing = 2
+        card.toolTip = "\(reason) · recorded \(recording.recordedAt.formatted(date: .abbreviated, time: .shortened))"
 
-        let delete = undeliveredButton("Delete", #selector(deleteClicked(_:)), for: recording,
-                                       color: Theme.text2, toolTip: "Delete this recording for good")
+        let play = undeliveredButton("▶ Play", #selector(playClicked(_:)), for: recording,
+                                     style: .bordered, toolTip: "Listen to this recording")
         let retry = undeliveredButton("Send again", #selector(retryClicked(_:)), for: recording,
-                                      color: Theme.accent, toolTip: "Transcribe this recording into your Inbox")
-        let row = NSStackView(views: [words, NSView(), delete, retry])
-        row.spacing = 10
+                                      style: .filled, toolTip: "Transcribe this recording into your Inbox")
+        let discard = undeliveredButton("Discard", #selector(deleteClicked(_:)), for: recording,
+                                        style: .quiet, toolTip: "Delete this recording for good")
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [wave, title, length, spacer, play, retry, discard])
+        row.spacing = 8
+        row.setCustomSpacing(4, after: title)
+        row.alignment = .centerY
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
         ])
         return card
     }
 
     private func undeliveredButton(_ title: String, _ action: Selector, for recording: PendingRecording,
-                                   color: NSColor, toolTip: String) -> NSButton {
-        let button = PaddedInlineButton(title: title, target: self, action: action)
-        button.isBordered = false
-        button.font = .systemFont(ofSize: 12, weight: .semibold)
-        button.contentTintColor = color
+                                   style: PanelButton.Style, toolTip: String) -> NSButton {
+        let button = PanelButton(title, style: style, target: self, action: action)
         button.identifier = NSUserInterfaceItemIdentifier(recording.id.uuidString)
         button.toolTip = toolTip
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
         return button
     }
 
@@ -1476,10 +1387,16 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         onDeleteRecording?(id)
     }
 
+    @objc private func playClicked(_ sender: NSButton) {
+        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
+        onPlayRecording?(id)
+    }
+
     @objc private func retryClicked(_ sender: NSButton) {
         guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
         sender.isEnabled = false
-        sender.title = "Sending…"
+        sender.attributedTitle = NSAttributedString(string: "Sending…", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Theme.bg])
         onRetryRecording?(id)
     }
 
@@ -1488,32 +1405,51 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         card.entryIndex = index
         card.wantsLayer = true
         card.layer?.cornerRadius = 8
-        card.layer?.backgroundColor = Theme.card.cgColor
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = Theme.border.cgColor
         let attachments = entry.attachments ?? []
         card.toolTip = attachments.isEmpty ? "Click to copy" : "Click to copy text + image"
+        card.setAccessibilityElement(true)
+        card.setAccessibilityRole(.button)
+        card.setAccessibilityLabel(entry.text)
 
-        let textLabel = NSTextField(wrappingLabelWithString: entry.text)
+        let textLabel = NSTextField(labelWithString: entry.text.replacingOccurrences(of: "\n", with: " "))
         textLabel.font = .systemFont(ofSize: 13)
-        // Unrevisited brain dumps read bright; everything else is quiet.
         textLabel.textColor = entry.isUnrevisited ? Theme.text : Theme.text2
-        textLabel.maximumNumberOfLines = 0
+        textLabel.lineBreakMode = .byTruncatingTail
+        textLabel.maximumNumberOfLines = 1
         textLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         card.textLabel = textLabel
 
         let row = NSStackView()
         row.orientation = .horizontal
-        row.alignment = .top
-        row.spacing = 10
+        row.alignment = .centerY
+        row.spacing = 8
+        row.distribution = .fill
         row.translatesAutoresizingMaskIntoConstraints = false
-        if let thumbnail = HistoryAttachmentThumbnail(paths: attachments) {
-            row.addArrangedSubview(thumbnail)
+        if !attachments.isEmpty {
+            let image = NSImageView(image: NSImage(systemSymbolName: "photo", accessibilityDescription: "Has image")?
+                .withSymbolConfiguration(.init(pointSize: 11, weight: .regular)) ?? NSImage())
+            image.contentTintColor = Theme.text3
+            row.addArrangedSubview(image)
         }
         row.addArrangedSubview(textLabel)
-        textLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        // Hover-only "Continue" (ticket #36): dictate more into this entry.
+        let copied = NSTextField(labelWithString: "Copied")
+        copied.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        copied.textColor = Theme.accent
+        copied.isHidden = true
+        copied.setContentHuggingPriority(.required, for: .horizontal)
+        row.addArrangedSubview(copied)
+        card.copiedLabel = copied
+
+        let time = NSTextField(labelWithString: entry.time)
+        time.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        time.textColor = Theme.text3
+        time.setContentHuggingPriority(.required, for: .horizontal)
+        time.setContentCompressionResistancePriority(.required, for: .horizontal)
+        row.addArrangedSubview(time)
+        card.timeLabel = time
+
         let continueBtn = PaddedInlineButton(title: "Continue", target: self,
                                              action: #selector(continueClicked(_:)))
         continueBtn.setButtonType(.toggle)
@@ -1524,29 +1460,31 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         let continuationActive = entry.id == activeContinuationEntryId
         continueBtn.state = continuationActive ? .on : .off
         continueBtn.title = continuationActive ? "Stop" : "Continue"
-        continueBtn.alphaValue = continuationActive ? 1 : 0
-        continueBtn.setContentHuggingPriority(.required, for: .horizontal)
-        continueBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        row.addArrangedSubview(continueBtn)
+        continueBtn.translatesAutoresizingMaskIntoConstraints = false
         card.hoverAction = continueBtn
+        card.setActionRevealed(continuationActive)
 
         card.addSubview(row)
+        card.addSubview(continueBtn)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+            card.heightAnchor.constraint(equalToConstant: 36),
+            row.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+            continueBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            continueBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(cardClicked(_:)))
         click.delegate = self
         card.addGestureRecognizer(click)
+        card.onPress = { [weak self, weak card] in
+            guard let self, let card else { return }
+            self.copy(card)
+        }
         return card
     }
 
-    /// Let a click over the VISIBLE Continue button reach the button itself
-    /// (native press + action) instead of being consumed by the card's
-    /// copy recognizer. An invisible button never captures the click.
     func gestureRecognizerShouldBegin(_ gesture: NSGestureRecognizer) -> Bool {
         guard let card = gesture.view as? InboxCard,
               let btn = card.hoverAction, btn.alphaValue > 0.5,
@@ -1554,27 +1492,18 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         return !btn.frame.contains(gesture.location(in: host))
     }
 
-    /// Click = copy (green flash) and, for an unrevisited brain dump,
-    /// mark it revisited.
     @objc private func cardClicked(_ gesture: NSClickGestureRecognizer) {
-        guard let card = gesture.view as? InboxCard,
-              card.entryIndex >= 0, card.entryIndex < entries.count else { return }
-        // A click on the hover Continue button belongs to the button, not
-        // the card's copy behavior.
+        guard let card = gesture.view as? InboxCard else { return }
         if let btn = card.hoverAction, let host = btn.superview,
            btn.frame.contains(gesture.location(in: host)) { return }
+        copy(card)
+    }
+
+    private func copy(_ card: InboxCard) {
+        guard card.entryIndex >= 0, card.entryIndex < entries.count else { return }
         let entry = entries[card.entryIndex]
-
-        CaptureClipboard.copy(text: entry.text, attachmentPaths: entry.attachments ?? [],
-                              to: Desktop.pasteboard)
-
-        card.layer?.backgroundColor = NSColor(r: 120, g: 180, b: 100, a: 15).cgColor
-        card.layer?.borderColor = NSColor(r: 120, g: 180, b: 100, a: 30).cgColor
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            card.layer?.backgroundColor = Theme.card.cgColor
-            card.layer?.borderColor = Theme.border.cgColor
-        }
-
+        CaptureClipboard.copy(text: entry.text, attachmentPaths: entry.attachments ?? [], to: pasteboard)
+        card.showCopied()
         if entry.isUnrevisited {
             entries[card.entryIndex].seen = true
             DictationsView.saveEntries(entries)
@@ -1772,7 +1701,7 @@ final class MessagesView: NSView {
             card.translatesAutoresizingMaskIntoConstraints = false
             contentStack.addSubview(card)
             NSLayoutConstraint.activate([
-                card.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+                card.topAnchor.constraint(equalTo: topAnchor, constant: card is InboxCard ? 1 : 6),
                 card.leadingAnchor.constraint(equalTo: contentStack.leadingAnchor),
                 card.trailingAnchor.constraint(equalTo: contentStack.trailingAnchor),
             ])
@@ -1906,311 +1835,246 @@ final class TTSView: NSView {
     var onSeek: ((Double) -> Void)?
     var onStop: (() -> Void)?
 
-    private var ttsStatusLabel: NSTextField!
-    private var ttsServerLabel: NSTextField!
-    private var ttsVoicePopup: NSPopUpButton!
-    private var ttsStylePresetPopup: NSPopUpButton!
-    private var ttsSpeedSlider: NSSlider!
-    private var ttsSpeedValueLabel: NSTextField!
-    private var ttsTimelineSlider: NSSlider!
-    private var ttsTimelineValueLabel: NSTextField!
-    private var ttsInstructionsField: NSTextField!
-    private var ttsTextView: NSTextView!
-    private var ttsSpeakButton: NSButton!
-    private var ttsTimelineIsUpdating = false
+    private let statusLabel = NSTextField(labelWithString: "Idle")
+    private let placeholder = NSTextField(labelWithString: "Paste or type text to read aloud")
+    private let voicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let speedLabel = NSTextField(labelWithString: "")
+    private let timelineSlider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let timeLabel = NSTextField(labelWithString: "0:00 / 0:00")
+    private let textView = NSTextView(frame: .zero)
+    private var speakButton: PanelButton!
+    private var speed = UserSettings.shared.ttsSpeed
+    private var instructions = UserSettings.shared.ttsInstructions
+    private var timelineIsUpdating = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         setupUI()
-        updateTTSSpeedLabel()
+        updateSpeedLabel()
     }
     required init?(coder: NSCoder) { fatalError() }
     convenience init() { self.init(frame: .zero) }
 
     private func setupUI() {
-        let ttsHeader = NSStackView()
-        ttsHeader.orientation = .horizontal
-        ttsHeader.spacing = 8
-        ttsHeader.translatesAutoresizingMaskIntoConstraints = false
-
-        let ttsLabel = NSTextField(labelWithString: "TEXT TO SPEECH")
-        ttsLabel.font = .systemFont(ofSize: 10, weight: .semibold)
-        ttsLabel.textColor = Theme.text3
-
-        let ttsHeaderSpacer = NSView()
-        ttsHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        ttsStatusLabel = NSTextField(labelWithString: "Idle")
-        ttsStatusLabel.font = .systemFont(ofSize: 10, weight: .medium)
-        ttsStatusLabel.textColor = Theme.text3
-
-        ttsHeader.addArrangedSubview(ttsLabel)
-        ttsHeader.addArrangedSubview(ttsHeaderSpacer)
-        ttsHeader.addArrangedSubview(ttsStatusLabel)
-
-        ttsVoicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        reloadTTSVoices()
-        ttsVoicePopup.target = self
-        ttsVoicePopup.action = #selector(ttsControlsChanged)
-        ttsVoicePopup.setAccessibilityLabel("Speech voice")
-
-        ttsStylePresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        ttsStylePresetPopup.addItem(withTitle: "Quick styles…")
-        for preset in TTSStylePresets {
-            ttsStylePresetPopup.addItem(withTitle: preset.title)
-        }
-        ttsStylePresetPopup.selectItem(at: 0)
-        ttsStylePresetPopup.target = self
-        ttsStylePresetPopup.action = #selector(ttsStylePresetChanged)
-        ttsStylePresetPopup.setAccessibilityLabel("Speech style preset")
-
-        ttsSpeedSlider = NSSlider(value: UserSettings.shared.ttsSpeed, minValue: 0.25, maxValue: 4.0, target: self, action: #selector(ttsControlsChanged))
-        ttsSpeedSlider.numberOfTickMarks = 16
-        ttsSpeedSlider.allowsTickMarkValuesOnly = false
-        ttsSpeedSlider.setAccessibilityLabel("Speech speed")
-
-        ttsSpeedValueLabel = NSTextField(labelWithString: "")
-        ttsSpeedValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        ttsSpeedValueLabel.textColor = Theme.text2
-
-        ttsTimelineSlider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: self, action: #selector(ttsTimelineChanged))
-        ttsTimelineSlider.isEnabled = false
-        ttsTimelineSlider.isContinuous = true
-        ttsTimelineSlider.setAccessibilityLabel("Speech playback position")
-
-        ttsTimelineValueLabel = NSTextField(labelWithString: "00:00 / 00:00")
-        ttsTimelineValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        ttsTimelineValueLabel.textColor = Theme.text2
-
-        ttsSpeakButton = NSButton(title: "Speak", target: self, action: #selector(ttsSpeakClicked))
-        ttsSpeakButton.bezelStyle = .rounded
-
-        let ttsStopButton = NSButton(title: "Stop", target: self, action: #selector(ttsStopClicked))
-        ttsStopButton.bezelStyle = .rounded
-
-        let ttsClearButton = NSButton(title: "Clear", target: self, action: #selector(ttsClearClicked))
-        ttsClearButton.bezelStyle = .rounded
-
-        let controlsRow = NSGridView(numberOfColumns: 2, rows: 0)
-        controlsRow.rowSpacing = 10
-        controlsRow.columnSpacing = 10
-
-        let speedRow = NSStackView(views: [ttsSpeedSlider, ttsSpeedValueLabel])
-        speedRow.orientation = .horizontal
-        speedRow.spacing = 8
-
-        let timelineRow = NSStackView(views: [ttsTimelineSlider, ttsTimelineValueLabel])
-        timelineRow.orientation = .horizontal
-        timelineRow.spacing = 8
-
-        let buttonRow = NSStackView(views: [ttsSpeakButton, ttsStopButton, ttsClearButton])
-        buttonRow.orientation = .horizontal
-        buttonRow.spacing = 8
-
-        ttsInstructionsField = NSTextField(frame: .zero)
-        ttsInstructionsField.stringValue = UserSettings.shared.ttsInstructions
-        ttsInstructionsField.placeholderString = DefaultTTSInstructions
-        ttsInstructionsField.target = self
-        ttsInstructionsField.action = #selector(ttsControlsChanged)
-        ttsInstructionsField.setAccessibilityLabel("Speech style instructions")
-        controlsRow.addRow(with: [gridLabel("Voice:"), ttsVoicePopup])
-        controlsRow.addRow(with: [gridLabel("Preset:"), ttsStylePresetPopup])
-        controlsRow.addRow(with: [gridLabel("Speed:"), speedRow])
-        controlsRow.addRow(with: [gridLabel("Style:"), ttsInstructionsField])
-        controlsRow.addRow(with: [gridLabel("Actions:"), buttonRow])
-        controlsRow.addRow(with: [gridLabel("Timeline:"), timelineRow])
-        controlsRow.translatesAutoresizingMaskIntoConstraints = false
-
-        ttsServerLabel = NSTextField(labelWithString: "Paste or type text below to read it aloud.")
-        ttsServerLabel.font = .systemFont(ofSize: 11)
-        ttsServerLabel.textColor = Theme.text3
-        ttsServerLabel.lineBreakMode = .byWordWrapping
-        ttsServerLabel.maximumNumberOfLines = 0
-        ttsServerLabel.translatesAutoresizingMaskIntoConstraints = false
-
         let textScroll = NSScrollView()
         textScroll.drawsBackground = false
         textScroll.hasVerticalScroller = true
         textScroll.scrollerStyle = .overlay
         textScroll.translatesAutoresizingMaskIntoConstraints = false
+        let textBox = NSView()
+        textBox.wantsLayer = true
+        textBox.layer?.cornerRadius = 10
+        textBox.layer?.borderWidth = 1
+        textBox.layer?.borderColor = Theme.border.cgColor
+        textBox.layer?.backgroundColor = Theme.bgLighter.cgColor
+        textBox.translatesAutoresizingMaskIntoConstraints = false
+        textBox.addSubview(textScroll)
 
-        ttsTextView = NSTextView(frame: .zero)
-        ttsTextView.isRichText = false
-        ttsTextView.isAutomaticQuoteSubstitutionEnabled = false
-        ttsTextView.isAutomaticDashSubstitutionEnabled = false
-        ttsTextView.isAutomaticTextCompletionEnabled = false
-        ttsTextView.font = .systemFont(ofSize: 13)
-        ttsTextView.textColor = Theme.text
-        ttsTextView.backgroundColor = Theme.bgLighter
-        ttsTextView.insertionPointColor = Theme.accent
-        ttsTextView.isHorizontallyResizable = false
-        ttsTextView.isVerticallyResizable = true
-        ttsTextView.minSize = NSSize(width: 0, height: 0)
-        ttsTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        ttsTextView.textContainer?.widthTracksTextView = true
-        ttsTextView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        ttsTextView.string = ""
-        ttsTextView.setAccessibilityLabel("Text to read aloud")
-        ttsTextView.textContainerInset = NSSize(width: 12, height: 12)
-        textScroll.documentView = ttsTextView
-        textScroll.contentView.postsBoundsChangedNotifications = true
+        textView.isRichText = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextCompletionEnabled = false
+        textView.font = .systemFont(ofSize: 13)
+        textView.textColor = Theme.text
+        textView.drawsBackground = false
+        textView.insertionPointColor = Theme.accent
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainerInset = NSSize(width: 8, height: 10)
+        textView.setAccessibilityLabel("Text to read aloud")
+        textScroll.documentView = textView
+        NotificationCenter.default.addObserver(self, selector: #selector(textChanged),
+                                               name: NSText.didChangeNotification, object: textView)
 
-        addSubview(ttsHeader)
-        addSubview(controlsRow)
-        addSubview(ttsServerLabel)
-        addSubview(textScroll)
+        placeholder.font = .systemFont(ofSize: 13)
+        placeholder.textColor = Theme.text3
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+
+        statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        statusLabel.textColor = Theme.text3
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        timelineSlider.target = self
+        timelineSlider.action = #selector(timelineChanged)
+        timelineSlider.isEnabled = false
+        timelineSlider.isContinuous = true
+        timelineSlider.controlSize = .small
+        timelineSlider.setAccessibilityLabel("Speech playback position")
+
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        timeLabel.textColor = Theme.text3
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let timeline = NSStackView(views: [statusLabel, timelineSlider, timeLabel])
+        timeline.orientation = .horizontal
+        timeline.spacing = 10
+        timeline.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
+
+        reloadTTSVoices()
+        voicePopup.target = self
+        voicePopup.action = #selector(controlsChanged)
+        voicePopup.controlSize = .small
+        voicePopup.font = .systemFont(ofSize: 12)
+        voicePopup.setAccessibilityLabel("Speech voice")
+
+        let slower = PanelButton("−", style: .quiet, target: self, action: #selector(slowerClicked))
+        slower.setAccessibilityLabel("Slower")
+        let faster = PanelButton("+", style: .quiet, target: self, action: #selector(fasterClicked))
+        faster.setAccessibilityLabel("Faster")
+        speedLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        speedLabel.textColor = Theme.text2
+        speedLabel.setAccessibilityLabel("Speaking speed")
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        speakButton = PanelButton("Play", style: .filled, target: self, action: #selector(speakClicked))
+        let controls = NSStackView(views: [
+            voicePopup, slower, speedLabel, faster, spacer,
+            PanelButton("Clear", style: .quiet, target: self, action: #selector(clearClicked)),
+            PanelButton("Stop", style: .bordered, target: self, action: #selector(stopClicked)),
+            speakButton,
+        ])
+        controls.orientation = .horizontal
+        controls.spacing = 4
+        controls.setCustomSpacing(10, after: voicePopup)
+        controls.setCustomSpacing(8, after: controls.views[5])
+        controls.setCustomSpacing(8, after: controls.views[6])
+        controls.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(textBox)
+        addSubview(placeholder)
+        addSubview(timeline)
+        addSubview(controls)
 
         NSLayoutConstraint.activate([
-            ttsHeader.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            ttsHeader.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            ttsHeader.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            textBox.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            textBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            textBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            textScroll.topAnchor.constraint(equalTo: textBox.topAnchor, constant: 1),
+            textScroll.leadingAnchor.constraint(equalTo: textBox.leadingAnchor, constant: 1),
+            textScroll.trailingAnchor.constraint(equalTo: textBox.trailingAnchor, constant: -1),
+            textScroll.bottomAnchor.constraint(equalTo: textBox.bottomAnchor, constant: -1),
+            placeholder.topAnchor.constraint(equalTo: textBox.topAnchor, constant: 11),
+            placeholder.leadingAnchor.constraint(equalTo: textBox.leadingAnchor, constant: 14),
 
-            controlsRow.topAnchor.constraint(equalTo: ttsHeader.bottomAnchor, constant: 12),
-            controlsRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            controlsRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            timeline.topAnchor.constraint(equalTo: textBox.bottomAnchor, constant: 10),
+            timeline.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            timeline.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
 
-            ttsServerLabel.topAnchor.constraint(equalTo: controlsRow.bottomAnchor, constant: 12),
-            ttsServerLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            ttsServerLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-
-            textScroll.topAnchor.constraint(equalTo: ttsServerLabel.bottomAnchor, constant: 10),
-            textScroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            textScroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            textScroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            controls.topAnchor.constraint(equalTo: timeline.bottomAnchor, constant: 10),
+            controls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            controls.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
         ])
-    }
-
-    private func gridLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = Theme.text2
-        return label
     }
 
     func currentTTSRequest() -> TTSRequest {
         TTSRequest(
-            text: ttsTextView?.string ?? "",
-            voice: ttsVoicePopup?.selectedItem?.title ?? UserSettings.shared.speechProvider.chosenVoice,
-            speed: ttsSpeedSlider?.doubleValue ?? UserSettings.shared.ttsSpeed,
-            instructions: ttsInstructionsField?.stringValue ?? UserSettings.shared.ttsInstructions
+            text: textView.string,
+            voice: voicePopup.selectedItem?.title ?? UserSettings.shared.speechProvider.chosenVoice,
+            speed: speed,
+            instructions: instructions
         ).normalized()
     }
 
     func reloadTTSVoices() {
         let provider = UserSettings.shared.speechProvider
-        ttsVoicePopup?.removeAllItems()
-        ttsVoicePopup?.addItems(withTitles: provider.voices.map(\.id))
-        ttsVoicePopup?.selectItem(withTitle: provider.chosenVoice)
+        voicePopup.removeAllItems()
+        voicePopup.addItems(withTitles: provider.voices.map(\.id))
+        voicePopup.selectItem(withTitle: provider.chosenVoice)
     }
 
     func reloadTTSControls() {
         reloadTTSVoices()
-        ttsSpeedSlider?.doubleValue = UserSettings.shared.ttsSpeed
-        ttsInstructionsField?.stringValue = UserSettings.shared.ttsInstructions
-        updateTTSSpeedLabel()
+        speed = UserSettings.shared.ttsSpeed
+        instructions = UserSettings.shared.ttsInstructions
+        updateSpeedLabel()
     }
 
     func applyTTSRequest(_ request: TTSRequest) {
         let normalized = request.normalized()
         reloadTTSVoices()
-        ttsTextView?.string = normalized.text
-        ttsVoicePopup?.selectItem(withTitle: normalized.voice)
-        ttsSpeedSlider?.doubleValue = normalized.speed
-        ttsInstructionsField?.stringValue = normalized.instructions
-        updateTTSSpeedLabel()
-        persistTTSControls()
+        textView.string = normalized.text
+        voicePopup.selectItem(withTitle: normalized.voice)
+        speed = normalized.speed
+        instructions = normalized.instructions
+        updateSpeedLabel()
+        textChanged()
+        persistControls()
     }
 
     func setTTSStatus(_ snapshot: TTSStatusSnapshot) {
-        ttsStatusLabel?.stringValue = snapshot.message
+        statusLabel.stringValue = snapshot.message
         switch snapshot.phase {
-        case .idle:
-            ttsStatusLabel?.textColor = Theme.text3
-        case .generating:
-            ttsStatusLabel?.textColor = Theme.accent
-        case .ready:
-            ttsStatusLabel?.textColor = Theme.text2
-        case .playing:
-            ttsStatusLabel?.textColor = NSColor(r: 120, g: 180, b: 100)
-        case .error:
-            ttsStatusLabel?.textColor = NSColor(r: 220, g: 90, b: 70)
+        case .idle, .ready: statusLabel.textColor = Theme.text3
+        case .generating, .playing: statusLabel.textColor = Theme.accent
+        case .error: statusLabel.textColor = Theme.coral
         }
-
-        ttsTimelineIsUpdating = true
+        timelineIsUpdating = true
         let duration = max(snapshot.duration, 0)
-        ttsTimelineSlider?.minValue = 0
-        ttsTimelineSlider?.maxValue = max(duration, 1)
-        ttsTimelineSlider?.doubleValue = min(snapshot.currentTime, duration)
-        ttsTimelineSlider?.isEnabled = snapshot.hasAudio && duration > 0
-        ttsTimelineIsUpdating = false
-        ttsTimelineValueLabel?.stringValue = "\(formatPlaybackTime(snapshot.currentTime)) / \(formatPlaybackTime(duration))"
-
-        let hasText = !(ttsTextView?.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        if snapshot.phase == .playing || snapshot.phase == .generating {
-            ttsSpeakButton?.title = "Pause"
-        } else if snapshot.hasAudio || hasText {
-            ttsSpeakButton?.title = "Play"
-        } else {
-            ttsSpeakButton?.title = "Speak"
-        }
+        timelineSlider.maxValue = max(duration, 1)
+        timelineSlider.doubleValue = min(snapshot.currentTime, duration)
+        timelineSlider.isEnabled = snapshot.hasAudio && duration > 0
+        timelineIsUpdating = false
+        timeLabel.stringValue = "\(Self.clock(snapshot.currentTime)) / \(Self.clock(duration))"
+        speakButton.label = snapshot.phase == .playing || snapshot.phase == .generating ? "Pause" : "Play"
     }
 
     func setTTSServerLabel(_ text: String) {
-        ttsServerLabel?.toolTip = text
-        ttsServerLabel?.setAccessibilityHelp(text)
+        statusLabel.toolTip = text
+        statusLabel.setAccessibilityHelp(text)
     }
 
-    private func updateTTSSpeedLabel() {
-        ttsSpeedValueLabel?.stringValue = String(format: "%.2fx", ttsSpeedSlider?.doubleValue ?? UserSettings.shared.ttsSpeed)
+    static func clock(_ value: Double) -> String {
+        let total = max(Int(value.rounded(.down)), 0)
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    private func formatPlaybackTime(_ value: Double) -> String {
-        let totalSeconds = max(Int(value.rounded(.down)), 0)
-        let minutes = totalSeconds / 60
-        let seconds = totalSeconds % 60
-        return String(format: "%02d:%02d", minutes, seconds)
+    private func updateSpeedLabel() {
+        speedLabel.stringValue = String(format: "%.1f×", speed)
     }
 
-    private func persistTTSControls() {
+    private func step(_ delta: Double) {
+        let next = ((speed + delta) * 10).rounded() / 10
+        speed = min(max(next, TTSRequest.speedRange.lowerBound), TTSRequest.speedRange.upperBound)
+        updateSpeedLabel()
+        persistControls()
+    }
+
+    private func persistControls() {
         let settings = UserSettings.shared
-        if let voice = ttsVoicePopup?.selectedItem?.title {
+        if let voice = voicePopup.selectedItem?.title {
             if settings.speechProvider == .gemini { settings.geminiSpeechVoice = voice } else { settings.ttsVoice = voice }
         }
-        settings.ttsSpeed = ttsSpeedSlider?.doubleValue ?? settings.ttsSpeed
-        settings.ttsInstructions = ttsInstructionsField?.stringValue ?? settings.ttsInstructions
+        settings.ttsSpeed = speed
+        settings.ttsInstructions = instructions
         settings.save()
     }
 
-    @objc private func ttsControlsChanged() {
-        updateTTSSpeedLabel()
-        persistTTSControls()
+    @objc private func textChanged() { placeholder.isHidden = !textView.string.isEmpty }
+    @objc private func controlsChanged() { persistControls() }
+    @objc private func slowerClicked() { step(-0.1) }
+    @objc private func fasterClicked() { step(0.1) }
+
+    @objc private func timelineChanged() {
+        guard !timelineIsUpdating else { return }
+        onSeek?(timelineSlider.doubleValue)
     }
 
-    @objc private func ttsStylePresetChanged() {
-        let index = ttsStylePresetPopup?.indexOfSelectedItem ?? 0
-        guard index > 0, index - 1 < TTSStylePresets.count else { return }
-        let preset = TTSStylePresets[index - 1]
-        ttsInstructionsField?.stringValue = preset.instructions
-        ttsStylePresetPopup?.selectItem(at: 0)
-        persistTTSControls()
-    }
+    @objc private func speakClicked() { onSpeak?(currentTTSRequest()) }
+    @objc private func stopClicked() { onStop?() }
 
-    @objc private func ttsTimelineChanged() {
-        guard !ttsTimelineIsUpdating else { return }
-        onSeek?(ttsTimelineSlider?.doubleValue ?? 0)
-    }
-
-    @objc private func ttsSpeakClicked() {
-        onSpeak?(currentTTSRequest())
-    }
-
-    @objc private func ttsStopClicked() {
-        onStop?()
-    }
-
-    @objc private func ttsClearClicked() {
-        ttsTextView?.string = ""
+    @objc private func clearClicked() {
+        textView.string = ""
+        textChanged()
     }
 }
 
@@ -2241,84 +2105,52 @@ final class PaddedInlineButton: NSButton {
     }
 }
 
-/// Inbox row: a hover card that knows which HistoryEntry it renders so a
-/// click can copy it and clear its unread state in place.
 final class InboxCard: HoverCardView {
     var entryIndex: Int = -1
     weak var textLabel: NSTextField?
-    /// Revealed on hover, hidden on exit (the Continue affordance, ticket #36).
+    weak var copiedLabel: NSTextField?
     weak var hoverAction: NSButton?
-    /// Scroll can move rows under a stationary cursor, firing enters without
-    /// matching exits — a single app-wide slot guarantees at most one revealed
-    /// button. A button mid-recording (state .on) stays visible regardless.
-    private static weak var revealedAction: NSButton?
+    weak var timeLabel: NSTextField?
+    var onPress: (() -> Void)?
+    private var copiedUntil: Date?
+
+    override func accessibilityPerformPress() -> Bool {
+        onPress?()
+        return onPress != nil
+    }
+
+    func showCopied() {
+        copiedLabel?.isHidden = false
+        layer?.backgroundColor = Theme.accentGlow.cgColor
+        let until = Date().addingTimeInterval(1.2)
+        copiedUntil = until
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.copiedUntil == until else { return }
+            self.copiedLabel?.isHidden = true
+            self.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+
+    private static weak var revealedCard: InboxCard?
+
+    func setActionRevealed(_ revealed: Bool) {
+        hoverAction?.alphaValue = revealed ? 1 : 0
+        timeLabel?.isHidden = revealed
+    }
 
     override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        if let previous = InboxCard.revealedAction, previous !== hoverAction,
-           previous.state != .on {
-            previous.alphaValue = 0
+        layer?.backgroundColor = Theme.card.cgColor
+        if let previous = InboxCard.revealedCard, previous !== self, previous.hoverAction?.state != .on {
+            previous.setActionRevealed(false)
         }
-        InboxCard.revealedAction = hoverAction
-        hoverAction?.alphaValue = 1
+        InboxCard.revealedCard = self
+        setActionRevealed(true)
     }
     override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        if let btn = hoverAction, btn.state != .on {
-            btn.alphaValue = 0
-        }
-        if InboxCard.revealedAction === hoverAction {
-            InboxCard.revealedAction = nil
-        }
+        if copiedUntil.map({ $0 < Date() }) ?? true { layer?.backgroundColor = NSColor.clear.cgColor }
+        if hoverAction?.state != .on { setActionRevealed(false) }
+        if InboxCard.revealedCard === self { InboxCard.revealedCard = nil }
     }
-}
-
-/// Compact first-image preview; continuous captures keep the narrow card and
-/// surface their remaining evidence as a count instead of a filmstrip.
-final class HistoryAttachmentThumbnail: NSView {
-    init?(paths: [String]) {
-        guard let first = paths.first(where: { NSImage(contentsOfFile: $0) != nil }),
-              let image = NSImage(contentsOfFile: first) else { return nil }
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        layer?.cornerRadius = 6
-        layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(r: 18, g: 16, b: 14).cgColor
-
-        let imageView = NSImageView(image: image)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(imageView)
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 72),
-            heightAnchor.constraint(equalToConstant: 50),
-            imageView.topAnchor.constraint(equalTo: topAnchor),
-            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
-        if paths.count > 1 {
-            let count = NSTextField(labelWithString: "+\(paths.count - 1)")
-            count.font = .systemFont(ofSize: 9, weight: .semibold)
-            count.textColor = Theme.text
-            count.alignment = .center
-            count.wantsLayer = true
-            count.layer?.backgroundColor = NSColor(r: 20, g: 18, b: 16, a: 210).cgColor
-            count.layer?.cornerRadius = 7
-            count.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(count)
-            NSLayoutConstraint.activate([
-                count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
-                count.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
-                count.widthAnchor.constraint(greaterThanOrEqualToConstant: 22),
-                count.heightAnchor.constraint(equalToConstant: 14),
-            ])
-        }
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
 }
 
 class FlippedView: NSView {
