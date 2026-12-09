@@ -127,9 +127,11 @@ swiftc swift/*.swift -framework Cocoa -framework AVFoundation -framework CoreGra
 ## Runtimes
 
 Three runtimes answer assistant turns and automations (`AgentRuntimeKind`):
-**Codex** (ChatGPT subscription; one long-lived `codex app-server` per
-owner — the assistant and the automations executor — ended on quit; `codex
-exec` only for the continuity router and as a fallback), **Claude
+**Codex** (ChatGPT subscription, over ACP: one long-lived pinned
+`codex-acp` adapter under Node per owner — the assistant and the automations
+executor — which runs the standalone Codex CLI's app-server and ends on quit;
+see `runtime/codex-acp/README.md`. The continuity router and speech cleanup
+still run their own one-shot `codex exec`), **Claude
 Code** (Claude subscription; `claude -p` per turn, sessions resumed by id,
 model from `claude_code_model`, effort from the shared ladder, permission
 mode from the trust profile: observe → plan, workspace → acceptEdits,
@@ -137,6 +139,16 @@ unattended → bypassPermissions), and **OpenCode** (OpenRouter key, kernel
 sandbox below). Codex and Claude Code rely on their CLIs' own sandboxes and
 permission systems, like Codex always has; their CLIs must be signed in
 (`codex login`, `claude` → /login) — Settings → Assistant shows the state.
+All three runtimes get the same Voice Flow tools (`AgentToolCatalog`), so the
+assistant can draw on the live screen. OpenCode loads them as projected tool
+files. Codex (ACP `session/new`) and Claude Code (`--mcp-config`) reach them
+as the private `voiceflow` HTTP MCP server at `/internal/mcp` on
+`AgentToolServer`, with the server bearer and a per-session capability that
+authorizes calls only while a turn runs. Codex selects one of four permission
+profiles per turn from the trust profile and the dial. It allows its own
+voiceflow tool calls without asking and sends every other approval to
+`AgentPermissionBroker`. A foreground drawing makes its owner the active
+overlay session, so it is visible at once.
 
 Agent containment (the kernel sandbox, egress proxy, app-side OpenCode updates and the dial): docs/architecture/agent-containment.md (read before changing containment).
 
