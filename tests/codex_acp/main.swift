@@ -317,6 +317,19 @@ do {
     expect(false, "a task-cancelled turn must not complete")
 } catch is CancellationError { }
 
+let early = Recorder()
+do {
+    _ = try await backend.run(turn("cancelled before prompt"), events: CodexTurnEvents(
+        threadStarted: { early.add("started:\($0)"); backend.cancel(threadID: $0) },
+        activity: { early.add("activity:\($0)") },
+        text: { early.add("text:\($0)") },
+        permission: { _ in .reject }))
+    expect(false, "a turn cancelled as its thread starts must not run its prompt: \(early.all)")
+} catch is CancellationError { }
+let earlyThread = early.all.first { $0.hasPrefix("started:") }.map { String($0.dropFirst(8)) } ?? ""
+expect(!earlyThread.isEmpty && !sent("session/prompt").contains { $0["sessionId"] as? String == earlyThread },
+       "a cancel that arrives while the session is being set up stops the turn before session/prompt")
+
 for index in 0..<9 { _ = try await backend.run(turn("fill \(index)"), events: events(Recorder())) }
 let closeDeadline = Date().addingTimeInterval(3)
 while sent("session/close").count < 9, Date() < closeDeadline { try await Task.sleep(nanoseconds: 20_000_000) }

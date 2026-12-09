@@ -468,9 +468,6 @@ final class CodexACPBackend: CodexTurnRunning {
                 "codex-acp \(files.version) does not accept HTTP MCP servers, so Voice Flow's screen tools cannot reach Codex")
         }
         let sessionID = try await openSession(turn)
-        events.threadStarted(sessionID)
-        try await configure(sessionID: sessionID, turn: turn)
-
         let state = TurnState(events: events)
         let claimed = lock.withLock { () -> Bool in
             guard turns[sessionID] == nil else { return false }
@@ -479,6 +476,13 @@ final class CodexACPBackend: CodexTurnRunning {
         }
         guard claimed else { throw CodexBackendError.turnFailed("Codex thread \(sessionID) is already running a turn.") }
         defer { lock.withLock { if turns[sessionID] === state { turns.removeValue(forKey: sessionID) } } }
+        let stopIfCancelled = {
+            if Task.isCancelled || self.lock.withLock({ state.cancelled }) { throw CancellationError() }
+        }
+        events.threadStarted(sessionID)
+        try stopIfCancelled()
+        try await configure(sessionID: sessionID, turn: turn)
+        try stopIfCancelled()
 
         let prompt = { () async throws -> [String: Any]? in
             try await withTaskCancellationHandler(operation: {
@@ -577,8 +581,8 @@ final class CodexACPBackend: CodexTurnRunning {
 
     private func startIfNeeded(_ files: CodexACPRuntimeFiles) async throws {
         let task: Task<Void, Error>? = lock.withLock {
-            if process?.isRunning == true { return nil }
             if let starting { return starting }
+            if process?.isRunning == true { return nil }
             let task = Task { try await self.launch(files) }
             starting = task
             return task
@@ -641,8 +645,10 @@ final class CodexACPBackend: CodexTurnRunning {
                 }
                 group.addTask {
                     try await Task.sleep(nanoseconds: UInt64(Self.handshakeTimeout * 1_000_000_000))
-                    throw CodexBackendError.runtimeUnavailable(
-                        "the Codex ACP adapter did not answer initialize within \(Int(Self.handshakeTimeout)) s")
+                    let reason = "the Codex ACP adapter did not answer initialize within \(Int(Self.handshakeTimeout)) s"
+                    ProcessTree.terminate(proc.processIdentifier)
+                    self.processEnded(proc, reason: reason)
+                    throw CodexBackendError.runtimeUnavailable(reason)
                 }
                 let first = try await group.next()!
                 group.cancelAll()
@@ -653,6 +659,7 @@ final class CodexACPBackend: CodexTurnRunning {
             vflog("codex acp: adapter \(files.version) ready with \(files.codex)\(http ? "" : "; no HTTP MCP support")")
         } catch {
             ProcessTree.terminate(proc.processIdentifier)
+            processEnded(proc, reason: "the Codex ACP adapter failed to initialize")
             throw error
         }
     }
@@ -662,6 +669,7 @@ final class CodexACPBackend: CodexTurnRunning {
             guard process === proc else { return nil }
             process = nil
             stdin = nil
+            acceptsHTTPMCP = false
             live.removeAll()
             let waiting = Array(pending.values)
             pending.removeAll()
