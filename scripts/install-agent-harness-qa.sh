@@ -21,6 +21,7 @@ trap cleanup EXIT
 }
 
 "$PROJECT_DIR/scripts/prepare-opencode-runtime.sh" "$RUNTIME_STAGE/OpenCode"
+"$PROJECT_DIR/scripts/prepare-codex-acp-runtime.sh" "$RUNTIME_STAGE/CodexACP"
 cp -R "$PROJECT_DIR/Voice Flow.app" "$STAGED_APP"
 rm -f "$STAGED_APP/Contents/MacOS/voice-flow"
 
@@ -39,6 +40,7 @@ cp "$RUNTIME_STAGE/OpenCode/tool-sdk.json" "$RUNTIME_STAGE/OpenCode/tool-sdk.tar
 cp "$PROJECT_DIR/tests/capabilities.json" \
     "$STAGED_APP/Contents/Resources/QA/capabilities.json"
 chmod 755 "$STAGED_APP/Contents/Resources/Runtime/OpenCode/opencode"
+cp -R "$RUNTIME_STAGE/CodexACP" "$STAGED_APP/Contents/Resources/Runtime/CodexACP"
 printf '%s' "$PROJECT_DIR" > "$STAGED_APP/Contents/Resources/project_dir.txt"
 rm -rf "$STAGED_APP/Contents/Resources/voice_flow"
 cp -R "$PROJECT_DIR/voice_flow" "$STAGED_APP/Contents/Resources/voice_flow"

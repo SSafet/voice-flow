@@ -34,6 +34,8 @@ fi
 
 echo "  Preparing pinned OpenCode runtime..."
 "$PROJECT_DIR/scripts/prepare-opencode-runtime.sh" "$RUNTIME_STAGE/OpenCode"
+echo "  Preparing pinned Codex ACP adapter..."
+"$PROJECT_DIR/scripts/prepare-codex-acp-runtime.sh" "$RUNTIME_STAGE/CodexACP"
 
 # ── copy the .app template into the staging bundle ─────
 rm -rf "$BUILD_DEST"
@@ -51,6 +53,7 @@ cp "$RUNTIME_STAGE/OpenCode/opencode" "$BUILD_DEST/Contents/Resources/Runtime/Op
 cp "$RUNTIME_STAGE/OpenCode/versions.json" "$BUILD_DEST/Contents/Resources/Runtime/OpenCode/versions.json"
 cp "$RUNTIME_STAGE/OpenCode/tool-sdk.json" "$RUNTIME_STAGE/OpenCode/tool-sdk.tar.gz" "$BUILD_DEST/Contents/Resources/Runtime/OpenCode/"
 chmod 755 "$BUILD_DEST/Contents/Resources/Runtime/OpenCode/opencode"
+cp -R "$RUNTIME_STAGE/CodexACP" "$BUILD_DEST/Contents/Resources/Runtime/CodexACP"
 
 # Write project directory path into bundle (used to locate .venv).
 # VF_PROJECT_DIR overrides it when compiling from a throwaway snapshot

@@ -1,0 +1,11 @@
+{
+  "registryID": "codex-acp",
+  "registryURL": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
+  "package": "@agentclientprotocol/codex-acp",
+  "npxPackage": "@agentclientprotocol/codex-acp@2.13.0",
+  "version": "2.13.0",
+  "tarballURL": "https://registry.npmjs.org/@agentclientprotocol/codex-acp/-/codex-acp-2.13.0.tgz",
+  "tarballIntegrity": "sha512-qOQd2/H2o7vILcjkSome6njdXgBym5wg8csZCucDuPzgyuy4zkLpuGjrgM+XvpkLEt7zEizXg8bMKOhXhsV4ZQ==",
+  "tarballSHA256": "e5a78d89c049708e8d38aa121e4dbdaf30f12e8caa0ab85c65cc31c1adab6d98",
+  "adapterSHA256": "a1c465ed2667750c1edf30dd459889bb975f7e011a48ea5f64463687ffe4a23b"
+}
