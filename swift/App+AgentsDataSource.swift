@@ -967,7 +967,7 @@ extension AppDelegate: AgentsDataSource {
                 voice: request.voice, speed: request.speed,
                 instructions: request.instructions, startAt: startChunk)
         } catch TTSError.missingAPIKey(let provider) {
-            replyBubble.showTransient("add a \(provider.label) API key for speech — opening Settings", seconds: 5)
+            replyBubble.showTransient("add your \(provider.keyAccount.service) API key for speech — opening Settings", seconds: 5)
             showSettings()
             return
         } catch {
@@ -1036,7 +1036,7 @@ extension AppDelegate: AgentsDataSource {
                 currentTime: 0, duration: 0, hasAudio: false))
             if showSettingsOnMissingKey, let ttsError = error as? TTSError,
                case .missingAPIKey(let provider) = ttsError {
-                replyBubble.showTransient("add a \(provider.label) API key for speech — opening Settings", seconds: 5)
+                replyBubble.showTransient("add your \(provider.keyAccount.service) API key for speech — opening Settings", seconds: 5)
                 showSettings()
             } else {
                 presentSpeechFailure(message)

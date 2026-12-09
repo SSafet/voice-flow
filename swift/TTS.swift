@@ -106,7 +106,7 @@ enum TTSError: LocalizedError {
         case .emptyText:
             return "Text is empty."
         case .missingAPIKey(let provider):
-            return "\(provider.label) API key is not configured."
+            return "\(provider.keyAccount.service) API key is not configured."
         }
     }
 }

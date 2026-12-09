@@ -15,7 +15,7 @@ final class SpeechRouter: SpeechSource {
     private let chosen: () -> SpeechProvider
     private var lastUsed: SpeechProvider?
 
-    init(openAI: SpeechSource = SpeechStream(), gemini: SpeechSource = GeminiSpeech(),
+    init(openAI: SpeechSource = SpeechStream(), gemini: SpeechSource = OpenRouterSpeech(),
          chosen: @escaping () -> SpeechProvider = { UserSettings.shared.speechProvider }) {
         self.openAI = openAI
         self.gemini = gemini
@@ -76,11 +76,12 @@ enum SpeechFailure: Error, Equatable {
 
     func message(_ source: SpeechProvider) -> String {
         let name = source.label
+        let account = source.keyAccount.service
         switch self {
-        case .noKey: return "No \(name) key: add one in Settings"
-        case .noCredits: return "\(name) credits used up: can't read aloud"
+        case .noKey: return "No \(account) key: add one in Settings"
+        case .noCredits: return "\(account) credits used up: can't read aloud"
         case .rateLimited: return "\(name) limit reached: try again shortly"
-        case .keyRejected: return "\(name) key rejected: check Settings"
+        case .keyRejected: return "\(account) key rejected: check Settings"
         case .offline: return "No internet: can't read aloud"
         case .noAnswer: return "\(name) isn't answering: try again"
         case .connectionLost: return "Connection lost: reading stopped"

@@ -28,15 +28,17 @@ from the settings when it starts, and keeps them until it ends.
   the speech system agent's model, and the voice is `tts_voice`. `SpeechPrompt`
   gives the model a role prompt and examples, so that it reads the text and
   does not answer it.
-- **Gemini** (`GeminiSpeech`, `swift/GeminiSpeech.swift`) posts each line to
-  `models/<model>:streamGenerateContent?alt=sse` and plays the `audio/l16`
-  24 kHz chunks as they arrive. The text goes in as a verbatim transcript, and
-  the style goes in `speech_metadata.style`, so the style is never spoken.
-  `warm` sends an authenticated `GET models/<model>` to open the HTTPS
-  connection. A stream that closes without a `finishReason` counts as a lost
-  connection. The model is `gemini_speech_model`, the voice is
-  `gemini_speech_voice`, and the key is the Gemini key that Gemini dictation
-  also uses. `VOICE_FLOW_QA_GEMINI_TTS_URL` replaces the base URL in QA builds.
+- **Gemini (OpenRouter)** (`OpenRouterSpeech`, `swift/OpenRouterSpeech.swift`)
+  posts each line to OpenRouter's `POST /api/v1/audio/speech` with
+  `response_format: pcm` and `stream_format: audio`. It plays the raw 16-bit
+  little-endian 24 kHz mono PCM as it arrives. The text goes in `input`, which
+  Gemini reads word for word. The style goes in `instructions`, which OpenRouter
+  sends to Gemini as `speech_metadata.style`, so the style is never spoken.
+  `warm` sends an authenticated `GET /api/v1/key` to open the HTTPS connection.
+  The model is `gemini_speech_model`, and the voice is `gemini_speech_voice`.
+  The key is the OpenRouter key (`agent_api_key`), which the Assistant and
+  dictation also use. In QA builds, `VOICE_FLOW_QA_OPENROUTER_SPEECH_URL`
+  replaces the API base URL (`https://openrouter.ai/api/v1`).
 
 Both providers share `tts_speed` and `tts_instructions`. Speed is the local
 playback rate in `SpeechOutput`, so it costs nothing. A voice that the chosen
@@ -44,8 +46,8 @@ provider does not have falls back to that provider's chosen voice
 (`TTSRequest.normalized`). Settings → Voice holds the provider, the key, the
 model with its price per minute, the voice with a Preview button, the speed
 and the style. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
-models, prices and voices. Failure messages name the provider
-(`SpeechFailure.message`). The proof is `--unit --only speech_playback`, which
+models, prices and voices. Failure messages name the provider, and a key
+failure names the service that issued the key (`SpeechFailure.message`). The proof is `--unit --only speech_playback`, which
 runs both providers against loopback fakes.
 
 ## Build & run

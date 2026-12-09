@@ -602,7 +602,7 @@ private struct VoiceSettingsView: View {
                 .pickerStyle(.menu)
 
                 APIKeyRow(account: provider.keyAccount, store: store,
-                          subtitle: "Also used for \(provider.label) dictation")
+                          subtitle: provider == .gemini ? "Shared with the Assistant and dictation" : "Also used for OpenAI dictation")
 
                 modelRow
 
