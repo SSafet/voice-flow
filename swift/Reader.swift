@@ -125,6 +125,19 @@ final class ReaderScrollView: NSScrollView {
     }
 }
 
+/// `mouseDown` runs AppKit's whole knob-drag or track-click loop, so it brackets the drag.
+final class ReaderScroller: NSScroller {
+    var onTracking: ((Bool) -> Void)?
+
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onTracking?(true)
+        defer { onTracking?(false) }
+        super.mouseDown(with: event)
+    }
+}
+
 final class ReaderTextView: NSTextView {
     var onTapCharacter: ((Int) -> Void)?
 
@@ -194,6 +207,7 @@ final class ReaderView: NSView {
     private let divider = NSView()
     private var glide: Timer?
     private var settle: Timer?
+    private var dragging = false
     private var programmatic = 0
     private var observers: [NSObjectProtocol] = []
     private(set) var lines = 1
@@ -381,6 +395,16 @@ final class ReaderView: NSView {
     private func userScrolled() {
         stopGlide()
         if model.scroll != .browsing { handle(.userScrolled) }
+        if !dragging { armSettle() }
+    }
+
+    /// A scroller drag owns the clip until it ends: no glide or line settle may move it meanwhile.
+    private func scrollerTracking(_ began: Bool) {
+        dragging = began
+        if began { userScrolled() } else { armSettle() }
+    }
+
+    private func armSettle() {
         settle?.invalidate()
         let timer = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in self?.settleOnLine() }
         RunLoop.main.add(timer, forMode: .common)
@@ -491,6 +515,9 @@ final class ReaderView: NSView {
         scrollView.documentView = textView
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
+        let scroller = ReaderScroller()
+        scroller.onTracking = { [weak self] in self?.scrollerTracking($0) }
+        scrollView.verticalScroller = scroller
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true

@@ -216,6 +216,41 @@ spin(0.6)
 check(reader.model.scroll == .following && reader.isSentenceVisible(20),
       "Current right after a wheel is not undone by the line settle")
 
+let scroller = reader.scrollView.verticalScroller as! ReaderScroller
+func drag(to top: CGFloat) {
+    clip.setBoundsOrigin(NSPoint(x: 0, y: top))
+    reader.scrollView.reflectScrolledClipView(clip)
+}
+
+reader.apply(state(0, reading: 5))
+spin(0.3)
+reader.apply(state(6, reading: 5))
+scroller.onTracking?(true)
+let dragTo = reader.scrollTop + 7
+drag(to: dragTo)
+spin(0.5)
+check(reader.scrollTop == dragTo && reader.model.scroll == .browsing,
+      "a scroller drag during a glide stops the glide, got \(reader.scrollTop) for \(dragTo)")
+scroller.onTracking?(false)
+spin(0.7)
+check(onWholeLine(), "the view settles on a whole line when the drag ends")
+
+wheel(-60)
+spin(0.12)
+scroller.onTracking?(true)
+let dragAfterWheel = reader.scrollTop + 5
+drag(to: dragAfterWheel)
+spin(0.5)
+check(reader.scrollTop == dragAfterWheel,
+      "a scroller drag right after a wheel is not pulled by the line settle, got \(reader.scrollTop) for \(dragAfterWheel)")
+NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: reader.scrollView)
+drag(to: dragAfterWheel + 3)
+spin(0.5)
+check(reader.scrollTop == dragAfterWheel + 3, "the live scroll a drag starts does not arm the line settle")
+scroller.onTracking?(false)
+spin(0.7)
+check(onWholeLine(), "a drag after a wheel settles on a whole line when it ends")
+
 let tall = [[(1...12).map { "word\($0) of one very long sentence" }.joined(separator: " ") + "."]]
 reader.apply(state(0, reading: 4, paragraphs: tall))
 check(reader.isSentenceVisible(0), "a sentence taller than the viewport counts as visible")
