@@ -1,5 +1,9 @@
 import Cocoa
 
+guard VoiceFlowPaths.shared.isIsolated else {
+    fputs("frontend_proof needs VOICE_FLOW_CONFIG_ROOT set to an isolated directory\n", stderr)
+    exit(2)
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 let output = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first
