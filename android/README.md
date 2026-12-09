@@ -9,8 +9,8 @@ and the APK is small.
 ## What it does
 
 - **Dictate** — record → OpenAI transcription (`gpt-4o-mini-transcribe`) with
-  the same vocabulary prompt + LLM cleanup as the Mac backend
-  (`voice_flow/openai_transcriber.py` + `cleaner.py`), cleanup running through
+  the vocabulary as a prompt, then the same LLM cleanup as the Mac backend
+  (`voice_flow/cleaner.py`), running through
   OpenRouter. Result lands on the clipboard and in history.
 - **Idea** — same pipeline, flagged `kept`; after sync it shows up in the
   Mac's `dictations.json` and `tickets intake-pending`.
