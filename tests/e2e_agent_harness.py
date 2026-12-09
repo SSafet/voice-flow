@@ -1048,39 +1048,18 @@ class SignedAppGate:
                "agent message arrival auto-started or mutated speech")
         expect(full_state["pill"]["mode"] == "flash"
                and full_state["pill"]["unread_visible"] is True,
-               "message arrival did not render a receipt plus unread ring")
+               "message arrival did not render a receipt plus the amber unread dot")
         pill_snapshot("flash")
-        self.qa("POST", "/__qa/mcp/select", {"session_id": session_a})
+        self.qa("POST", "/__qa/pill/action", {"action": "click"}, expect_status=202)
         grown = self.state()["pill"]
         expect(grown["mode"] == "grown" and grown["current_push_session_id"] == session_a,
-               "session selection did not grow its exact push stack")
+               "a pill click did not grow the newest unread push stack")
         viewed_push = next(item for item in grown["pushes"]
                            if item["session_id"] == session_a)
         expect(viewed_push["unread"] == 0,
                "viewed session left its own push stack unread")
-        slot_a = next(item for item in grown["slots"] if item["id"] == session_a)
-        expect(slot_a["label"] == "MCP contract A" and slot_a["number"] >= 1,
-               f"first MCP session did not get a numbered slot: {grown['slots']}")
         pill_snapshot("grown")
 
-        self.qa("POST", "/__qa/pill/action", {
-            "action": "user_select", "session_id": session_a,
-        }, expect_status=202)
-        wait_for("double-select read aloud", lambda: (lambda value:
-            value if value["phase"] in ("generating", "playing") else None
-        )(self.state()["tts"]), timeout=12)
-        self.qa("POST", "/__qa/pill/action", {"action": "barge_in"},
-                expect_status=202)
-        wait_for("double-select speech stop", lambda: (lambda value:
-            value if value["phase"] not in ("generating", "playing") else None
-        )(self.state()["tts"]), timeout=8)
-        # Barge-in may collapse the grown surface as part of recording focus.
-        # Re-open the same session before testing its explicit speaker button.
-        if self.state()["pill"]["mode"] != "grown":
-            self.qa("POST", "/__qa/mcp/select", {"session_id": session_a})
-            wait_for("regrown MCP push stack", lambda: (lambda value:
-                value if value["mode"] == "grown" else None
-            )(self.state()["pill"]), timeout=5)
         # The grown preview has an intentional timeout. It can collapse in
         # the narrow gap between the state poll above and this click on a
         # busy CI machine, so bind the precondition to the action and retry
@@ -1159,11 +1138,6 @@ class SignedAppGate:
                "close did not collapse while keeping the push stack: "
                f"mode={closed['mode']} active={push_a['active']} "
                f"expected_active={active_after_fresh_push}")
-        self.qa("POST", "/__qa/pill/action", {"action": "picker"},
-                expect_status=202)
-        expect(self.state()["pill"]["mode"] == "picker",
-               "session picker mode did not render")
-        pill_snapshot("picker")
 
         call("show_guide", {
             "id": "mcp-guide", "title": "Guide",
@@ -1222,12 +1196,8 @@ class SignedAppGate:
         call("report_to_user", {
             "summary": "MCP B report", "details": "trash isolation evidence",
         }, session=session_b)
-        slots = self.state()["pill"]["slots"]
-        slot_a_after = next(item for item in slots if item["id"] == session_a)
-        slot_b = next(item for item in slots if item["id"] == session_b)
-        expect(slot_a_after["number"] == slot_a["number"]
-               and slot_b["number"] != slot_a["number"],
-               f"MCP sessions did not retain distinct sticky slots: {slots}")
+        expect(self.state()["pill"]["unread_visible"] is True,
+               "a background session's push did not light the amber unread dot")
 
         # Threads uses a typed route and recoverable lifecycle over the same
         # canonical push stack. A third session keeps this contract isolated
@@ -1421,8 +1391,9 @@ class SignedAppGate:
             expect(status == 200, f"MCP session DELETE failed for {session}")
         wait_for("MCP sessions to close", lambda: self.state()["mcp"]["sessions"] == [])
         ghost = self.state()["pill"]
-        expect(any(item["id"] == session_a for item in ghost["slots"]),
-               "unread/readable push stack did not survive as a ghost after session death")
+        expect(any(item["session_id"] == session_a and item["unread"] > 0
+                   for item in ghost["pushes"]) and ghost["unread_visible"] is True,
+               "unread push stack did not survive as a ghost after session death")
         self.expected_ghost_session = session_a
         self.record("signed_public_mcp_all_tools_engagement_isolation")
 
@@ -2080,9 +2051,10 @@ class SignedAppGate:
             expect(row.get("model_id") == model_id,
                    f"job {job_id} lost its pinned model across relaunch")
         if self.expected_ghost_session:
-            expect(any(item["id"] == self.expected_ghost_session
-                       for item in state["pill"]["slots"]),
-                   "ghost push slot did not persist across relaunch")
+            expect(any(item["session_id"] == self.expected_ghost_session and item["unread"] > 0
+                       for item in state["pill"]["pushes"])
+                   and state["pill"]["unread_visible"] is True,
+                   "ghost push stack did not stay unread across relaunch")
         conversations = self.qa("POST", "/__qa/conversation/select", {
             "conversation_id": expected_conversation,
         })

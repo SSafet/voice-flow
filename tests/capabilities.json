@@ -684,7 +684,7 @@
     {
       "id": "PIL-01",
       "area": "pill",
-      "name": "Render collapsed pill, flash, picker, and grown modes",
+      "name": "Render the collapsed pill, flash receipt and grown push card",
       "kind": "existing",
       "risk": "high",
       "tests": [
@@ -694,21 +694,22 @@
     {
       "id": "PIL-02",
       "area": "pill",
-      "name": "Keep stable numbered session slots and active indicator",
+      "name": "A pill click grows the newest unread push stack, otherwise it toggles the panel, with no numbered session slots",
       "kind": "existing",
       "risk": "critical",
       "tests": [
-        "e2e:session_slots"
+        "e2e:pill_click_unread"
       ]
     },
     {
       "id": "PIL-03",
       "area": "pill",
-      "name": "Pulse unread state until the exact session is viewed",
+      "name": "Light the middle dot amber while a push, an ask or a FLORA reply is unread",
       "kind": "existing",
       "risk": "high",
       "tests": [
-        "e2e:unread_ring"
+        "e2e:unread_dot",
+        "tests/wave_dots/main.swift"
       ]
     },
     {
@@ -724,11 +725,11 @@
     {
       "id": "PIL-05",
       "area": "pill",
-      "name": "Double-select reads a stack while arrival never auto-plays",
+      "name": "Message arrival never auto-plays and the grown card's speaker reads the stack",
       "kind": "existing",
       "risk": "high",
       "tests": [
-        "e2e:double_select_speech"
+        "e2e:grown_speaker_speech"
       ]
     },
     {
@@ -774,7 +775,7 @@
     {
       "id": "PIL-10",
       "area": "pill",
-      "name": "The three dots rest quietly and weave wave lines through the dots while dictating, thinking or reading aloud",
+      "name": "The three dots rest quietly and weave wave lines while dictating with the live mic level, drawing, thinking, reading aloud or paused",
       "kind": "new",
       "risk": "medium",
       "tests": [

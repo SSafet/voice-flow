@@ -74,5 +74,61 @@ let spread = zip(pa, pb).map { abs($0.y - $1.y) }.max() ?? 0
 check(spread > 2, "the two lines weave apart between the dots")
 check(pa.allSatisfy { abs($0.y - 9) <= 9 } && pb.allSatisfy { abs($0.y - 9) <= 9 }, "the wave stays inside the pill height")
 
+func tts(_ phase: TTSPlaybackPhase, _ message: String = "") -> TTSStatusSnapshot {
+    TTSStatusSnapshot(phase: phase, message: message, currentTime: 0, duration: 0, hasAudio: true)
+}
+func pill(_ state: AppState, annotating: Bool = false, agent: AgentActivity = .idle,
+          tts snapshot: TTSStatusSnapshot? = nil) -> WaveDotsMode {
+    PillVisual.mode(state: state, annotating: annotating, agent: agent, tts: snapshot)
+}
+check(pill(.idle) == .rest, "an idle app shows the resting dots")
+check(pill(.loading) == .rest, "booting shows the resting dots")
+check(pill(.done) == .rest, "a delivered dictation returns to rest")
+check(pill(.recording) == .listening, "holding Dictate shows the listening wave")
+check(pill(.handsFree) == .listening, "hands-free dictation shows the listening wave")
+check(pill(.recording, annotating: true) == .drawing, "drawing while dictating shows the drawing wave")
+check(pill(.idle, annotating: true) == .drawing, "annotate mode on its own shows the drawing wave")
+check(pill(.processing) == .thinking, "transcribing a dictation shows the thinking drift")
+for activity in [AgentActivity.thinking, .responding, .acting] {
+    check(pill(.idle, agent: activity) == .thinking, "FLORA \(activity.rawValue) shows the thinking drift")
+}
+check(pill(.idle, tts: tts(.generating)) == .thinking, "preparing speech shows the thinking drift")
+check(pill(.idle, tts: tts(.playing)) == .speaking, "reading aloud shows the speaking wave")
+check(pill(.idle, tts: tts(.ready, "Paused")) == .paused, "paused reading holds the paused dots")
+check(pill(.idle, tts: tts(.ready, "Ready")) == .rest, "finished reading returns to rest")
+check(pill(.recording, tts: tts(.playing)) == .listening, "dictating outranks reading aloud")
+check(pill(.idle, agent: .thinking, tts: tts(.playing)) == .thinking, "FLORA working outranks reading aloud")
+
+typealias Push = AppDelegate.SessionPush
+let base = Date(timeIntervalSince1970: 1_000_000)
+let pushes: [String: [Push]] = [
+    "older": [Push(at: base, title: "A", text: "first", hint: nil, isAsk: false)],
+    "newer": [Push(at: base.addingTimeInterval(60), title: "B", text: "second", hint: nil, isAsk: false)],
+    "read": [Push(at: base.addingTimeInterval(120), title: "C", text: "seen", hint: nil, isAsk: false, seen: true)],
+    "asking": [Push(at: base.addingTimeInterval(30), title: "D asks", text: "which one?", hint: nil, isAsk: true, seen: true)],
+    "answered": [Push(at: base.addingTimeInterval(200), title: "E asks", text: "ok?", hint: nil, isAsk: true, seen: true, answer: "yes")],
+    "retired": [Push(at: base.addingTimeInterval(300), title: "F", text: "old", hint: nil, isAsk: false, done: true)],
+]
+check(PillVisual.unreadSessions(pushes) == ["newer", "asking", "older"],
+      "a pill click grows the newest unread stack first (got \(PillVisual.unreadSessions(pushes)))")
+check(PillVisual.unread(pushes: [:], assistantUnseen: false, pendingAsk: false) == false,
+      "nothing waiting keeps the middle dot quiet")
+check(PillVisual.unread(pushes: pushes, assistantUnseen: false, pendingAsk: false),
+      "an unread push lights the middle dot")
+check(PillVisual.unread(pushes: [:], assistantUnseen: true, pendingAsk: false),
+      "an unread FLORA reply lights the middle dot")
+check(PillVisual.unread(pushes: [:], assistantUnseen: false, pendingAsk: true),
+      "a blocked question lights the middle dot")
+check(!PillVisual.unread(pushes: ["read": pushes["read"]!, "retired": pushes["retired"]!],
+                         assistantUnseen: false, pendingAsk: false),
+      "read and retired stacks leave the middle dot quiet")
+
+check(AudioRecorder.meterLevel(rms: 0) == 0, "a silent mic reads as no level")
+check(AudioRecorder.meterLevel(rms: 0.0001) == 0, "room noise below -50 dB reads as no level")
+check(AudioRecorder.meterLevel(rms: 0.5) == 1, "a loud voice reads as full level")
+let speech = [0.005, 0.01, 0.03, 0.1].map { AudioRecorder.meterLevel(rms: Float($0)) }
+check(zip(speech, speech.dropFirst()).allSatisfy { $0 < $1 } && speech.allSatisfy { $0 > 0 && $0 < 1 },
+      "speech levels rise smoothly with loudness (\(speech))")
+
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("wave_dots: all checks passed")

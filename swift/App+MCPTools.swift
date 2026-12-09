@@ -7,10 +7,6 @@ extension AppDelegate {
     //  Runs on a background HTTP thread; anything touching UI hops to main.
     //  a report_to_user question deliberately blocks — its result IS the user's answer.
 
-    /// Tools whose call makes the session user-visible: it gets its picker
-    /// dot, its ⌃⌥N slot, and voice-target eligibility. Read-only tools
-    /// (screenshots, captures, dictations) and set_session_name do NOT
-    /// engage — a session the user never hears from stays invisible.
     private static let engagingMCPTools: Set<String> = [
         "report_to_user", "wait_for_message",
         "show_guide", "update_guide", "show_panel", "annotate_screen",
@@ -19,16 +15,11 @@ extension AppDelegate {
     func handleMCPTool(_ name: String, _ args: [String: Any], _ session: MCPSession?) -> MCPServer.ToolResult {
         if let session, Self.engagingMCPTools.contains(name),
            mcpServer.sessions.markEngaged(session.id) {
-            // First engagement: surface the session. It claims the voice
-            // target only when nobody engaged holds it — an active session
-            // is never stolen from; the receipt's "⌃⌥N" is how the user
-            // switches deliberately.
             DispatchQueue.main.sync {
                 if self.targetSessionId == nil
                     || !self.pickerSessions().contains(where: { $0.id == self.targetSessionId }) {
-                    self.setTargetSession(session.id, announce: false)
+                    self.setTargetSession(session.id)
                 }
-                self.refreshSessionIndicator()
             }
         }
         let result = dispatchMCPTool(name, args, session)
@@ -126,7 +117,7 @@ extension AppDelegate {
     private func showOverlays(of owner: String) {
         if isAssistantPickerSession(owner) {
             assistantPickerDismissed = false
-            setTargetSession(owner, announce: false)
+            setTargetSession(owner)
         } else {
             overlayManager.setActiveSession(owner)
         }
@@ -230,7 +221,6 @@ extension AppDelegate {
             if self.sessionLabels[renamed.id] != nil || self.sessionPushes[renamed.id] != nil {
                 self.rememberSessionLabel(renamed.id)
             }
-            self.refreshSessionIndicator()
         }
         return .ok("This session now appears to the user as \"\(renamed.label)\". You stay invisible to them until your first report_to_user / wait_for_message / overlay call.")
     }
@@ -266,7 +256,7 @@ extension AppDelegate {
                 }
                 self.playSound("Glass")
             }
-            var reply = "Delivered: the user got a one-line receipt and reads the full report when they switch onto your session (⌃⌥N) or in the panel's Agents tab; audio plays only on their demand."
+            var reply = "Delivered: the user got a one-line receipt and reads the full report when they click the pill or open your thread in the panel; audio plays only on their demand."
             if let sessionId {
                 reply += """
                  If they might reply, start the reply listener as a background Bash task NOW — whether you keep working or are about to finish:
@@ -524,10 +514,8 @@ extension AppDelegate {
             // The note waits its turn like any receipt — never over grown
             // content or the user's recording.
             if hidden, !self.surfaceBusy {
-                let index = self.pickerSessions().firstIndex { $0.id == session.id }
-                let hint = index.map { " (⌃⌥\($0 + 1))" } ?? ""
                 self.replyBubble.showTransient(
-                    "\(self.sessionName(for: session.id)) placed a \(kind) — switch to it\(hint) to view.",
+                    "\(self.sessionName(for: session.id)) placed a \(kind). Open its message to view it.",
                     seconds: 8)
             }
         }

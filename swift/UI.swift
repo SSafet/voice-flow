@@ -218,10 +218,6 @@ extension MenuBarManager: NSMenuDelegate {
     }
 }
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Floating Indicator (48×22 pill with 3 dots, Core Animation)
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
 class FloatingIndicator: NSObject {
     var onClick: (() -> Void)?
     var onQuit: (() -> Void)?
@@ -230,46 +226,28 @@ class FloatingIndicator: NSObject {
     var onToggleAnnotate: (() -> Void)?
     var onToggleWatcher: (() -> Void)?
     var onShowQueue: (() -> Void)?
-    /// Context-menu session removal: the list to offer, and the action.
     var onSessionRemovals: (() -> [(id: String, label: String)])?
     var onRemoveSession: ((String) -> Void)?
+    var levelProvider: (() -> Float)? {
+        didSet { waveView?.levelProvider = levelProvider }
+    }
 
     private let W: CGFloat = 52, H: CGFloat = 18
-    private let DOT_R: CGFloat = 3, DOT_SP: CGFloat = 11
 
     private var panel: KeyablePanel!
-    /// Holds the whole classic pill (background, rings, dots) so the panel
-    /// can grow around it without touching any dot animation.
     private var capsuleLayer: CALayer!
     private var pillLayer: CALayer!
-    private var sessionRingLayer: CALayer!
     private var watcherRingLayer: CALayer!
-    private var dotLayers: [CALayer] = []
-    // Flash mode: the pill stretches into one wide capsule, the dots swap
-    // out for the session title on a single line, 5s later it shrinks back.
+    private var waveView: WaveDotsView!
     private var expandTitleLayer: CATextLayer!
-    private var middleDigitLayer: CATextLayer!
-    private var unreadRingLayer: CALayer!
-    private var pickerLayer: CALayer?
     private var expandTimer: Timer?
-    /// Set when an action pauses a preview's auto-hide (revertGrownBandToDots);
-    /// the hide re-arms once the state returns to idle.
-    private var resumeAutoHideOnIdle = false
     private var expandedSize: NSSize?
-    private var activeNumber: Int?
     private var clickMonitor: Any?
 
-    /// What the surface currently is. flash/picker are transient (timer,
-    /// click-anywhere, or another hotkey collapse them); grown content
-    /// persists until ✕/trash or an explicit hide.
-    private enum SurfaceMode { case pill, flash, picker, grown, player }
+    private enum SurfaceMode { case pill, flash, grown, player }
     private var mode: SurfaceMode = .pill
-    /// Bumped on every transition — in-flight animation completions check
-    /// it so a new expand can't be clobbered by a stale collapse.
     private var transitionGeneration = 0
 
-    /// Window frames snap instantly while layers animate implicitly — do
-    /// layout in here so both worlds agree, then animate deliberately.
     private func withoutAnimation(_ body: () -> Void) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -283,15 +261,13 @@ class FloatingIndicator: NSObject {
         switch mode {
         case .pill: modeName = "pill"
         case .flash: modeName = "flash"
-        case .picker: modeName = "picker"
         case .grown: modeName = "grown"
         case .player: modeName = "player"
         }
         return [
             "mode": modeName,
-            "active_number": activeNumber ?? 0,
-            "unread_visible": unreadRingLayer?.isHidden == false,
-            "unread_asking": unreadRingAsking,
+            "wave_mode": String(describing: waveView?.mode ?? .rest),
+            "unread_visible": waveView?.unread == true,
             "width": Int(panel?.contentView?.bounds.width ?? 0),
             "height": Int(panel?.contentView?.bounds.height ?? 0),
         ]
@@ -326,9 +302,16 @@ class FloatingIndicator: NSObject {
     }
 
     func qaTapSpeaker() { grownSpeakTapped() }
+
+    func qaBuildSurface() -> NSView {
+        buildSurface()
+        return panel.contentView!
+    }
+
+    func qaAdvanceWave(seconds: Double, level: Float) {
+        for _ in 0..<Int(seconds * 60) { waveView.advance(by: 1.0 / 60.0, level: level) }
+    }
 #endif
-    /// Exact geometry consumed by ChatPanel. The screen is resolved from the
-    /// pill window itself, never independently from display ordering.
     var panelAnchor: PanelAnchor? {
         guard let panel else { return nil }
         let screen = panel.screen ?? NSScreen.screens.first {
@@ -338,38 +321,20 @@ class FloatingIndicator: NSObject {
         return PanelAnchor(frame: panel.frame, visibleFrame: screen.visibleFrame)
     }
 
-    // Grown mode — message content above, live dots at the bottom band.
     struct GrownSpec {
         var title: String?
         var text: String
-        /// Older queued pushes from the same session, oldest first —
-        /// rendered dim above the newest message so a second push stacks
-        /// instead of replacing what the user hasn't read yet.
         var earlier: [String] = []
         var hint: String?
         var isAsk = false
-        /// True only for the in-app Assistant's compact reply surface. This
-        /// lets capture routing continue that conversation without treating
-        /// unrelated grown notices as Assistant context.
         var routesToAssistant = false
-        /// A consumed thread's tail: rendered in the heard (dim) tone —
-        /// the reply affordances stay live.
         var consumed = false
-        /// Conversation identity — a half-typed composer draft survives
-        /// same-conversation re-renders and dies when the content changes
-        /// (interaction audit: a switch mid-typing rerouted the draft).
         var contentKey: String?
     }
     var onGrownSpeak: ((String) -> Void)?
     var onGrownTrash: (() -> Void)?
     var onGrownClose: (() -> Void)?
-    /// Fired whenever ANY expanded surface lands back at the bare pill —
-    /// the app re-evaluates the player surface here, so every close path
-    /// (✕, click, typed reply, flash timers) hands off to the strip the
-    /// way Esc always did (interaction audit).
     var onCollapsed: (() -> Void)?
-    /// Clicking grown Assistant content deep-links into its conversation;
-    /// session pushes keep their close-and-keep behavior in AppDelegate.
     var onGrownClick: (() -> Void)?
     var onEscape: (() -> Void)?
     private var grownBackdropLayer: CALayer!
@@ -380,13 +345,10 @@ class FloatingIndicator: NSObject {
     private var iconSpeaker: NSButton!
     private var iconTrash: NSButton!
     private var iconClose: NSButton!
-    // Typed reply (ticket VF-48): the ⌨ icon opens an inline composer —
-    // for when talking isn't an option. ⏎ sends to the shown session.
     private var iconType: NSButton!
     private var grownComposer: NSTextField!
     private var composerActive = false
     private var grownContentKey: String?
-    private var currentBottomPicker: (entries: [PickerEntry], activeName: String?)?
     var onGrownTypedReply: ((String) -> Void)?
     private var grownStreaming = false
     var isGrownAssistantConversationVisible: Bool {
@@ -395,293 +357,34 @@ class FloatingIndicator: NSObject {
     private var grownRoutesToAssistant = false
     private let grownWidth: CGFloat = 400
     private let grownMaxTextHeight: CGFloat = 320
+    private let grownBodyFont = NSFont.systemFont(ofSize: 13)
 
     private var state: AppState = .idle
     private var sessionActive = false
     private var watcherActive = false
+    private var annotating = false
+    private var unread = false
     private var agentActivity: AgentActivity = .idle
     private var ttsSnapshot: TTSStatusSnapshot?
-    private var recordingCapability: CaptureCapability = .dictate
-    private var appliedVisual: Visual?
-    private var appliedRing: (session: Bool, watcher: Bool)?
 
-    /// While the reply bubble is visible the pill docks right above it —
-    /// the real pill, animations and all, visually attached to the bubble.
-    private var dockFrame: NSRect?
-
-    /// Current panel size — the classic pill, or the expanded shell.
     private var panelSize: NSSize { expandedSize ?? NSSize(width: W, height: H) }
 
-    /// The reply bubble grows upward from the pill's home spot; the pill
-    /// docks INTO its bottom edge — the exact screen position it always
-    /// has — floating above the bubble so the dots stay visible inside it.
-    func dock(into bubbleFrame: NSRect) {
-        dockFrame = bubbleFrame
-        guard let panel else { return }
-        let size = panelSize
-        let x = (bubbleFrame.midX - size.width / 2).rounded()
-        let y = (bubbleFrame.minY + 3).rounded()
-        panel.level = .floating + 2
-        panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
-        panel.orderFront(nil)
-    }
-
-    func undock() {
-        dockFrame = nil
-        panel?.level = .floating
-        recenter()
-    }
-
-    // ── Session UI in the pill ──────────────────────────
-
-    /// One entry per available session for the picker row.
-    struct PickerEntry {
-        let number: Int
-        let active: Bool
-        let pending: Bool
-        /// An unanswered ask — the only thing that pulses (ticket VF-48).
-        var asking: Bool = false
-    }
-
-    /// The middle dot grows a touch and carries the active session's
-    /// number; nil (no sessions) restores the classic dot.
-    func setActiveSessionNumber(_ number: Int?) {
-        activeNumber = number
-        guard dotLayers.count == 3, let digit = middleDigitLayer else { return }
-        let cx = W / 2.0, cy = H / 2.0
-        if let number {
-            dotLayers[1].frame = CGRect(x: cx - 4.5, y: cy - 4.5, width: 9, height: 9)
-            dotLayers[1].cornerRadius = 4.5
-            digit.string = "\(number)"
-            digit.frame = CGRect(x: 0, y: 1, width: 9, height: 8)
-            digit.isHidden = false
-        } else {
-            dotLayers[1].frame = CGRect(x: cx - DOT_R, y: cy - DOT_R, width: DOT_R * 2, height: DOT_R * 2)
-            dotLayers[1].cornerRadius = DOT_R
-            digit.isHidden = true
-        }
-        layoutUnreadRing()
-    }
-
-    /// Small halo around the middle dot, two tiers (ticket VF-48): a calm
-    /// static ring means unread pushes exist; the pulse is reserved for a
-    /// blocking ask that still wants an answer. Deliberately tiny; the
-    /// picker's amber dots carry the detail.
-    private var unreadRingAsking = false
-    func setUnreadIndicator(unread: Bool, asking: Bool = false) {
-        guard unreadRingLayer != nil else { return }
-        unreadRingAsking = asking
-        withoutAnimation {
-            layoutUnreadRing()
-            unreadRingLayer.isHidden = !(unread || asking)
-        }
-        if asking {
-            ensureUnreadPulse()
-        } else {
-            unreadRingLayer.removeAnimation(forKey: "unreadPulse")
-            unreadRingLayer.opacity = 0.7
-        }
-    }
-
-    /// Sleep/wake and display changes silently kill CA animations; re-add
-    /// the ring's pulse whenever it might have been dropped. Pulsing is the
-    /// ask tier only — the plain unread ring stays static.
-    private func ensureUnreadPulse() {
-        guard unreadRingAsking else { return }
-        guard let ring = unreadRingLayer, ring.animation(forKey: "unreadPulse") == nil else { return }
-        let pulse = CABasicAnimation(keyPath: "opacity")
-        pulse.fromValue = 0.2
-        pulse.toValue = 0.95
-        pulse.duration = 1.1
-        pulse.autoreverses = true
-        pulse.repeatCount = .infinity
-        ring.add(pulse, forKey: "unreadPulse")
-    }
-
-    private func layoutUnreadRing() {
-        guard let ring = unreadRingLayer, dotLayers.count == 3 else { return }
-        // Exactly the dot's own size — the ring reads as the dot's edge
-        // pulsing amber, not a halo floating around it.
-        let ringRect = dotLayers[1].bounds
-        ring.frame = ringRect
-        ring.cornerRadius = ringRect.width / 2
-    }
-
-    /// The session picker: the pill stretches into one line — "sessions",
-    /// a numbered dot per available session (active lit, pending amber),
-    /// the active session's name trailing. Collapses after `seconds`, on
-    /// any other hotkey, or on a click anywhere.
-    func showPicker(entries: [PickerEntry], activeName: String?, seconds: TimeInterval = 4.0) {
-        guard panel != nil else { return }
-        guard !entries.isEmpty else {
-            flashMessage("no sessions — click me for Messages")
-            return
-        }
-        expandTimer?.invalidate()
-        pickerLayer?.removeFromSuperlayer()
-        expandTitleLayer.isHidden = true
-
-        let shellH = H + 8
-        let shellW = pickerRowWidth(entries: entries, activeName: activeName)
-        expandShell(width: shellW, height: shellH, as: .picker)
-
-        let row = buildPickerRow(entries: entries, activeName: activeName, shellW: shellW, shellH: shellH)
-        capsuleLayer.addSublayer(row)
-        pickerLayer = row
-
-        expandTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-            self?.collapseNow()
-        }
-    }
-
-    private func pickerRowWidth(entries: [PickerEntry], activeName: String?) -> CGFloat {
-        let labelFont = NSFont.systemFont(ofSize: 10.5)
-        let nameFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let labelW = ceil(("sessions" as NSString).size(withAttributes: [.font: labelFont]).width)
-        let name = activeName ?? ""
-        let nameW = name.isEmpty ? 0 : min(220, ceil((name as NSString).size(withAttributes: [.font: nameFont]).width))
-        let dotsW = CGFloat(entries.count) * 12 + CGFloat(max(0, entries.count - 1)) * 6
-        return max(W, min(440, 14 + labelW + 10 + dotsW + (nameW > 0 ? 10 + nameW : 0) + 14))
-    }
-
-    private func buildPickerRow(entries: [PickerEntry], activeName: String?, shellW: CGFloat, shellH: CGFloat) -> CALayer {
-        let labelFont = NSFont.systemFont(ofSize: 10.5)
-        let nameFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let labelW = ceil(("sessions" as NSString).size(withAttributes: [.font: labelFont]).width)
-        let name = activeName ?? ""
-
-        let row = CALayer()
-        row.frame = CGRect(x: 0, y: 0, width: shellW, height: shellH)
-        var x: CGFloat = 14
-
-        let label = CATextLayer()
-        label.string = "sessions"
-        label.font = labelFont
-        label.fontSize = 10.5
-        label.foregroundColor = NSColor(r: 168, g: 158, b: 141).cgColor
-        label.contentsScale = 2
-        label.frame = CGRect(x: x, y: (shellH - 13) / 2, width: labelW + 2, height: 13)
-        row.addSublayer(label)
-        x += labelW + 10
-
-        for entry in entries {
-            let dot = makeSessionDot(entry)
-            dot.frame.origin = CGPoint(x: x, y: (shellH - 12) / 2)
-            row.addSublayer(dot)
-            x += 18
-        }
-
-        if !name.isEmpty {
-            let nameLayer = CATextLayer()
-            nameLayer.string = name
-            nameLayer.font = nameFont
-            nameLayer.fontSize = 11.5
-            nameLayer.truncationMode = .end
-            nameLayer.foregroundColor = Theme.text.cgColor
-            nameLayer.contentsScale = 2
-            nameLayer.frame = CGRect(x: x + 4, y: (shellH - 14) / 2, width: shellW - x - 18, height: 14)
-            row.addSublayer(nameLayer)
-        }
-        return row
-    }
-
-    /// One numbered session dot (active lit, pending amber) — shared by
-    /// the one-line picker row and the grown band.
-    private func makeSessionDot(_ entry: PickerEntry) -> CALayer {
-        let dot = CALayer()
-        dot.frame = CGRect(x: 0, y: 0, width: 12, height: 12)
-        dot.cornerRadius = 6
-        let digit = CATextLayer()
-        digit.string = "\(entry.number)"
-        digit.font = NSFont.systemFont(ofSize: 7.5, weight: .bold)
-        digit.fontSize = 7.5
-        digit.alignmentMode = .center
-        digit.contentsScale = 2
-        digit.frame = CGRect(x: 0, y: 1.5, width: 12, height: 9)
-        if entry.active {
-            dot.backgroundColor = NSColor(r: 216, g: 207, b: 192).cgColor
-            digit.foregroundColor = NSColor(r: 23, g: 21, b: 15).cgColor
-        } else if entry.pending {
-            dot.borderWidth = 1
-            dot.borderColor = NSColor(r: 255, g: 194, b: 75, a: 217).cgColor
-            digit.foregroundColor = NSColor(r: 255, g: 194, b: 75).cgColor
-        } else {
-            dot.borderWidth = 1
-            dot.borderColor = NSColor(r: 111, g: 103, b: 92).cgColor
-            digit.foregroundColor = NSColor(r: 168, g: 158, b: 141).cgColor
-        }
-        if entry.asking {
-            // The ask tier pulses — same grammar as the pill's ring.
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 0.35
-            pulse.toValue = 1.0
-            pulse.duration = 1.1
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            dot.add(pulse, forKey: "askPulse")
-        }
-        dot.addSublayer(digit)
-        return dot
-    }
-
-    /// The grown band's session row: JUST the numbered dots, centered —
-    /// the session title already sits at the top of the container.
-    private func buildGrownSessionDots(entries: [PickerEntry], width: CGFloat, bandH: CGFloat) -> CALayer {
-        let row = CALayer()
-        row.frame = CGRect(x: 0, y: 0, width: width, height: bandH)
-        let total = CGFloat(entries.count) * 12 + CGFloat(max(0, entries.count - 1)) * 6
-        var x = (width - total) / 2
-        for entry in entries {
-            let dot = makeSessionDot(entry)
-            dot.frame.origin = CGPoint(x: x, y: (bandH - 12) / 2)
-            row.addSublayer(dot)
-            x += 18
-        }
-        return row
-    }
-
-    /// The moment an action starts (recording, transcribing) the session
-    /// row in the grown band steps aside: the selection is decided, the
-    /// three live dots return to their centered spot and carry the
-    /// activity animation. The grown container itself stays put.
-    private func revertGrownBandToDots() {
-        guard mode == .grown, pickerLayer != nil, let size = expandedSize else { return }
-        // A seen-stack preview carries a 5s auto-hide; pause it while the
-        // user acts and re-arm it when the state settles back to idle —
-        // otherwise the "preview" outlives its welcome forever.
-        resumeAutoHideOnIdle = expandTimer != nil
-        expandTimer?.invalidate()
-        expandTimer = nil
-        pickerLayer?.removeFromSuperlayer()
-        pickerLayer = nil
-        withoutAnimation {
-            capsuleLayer.frame = CGRect(x: (size.width - W) / 2, y: 3, width: W, height: H)
-            dotLayers.forEach { $0.isHidden = false }
-        }
-        applyState(force: true)
-    }
-
-    /// Short in-pill feedback ("no sessions", receipts) — one-line stretch.
     func flashMessage(_ text: String, seconds: TimeInterval = 2.0, isError: Bool = false) {
         guard panel != nil else { return }
         expandTimer?.invalidate()
-        pickerLayer?.removeFromSuperlayer()
-        pickerLayer = nil
 
-        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         let textWidth = ceil((text as NSString).size(withAttributes: [.font: font]).width)
-        let shellW = max(W, min(340, textWidth + 30))
-        let shellH = H + 6
+        let shellW = max(W, min(360, textWidth + 32))
+        let shellH: CGFloat = 26
         expandShell(width: shellW, height: shellH, as: .flash)
 
         withoutAnimation {
             expandTitleLayer.font = font
             expandTitleLayer.fontSize = 11.5
-            expandTitleLayer.foregroundColor = isError
-                ? NSColor(r: 255, g: 138, b: 138).cgColor
-                : Theme.text.cgColor
+            expandTitleLayer.foregroundColor = (isError ? Theme.coral : Theme.text).cgColor
             expandTitleLayer.string = text
-            expandTitleLayer.frame = CGRect(x: 15, y: (shellH - 14) / 2, width: shellW - 30, height: 14)
+            expandTitleLayer.frame = CGRect(x: 16, y: (shellH - 15) / 2, width: shellW - 32, height: 15)
             expandTitleLayer.isHidden = false
         }
 
@@ -690,10 +393,6 @@ class FloatingIndicator: NSObject {
         }
     }
 
-    /// Stretch the one-line shell around the capsule, hiding the classic dots.
-    /// The window snaps to the target size instantly; the capsule is re-seeded
-    /// at its current visual spot in the new coordinates and then animates —
-    /// so nothing gets clipped or flies in from a stale corner.
     private func expandShell(width shellW: CGFloat, height shellH: CGFloat, as newMode: SurfaceMode) {
         transitionGeneration += 1
         let previousWindowW = panelSize.width
@@ -703,26 +402,18 @@ class FloatingIndicator: NSObject {
         recenter()
 
         withoutAnimation {
-            // Same screen position, expressed in the new window's coords.
             let seedX = (shellW - previousWindowW) / 2 + previousCapsule.origin.x
             capsuleLayer.frame = CGRect(x: seedX, y: previousCapsule.origin.y,
                                         width: previousCapsule.width, height: previousCapsule.height)
             grownBackdropLayer.isHidden = true
             hideGrownChrome()
-            dotLayers.forEach { $0.isHidden = true }
+            waveView.isHidden = true
             pillLayer.isHidden = false
-            sessionRingLayer.isHidden = false
             watcherRingLayer.isHidden = false
         }
 
-        // Deliberate morph to the stretched shell.
         capsuleLayer.frame = CGRect(x: 0, y: 0, width: shellW, height: shellH)
-        pillLayer.frame = CGRect(x: 1, y: 1, width: shellW - 2, height: shellH - 2)
-        pillLayer.cornerRadius = (shellH - 2) / 2
-        sessionRingLayer.frame = CGRect(x: 0, y: 0, width: shellW, height: shellH)
-        sessionRingLayer.cornerRadius = shellH / 2
-        watcherRingLayer.frame = CGRect(x: 0, y: 0, width: shellW, height: shellH)
-        watcherRingLayer.cornerRadius = shellH / 2
+        layoutCapsule(width: shellW, height: shellH)
 
         if clickMonitor == nil {
             clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -731,22 +422,32 @@ class FloatingIndicator: NSObject {
         }
     }
 
-    /// Collapse transient surfaces (flash / picker) — timer, click-anywhere,
-    /// or another hotkey. Grown content persists; hide it via hideGrown().
+    private func layoutCapsule(width: CGFloat, height: CGFloat) {
+        for layer in [pillLayer, watcherRingLayer] as [CALayer] {
+            layer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            layer.cornerRadius = height / 2
+        }
+    }
+
+    private func paintPillSkin() {
+        withoutAnimation {
+            pillLayer.backgroundColor = Theme.bg.withAlphaComponent(0.97).cgColor
+            pillLayer.borderColor = Theme.border.cgColor
+            pillLayer.borderWidth = 1
+        }
+    }
+
     func collapseNow() {
-        guard mode == .flash || mode == .picker else { return }
+        guard mode == .flash else { return }
         collapseToPill()
     }
 
-    /// Dismiss grown content (✕ / trash / programmatic).
     func hideGrown() {
         guard mode == .grown else { return }
         grownStreaming = false
         collapseToPill()
     }
 
-    /// User-originated close (padding click, Escape, or the x icon). Unlike
-    /// hideGrown(), this runs the close-and-keep bookkeeping callback.
     func dismissGrown() {
         guard mode == .grown else { return }
         onGrownClose?()
@@ -763,45 +464,33 @@ class FloatingIndicator: NSObject {
         grownContentKey = nil
         expandTimer?.invalidate()
         expandTimer = nil
-        resumeAutoHideOnIdle = false
         if let clickMonitor {
             NSEvent.removeMonitor(clickMonitor)
             self.clickMonitor = nil
         }
 
-        // Phase 1 — while the window is still large, shrink everything back
-        // to a pill CENTERED in it (same screen spot the small window will
-        // occupy), fading the expanded chrome. Snapping the window first
-        // would clip the animation mid-flight.
         hideGrownChrome()
         expandTitleLayer.isHidden = true
         grownBackdropLayer.isHidden = true
-        pickerLayer?.removeFromSuperlayer()
-        pickerLayer = nil
+        paintPillSkin()
 
         let windowW = wasExpanded?.width ?? W
         pillLayer.isHidden = false
-        capsuleLayer.frame = CGRect(x: (windowW - W) / 2, y: 0, width: W, height: H)
-        pillLayer.frame = CGRect(x: 1, y: 1, width: W - 2, height: H - 2)
-        pillLayer.cornerRadius = (H - 2) / 2
-        sessionRingLayer.isHidden = false
         watcherRingLayer.isHidden = false
-        sessionRingLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
-        sessionRingLayer.cornerRadius = H / 2
-        watcherRingLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
-        watcherRingLayer.cornerRadius = H / 2
-        dotLayers.forEach { $0.isHidden = false }
+        capsuleLayer.frame = CGRect(x: (windowW - W) / 2, y: 0, width: W, height: H)
+        layoutCapsule(width: W, height: H)
+        waveView.isHidden = false
+        waveView.frame = NSRect(x: (windowW - W) / 2, y: 0, width: W, height: H)
 
-        // Phase 2 — after the shrink lands, snap the window to pill size and
-        // re-anchor the capsule at the origin (same screen position).
         let finish = { [weak self] in
             guard let self, self.transitionGeneration == generation else { return }
             self.expandedSize = nil
             self.withoutAnimation {
                 self.capsuleLayer.frame = CGRect(x: 0, y: 0, width: self.W, height: self.H)
             }
+            self.waveView.frame = NSRect(x: 0, y: 0, width: self.W, height: self.H)
             self.recenter()
-            self.applyState(force: true)
+            self.applyState()
             self.onCollapsed?()
         }
         if wasExpanded == nil {
@@ -810,8 +499,6 @@ class FloatingIndicator: NSObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: finish)
         }
     }
-
-    // ── Grown mode: message content above, live dots at the bottom ──
 
     private func hideGrownChrome() {
         grownStatusLabel?.isHidden = true
@@ -871,14 +558,12 @@ class FloatingIndicator: NSObject {
         // Transient surfaces (flash receipts, the picker) finish their few
         // seconds; their collapse fires onCollapsed and the strip returns
         // (interaction audit: the 10 Hz ticks were fighting the flash).
-        guard panel != nil, mode != .grown, mode != .flash, mode != .picker else { return }
+        guard panel != nil, mode != .grown, mode != .flash else { return }
         let shellW: CGFloat = 340
         let shellH = H + 8
         if mode != .player {
             expandTimer?.invalidate()
             expandTimer = nil
-            pickerLayer?.removeFromSuperlayer()
-            pickerLayer = nil
             expandTitleLayer.isHidden = true
             expandShell(width: shellW, height: shellH, as: .player)
         }
@@ -921,13 +606,12 @@ class FloatingIndicator: NSObject {
                            envelope: state.envelope, fraction: state.fraction)
             // The band OWNS the bottom band: dots AND the grown picker row
             // both yield (VF-48 QA: they were overlapping the waveform).
-            dotLayers.forEach { $0.isHidden = true }
-            pickerLayer?.isHidden = true
+            waveView.isHidden = true
         } else {
             grownPlayerActive = false
             playerBand?.isHidden = true
             // Restore whichever bottom band the stack had (dots or picker).
-            relayoutGrown(bottomPicker: currentBottomPicker)
+            relayoutGrown()
         }
     }
 
@@ -980,7 +664,7 @@ class FloatingIndicator: NSObject {
         // The karaoke text's height differs from the plain render — resize
         // the container to it (callers re-apply the band AFTER this, since
         // relayout restores the dots).
-        relayoutGrown(bottomPicker: currentBottomPicker)
+        relayoutGrown()
         if let currentRange {
             // First frame lands in place; every later boundary glides.
             centerKaraoke(on: currentRange, animated: wasCompact)
@@ -1012,30 +696,17 @@ class FloatingIndicator: NSObject {
         grownScroll.reflectScrolledClipView(clip)
     }
 
-    /// Show content grown out of the pill: title/text/hint above, the live
-    /// dots (still animating, with the session number) in the bottom band.
-    /// Persists until ✕/trash/hideGrown, unless `autoHide` is set. Pass
-    /// `bottomPicker` to render the session picker row instead of the dots
-    /// (used while switching sessions with a message to preview).
-    func showGrown(_ spec: GrownSpec,
-                   bottomPicker: (entries: [PickerEntry], activeName: String?)? = nil,
-                   autoHide: TimeInterval? = nil) {
+    func showGrown(_ spec: GrownSpec) {
         guard panel != nil else { return }
         expandTimer?.invalidate()
         expandTimer = nil
-        pickerLayer?.removeFromSuperlayer()
-        pickerLayer = nil
         expandTitleLayer.isHidden = true
         grownStreaming = false
-        resumeAutoHideOnIdle = false
 
         let entering = mode != .grown
-        // Remember where the surface visually is, to grow out of it.
         let previousWindowW = panelSize.width
         let previousCapsule = capsuleLayer.frame
         mode = .grown
-        // Fresh content resets the band claim; the app re-applies it right
-        // after when this content is the one playing.
         grownPlayerActive = false
         playerBand?.isHidden = true
         karaokeTextCap = nil
@@ -1050,39 +721,26 @@ class FloatingIndicator: NSObject {
 
         grownStatusLabel.stringValue = spec.title ?? ""
         grownHintLabel.stringValue = spec.hint ?? ""
-        currentBottomPicker = bottomPicker
         let body = NSMutableAttributedString()
         for older in spec.earlier {
             body.append(NSAttributedString(
                 string: older + "\n\n",
-                attributes: [.font: NSFont.systemFont(ofSize: 12.5), .foregroundColor: Theme.text2]))
+                attributes: [.font: grownBodyFont, .foregroundColor: Theme.text3]))
         }
         body.append(NSAttributedString(
             string: spec.text,
-            attributes: [.font: NSFont.systemFont(ofSize: 12.5),
-                         .foregroundColor: spec.consumed
-                             ? NSColor(r: 111, g: 103, b: 92) : Theme.text]))
+            attributes: [.font: grownBodyFont,
+                         .foregroundColor: spec.consumed ? Theme.text3 : Theme.text]))
         grownTextView.textStorage?.setAttributedString(body)
         withoutAnimation {
-            grownBackdropLayer.borderColor = spec.isAsk
-                ? NSColor(r: 255, g: 194, b: 75, a: 217).cgColor
-                : NSColor(r: 255, g: 170, b: 60, a: 140).cgColor
+            grownBackdropLayer.borderColor = (spec.isAsk ? Theme.accent : Theme.accentDim).cgColor
         }
-        relayoutGrown(bottomPicker: bottomPicker,
-                      enteringFrom: entering ? (previousWindowW, previousCapsule) : nil)
-        // A stack taller than the window should open at its newest entry.
+        relayoutGrown(enteringFrom: entering ? (previousWindowW, previousCapsule) : nil)
         if !spec.earlier.isEmpty {
             grownTextView.scrollToEndOfDocument(nil)
         }
-
-        if let autoHide {
-            expandTimer = Timer.scheduledTimer(withTimeInterval: autoHide, repeats: false) { [weak self] _ in
-                self?.hideGrown()
-            }
-        }
     }
 
-    /// Streamed replies: open empty, append deltas, finish with full text.
     func beginGrownStream(title: String?, routesToAssistant: Bool = false) {
         showGrown(GrownSpec(
             title: title ?? "Replying…",
@@ -1095,54 +753,48 @@ class FloatingIndicator: NSObject {
         guard mode == .grown, grownStreaming else { return }
         grownTextView.textStorage?.append(NSAttributedString(
             string: delta,
-            attributes: [.font: NSFont.systemFont(ofSize: 12.5), .foregroundColor: Theme.text]))
-        relayoutGrown(bottomPicker: nil)
+            attributes: [.font: grownBodyFont, .foregroundColor: Theme.text]))
+        relayoutGrown()
         grownTextView.scrollToEndOfDocument(nil)
     }
 
     func finishGrownStream(_ fullText: String, title: String?) {
-        // Without the streaming guard, a reply finishing AFTER the user
-        // switched to a push stack would overwrite the stack's text.
         guard mode == .grown, grownStreaming else { return }
         grownStreaming = false
         grownStatusLabel.stringValue = title ?? ""
         grownTextView.textStorage?.setAttributedString(NSAttributedString(
             string: fullText,
-            attributes: [.font: NSFont.systemFont(ofSize: 12.5), .foregroundColor: Theme.text]))
-        relayoutGrown(bottomPicker: nil)
+            attributes: [.font: grownBodyFont, .foregroundColor: Theme.text]))
+        relayoutGrown()
     }
 
-    /// Lay out grown mode. `enteringFrom` (previous window width + capsule
-    /// frame) seeds a grow-out-of-the-pill morph; nil relayouts (streaming
-    /// deltas) apply instantly so nothing animates from stale frames.
-    private func relayoutGrown(bottomPicker: (entries: [PickerEntry], activeName: String?)?,
-                               enteringFrom seed: (windowW: CGFloat, capsule: CGRect)? = nil) {
+    private func relayoutGrown(enteringFrom seed: (windowW: CGFloat, capsule: CGRect)? = nil) {
         guard mode == .grown, let container = grownTextView.textContainer,
               let layoutManager = grownTextView.layoutManager else { return }
 
         let width = grownWidth
+        let inset: CGFloat = 16
         let hasTitle = !grownStatusLabel.stringValue.isEmpty
         let hasHint = !grownHintLabel.stringValue.isEmpty
-        let bottomBand: CGFloat = 26
-        let composerSpace: CGFloat = composerActive ? 30 : 0
+        let bottomBand: CGFloat = 28
+        let composerSpace: CGFloat = composerActive ? 32 : 0
 
         withoutAnimation {
-            grownScroll.frame.size.width = width - 24
-            grownTextView.frame.size.width = width - 24
+            grownScroll.frame.size.width = width - inset * 2
+            grownTextView.frame.size.width = width - inset * 2
         }
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container).height
         let textHeight = min(max(used + 6, 22), karaokeTextCap ?? grownMaxTextHeight)
 
-        let titleSpace: CGFloat = hasTitle ? 24 : 6
-        let hintSpace: CGFloat = hasHint ? 20 : 0
-        let totalH = 8 + titleSpace + textHeight + hintSpace + composerSpace + bottomBand
+        let titleSpace: CGFloat = hasTitle ? 34 : 12
+        let hintSpace: CGFloat = hasHint ? 22 : 0
+        let totalH = titleSpace + textHeight + hintSpace + composerSpace + bottomBand
         expandedSize = NSSize(width: width, height: totalH)
         recenter()
 
+        let band = NSRect(x: (width - W) / 2, y: 5, width: W, height: H)
         if let seed {
-            // Seed the backdrop at the pill's current visual rect (in the
-            // new window's coordinates) so the container grows out of it.
             withoutAnimation {
                 let seedX = (width - seed.windowW) / 2 + seed.capsule.origin.x
                 let seedRect = CGRect(x: seedX, y: seed.capsule.origin.y,
@@ -1158,76 +810,53 @@ class FloatingIndicator: NSObject {
             self.grownBackdropLayer.isHidden = false
             self.grownBackdropLayer.frame = CGRect(x: 0, y: 0, width: width, height: totalH)
             self.grownBackdropLayer.cornerRadius = 14
-
-            // Bottom band: naked capsule dots (skin hidden) or the picker row.
             self.pillLayer.isHidden = true
-            self.sessionRingLayer.isHidden = true
             self.watcherRingLayer.isHidden = true
-            self.pickerLayer?.removeFromSuperlayer()
-            self.pickerLayer = nil
-            if let bottomPicker {
-                self.dotLayers.forEach { $0.isHidden = true }
-                self.capsuleLayer.frame = CGRect(x: 0, y: 0, width: width, height: bottomBand)
-                let row = self.buildGrownSessionDots(entries: bottomPicker.entries,
-                                                     width: width, bandH: bottomBand)
-                self.capsuleLayer.addSublayer(row)
-                self.pickerLayer = row
-            } else {
-                self.dotLayers.forEach { $0.isHidden = false }
-                self.capsuleLayer.frame = CGRect(x: (width - self.W) / 2, y: 3, width: self.W, height: self.H)
-            }
-            // While the band owns the bottom band, dots and picker stay
-            // yielded through every relayout (streaming reply deltas).
-            if self.grownPlayerActive {
-                self.dotLayers.forEach { $0.isHidden = true }
-                self.pickerLayer?.isHidden = true
-            }
+            self.capsuleLayer.frame = band
         }
         if seed != nil {
-            layout()   // implicit animation from the seeded rects
+            layout()
         } else {
             withoutAnimation(layout)
         }
+        waveView.frame = band
+        waveView.isHidden = grownPlayerActive
 
-        // Content views (panel coords, bottom-up); fade in on entry.
         grownScroll.isHidden = false
-        grownScroll.frame = NSRect(x: 12, y: bottomBand + composerSpace + hintSpace, width: width - 24, height: textHeight)
+        grownScroll.frame = NSRect(x: inset, y: bottomBand + composerSpace + hintSpace,
+                                   width: width - inset * 2, height: textHeight)
         grownComposer.isHidden = !composerActive
         if composerActive {
-            grownComposer.frame = NSRect(x: 12, y: bottomBand + 3, width: width - 24, height: 24)
+            grownComposer.frame = NSRect(x: inset, y: bottomBand + 4, width: width - inset * 2, height: 24)
         }
         grownHintLabel.isHidden = !hasHint
         if hasHint {
-            grownHintLabel.frame = NSRect(x: 12, y: bottomBand + composerSpace + 2, width: width - 24, height: 15)
+            grownHintLabel.frame = NSRect(x: inset - 2, y: bottomBand + composerSpace + 3,
+                                          width: width - inset * 2, height: 15)
         }
+        let iconY = totalH - 30
         grownStatusLabel.isHidden = !hasTitle
         if hasTitle {
-            grownStatusLabel.frame = NSRect(x: 12, y: totalH - 24, width: width - 122, height: 16)
+            grownStatusLabel.frame = NSRect(x: inset - 2, y: iconY + 2, width: width - 140, height: 16)
         }
-        iconClose.isHidden = false
-        iconClose.frame = NSRect(x: width - 26, y: totalH - 24, width: 16, height: 16)
-        iconTrash.isHidden = false
-        iconTrash.frame = NSRect(x: width - 48, y: totalH - 24, width: 16, height: 16)
-        iconSpeaker.isHidden = false
-        iconSpeaker.frame = NSRect(x: width - 70, y: totalH - 24, width: 16, height: 16)
-        iconType.isHidden = false
-        iconType.frame = NSRect(x: width - 92, y: totalH - 24, width: 16, height: 16)
+        let icons: [NSButton] = [iconClose, iconTrash, iconSpeaker, iconType]
+        for (index, icon) in icons.enumerated() {
+            icon.isHidden = false
+            icon.frame = NSRect(x: width - 12 - 20 - CGFloat(index) * 26, y: iconY, width: 20, height: 20)
+        }
         if seed != nil {
-            for view in [grownScroll, grownHintLabel, grownStatusLabel, iconClose, iconTrash, iconSpeaker, iconType] as [NSView] {
-                view.alphaValue = 0
-            }
+            let fading: [NSView] = [grownScroll, grownHintLabel, grownStatusLabel] + icons
+            fading.forEach { $0.alphaValue = 0 }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.22
-                for view in [grownScroll, grownHintLabel, grownStatusLabel, iconClose, iconTrash, iconSpeaker, iconType] as [NSView] {
-                    view.animator().alphaValue = 1
-                }
+                fading.forEach { $0.animator().alphaValue = 1 }
             }
         }
     }
 
     @objc private func grownTypeTapped() {
         composerActive.toggle()
-        relayoutGrown(bottomPicker: currentBottomPicker)
+        relayoutGrown()
         if composerActive {
             Desktop.focus(panel)
             panel.makeFirstResponder(grownComposer)
@@ -1248,8 +877,20 @@ class FloatingIndicator: NSObject {
     }
 
     func show() {
-        // KeyablePanel: grown content hosts a scrollable text view, and
-        // borderless windows otherwise refuse the key status scrolling needs.
+        buildSurface()
+        recenter()
+        panel.orderFront(nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(wokeUp),
+            name: NSWorkspace.didWakeNotification, object: nil
+        )
+    }
+
+    private func buildSurface() {
         panel = KeyablePanel(
             contentRect: NSRect(x: 0, y: 0, width: W, height: H),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -1276,8 +917,6 @@ class FloatingIndicator: NSObject {
         let rootView = IndicatorView(frame: NSRect(x: 0, y: 0, width: W, height: H))
         rootView.onClick = { [weak self] in
             guard let self else { return }
-            // AppDelegate distinguishes Assistant replies (open the exact
-            // conversation) from session pushes (close-and-keep, ticket #15).
             if self.isGrownVisible {
                 self.onGrownClick?()
                 return
@@ -1290,89 +929,30 @@ class FloatingIndicator: NSObject {
         rootView.autoresizingMask = [.width, .height]
         let root = rootView.layer!
 
-        // Grown-mode backdrop — the whole shape when content is showing.
         grownBackdropLayer = CALayer()
-        grownBackdropLayer.backgroundColor = NSColor(r: 33, g: 30, b: 27, a: 245).cgColor
-        grownBackdropLayer.borderColor = NSColor(r: 255, g: 170, b: 60, a: 140).cgColor
+        grownBackdropLayer.backgroundColor = Theme.bg.withAlphaComponent(0.97).cgColor
+        grownBackdropLayer.borderColor = Theme.accentDim.cgColor
         grownBackdropLayer.borderWidth = 1
         grownBackdropLayer.cornerRadius = 14
         grownBackdropLayer.isHidden = true
         root.addSublayer(grownBackdropLayer)
 
-        // Everything that IS the classic pill lives in one capsule layer, so
-        // the panel can grow around it without touching the dot animations.
         capsuleLayer = CALayer()
         capsuleLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
         root.addSublayer(capsuleLayer)
 
-        // Pill background — inset by 1pt so the session ring has room.
         pillLayer = CALayer()
-        pillLayer.frame = CGRect(x: 1, y: 1, width: W - 2, height: H - 2)
-        pillLayer.cornerRadius = (H - 2) / 2
-        pillLayer.borderWidth = 1.0
         capsuleLayer.addSublayer(pillLayer)
 
-        // Watcher ring — a faint static amber outline while the ambient
-        // workflow watcher records. Sits under the session ring, which
-        // covers it whenever a session is live.
         watcherRingLayer = CALayer()
-        watcherRingLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
-        watcherRingLayer.cornerRadius = H / 2
         watcherRingLayer.backgroundColor = NSColor.clear.cgColor
-        watcherRingLayer.borderColor = NSColor(r: 255, g: 170, b: 60, a: 110).cgColor
-        watcherRingLayer.borderWidth = 1.0
+        watcherRingLayer.borderColor = Theme.accent.withAlphaComponent(0.45).cgColor
+        watcherRingLayer.borderWidth = 1
         watcherRingLayer.opacity = 0
         capsuleLayer.addSublayer(watcherRingLayer)
+        layoutCapsule(width: W, height: H)
+        paintPillSkin()
 
-        // Session ring — visible while a session is live.
-        sessionRingLayer = CALayer()
-        sessionRingLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
-        sessionRingLayer.cornerRadius = H / 2
-        sessionRingLayer.backgroundColor = NSColor.clear.cgColor
-        sessionRingLayer.borderColor = NSColor(r: 255, g: 128, b: 96, a: 200).cgColor
-        sessionRingLayer.borderWidth = 0
-        sessionRingLayer.opacity = 0
-        sessionRingLayer.shadowColor = NSColor(r: 255, g: 128, b: 96, a: 255).cgColor
-        sessionRingLayer.shadowOffset = .zero
-        capsuleLayer.addSublayer(sessionRingLayer)
-
-        // 3 dots, centered as a group on the pill
-        let cy = H / 2.0
-        let firstDotX = W / 2.0 - DOT_SP
-        for i in 0..<3 {
-            let dot = CALayer()
-            let x = firstDotX + CGFloat(i) * DOT_SP
-            dot.frame = CGRect(x: x - DOT_R, y: cy - DOT_R, width: DOT_R * 2, height: DOT_R * 2)
-            dot.cornerRadius = DOT_R
-            capsuleLayer.addSublayer(dot)
-            dotLayers.append(dot)
-        }
-
-        // The active session's number, carried inside the middle dot
-        // (which setActiveSessionNumber grows to 9px while it's shown).
-        middleDigitLayer = CATextLayer()
-        middleDigitLayer.alignmentMode = .center
-        middleDigitLayer.contentsScale = 2
-        middleDigitLayer.fontSize = 6.5
-        middleDigitLayer.font = NSFont.systemFont(ofSize: 6.5, weight: .bold)
-        middleDigitLayer.foregroundColor = NSColor(r: 23, g: 21, b: 15).cgColor
-        middleDigitLayer.frame = CGRect(x: 0, y: 1, width: 9, height: 8)
-        middleDigitLayer.isHidden = true
-        dotLayers[1].addSublayer(middleDigitLayer)
-
-        // Unread ring — a small pulsing halo around the middle dot while a
-        // session the user is NOT on holds pushes they haven't seen. Rides
-        // the dot as a sublayer so it follows every mode and animation.
-        unreadRingLayer = CALayer()
-        unreadRingLayer.backgroundColor = NSColor.clear.cgColor
-        unreadRingLayer.borderColor = NSColor(r: 255, g: 194, b: 75, a: 217).cgColor
-        unreadRingLayer.borderWidth = 1
-        unreadRingLayer.isHidden = true
-        dotLayers[1].addSublayer(unreadRingLayer)
-        ensureUnreadPulse()
-        layoutUnreadRing()
-
-        // Session title shown while the pill is stretched (replaces the dots).
         expandTitleLayer = CATextLayer()
         expandTitleLayer.alignmentMode = .center
         expandTitleLayer.truncationMode = .end
@@ -1384,30 +964,33 @@ class FloatingIndicator: NSObject {
 
         panel.contentView = rootView
 
-        // Grown-mode content views (hidden until showGrown).
+        waveView = WaveDotsView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        waveView.levelProvider = levelProvider
+        rootView.addSubview(waveView)
+
         grownStatusLabel = NSTextField(labelWithString: "")
-        grownStatusLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        grownStatusLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         grownStatusLabel.textColor = Theme.accent
         grownStatusLabel.lineBreakMode = .byTruncatingTail
         grownStatusLabel.isHidden = true
         rootView.addSubview(grownStatusLabel)
 
         grownHintLabel = NSTextField(labelWithString: "")
-        grownHintLabel.font = .systemFont(ofSize: 10.5)
-        grownHintLabel.textColor = Theme.text2
+        grownHintLabel.font = .systemFont(ofSize: 11)
+        grownHintLabel.textColor = Theme.text3
         grownHintLabel.lineBreakMode = .byTruncatingTail
         grownHintLabel.isHidden = true
         rootView.addSubview(grownHintLabel)
 
         let grownContent = GrownTextView(
-            frame: NSRect(x: 0, y: 0, width: grownWidth - 24, height: 24))
+            frame: NSRect(x: 0, y: 0, width: grownWidth - 32, height: 24))
         grownContent.onClick = { [weak self] in self?.onGrownClick?() }
         grownTextView = grownContent
         grownTextView.isEditable = false
         grownTextView.isSelectable = true
         grownTextView.drawsBackground = false
         grownTextView.isRichText = false
-        grownTextView.textContainerInset = NSSize(width: 2, height: 2)
+        grownTextView.textContainerInset = NSSize(width: 0, height: 2)
         grownTextView.textContainer?.lineFragmentPadding = 0
         grownTextView.textContainer?.widthTracksTextView = true
         grownTextView.isVerticallyResizable = true
@@ -1422,66 +1005,53 @@ class FloatingIndicator: NSObject {
         grownScroll.isHidden = true
         rootView.addSubview(grownScroll)
 
-        func makeIcon(_ symbol: String, action: Selector) -> NSButton {
+        func makeIcon(_ symbol: String, label: String, action: Selector) -> NSButton {
             let button = NSButton(
-                image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                    .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold)) ?? NSImage(),
+                image: NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+                    .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold)) ?? NSImage(),
                 target: self, action: action)
             button.isBordered = false
             button.contentTintColor = Theme.text2
             button.wantsLayer = true
-            button.layer?.backgroundColor = NSColor(r: 56, g: 52, b: 48).cgColor
-            button.layer?.cornerRadius = 8
+            button.layer?.backgroundColor = Theme.card.cgColor
+            button.layer?.borderColor = Theme.border.cgColor
+            button.layer?.borderWidth = 1
+            button.layer?.cornerRadius = 10
+            button.setAccessibilityLabel(label)
             button.isHidden = true
             rootView.addSubview(button)
             return button
         }
-        iconSpeaker = makeIcon("speaker.wave.2.fill", action: #selector(grownSpeakTapped))
-        iconTrash = makeIcon("trash.fill", action: #selector(grownTrashTapped))
-        iconClose = makeIcon("xmark", action: #selector(grownCloseTapped))
-        iconType = makeIcon("keyboard", action: #selector(grownTypeTapped))
+        iconSpeaker = makeIcon("speaker.wave.2.fill", label: "Read aloud", action: #selector(grownSpeakTapped))
+        iconTrash = makeIcon("trash", label: "Done with this", action: #selector(grownTrashTapped))
+        iconClose = makeIcon("xmark", label: "Close", action: #selector(grownCloseTapped))
+        iconType = makeIcon("keyboard", label: "Type a reply", action: #selector(grownTypeTapped))
 
         grownComposer = NSTextField()
         grownComposer.isBordered = false
         grownComposer.focusRingType = .none
         grownComposer.wantsLayer = true
-        grownComposer.layer?.backgroundColor = NSColor(r: 25, g: 22, b: 20).cgColor
-        grownComposer.layer?.borderColor = NSColor(r: 53, g: 48, b: 42).cgColor
+        grownComposer.layer?.backgroundColor = Theme.bgLighter.cgColor
+        grownComposer.layer?.borderColor = Theme.border.cgColor
         grownComposer.layer?.borderWidth = 1
         grownComposer.layer?.cornerRadius = 8
-        grownComposer.font = NSFont.systemFont(ofSize: 12)
+        grownComposer.font = NSFont.systemFont(ofSize: 12.5)
         grownComposer.textColor = Theme.text
         grownComposer.backgroundColor = .clear
         grownComposer.placeholderAttributedString = NSAttributedString(
-            string: "type a reply — ⏎ sends",
-            attributes: [.font: NSFont.systemFont(ofSize: 12),
-                         .foregroundColor: Theme.text2])
+            string: "Type a reply, Return sends",
+            attributes: [.font: NSFont.systemFont(ofSize: 12.5),
+                         .foregroundColor: Theme.text3])
         grownComposer.delegate = self
         grownComposer.isHidden = true
         rootView.addSubview(grownComposer)
 
-        recenter()
-        panel.orderFront(nil)
         applyState()
-
-        // Screen layout changes and sleep/wake both silently kill CA
-        // animations or move the pill — reapply on both.
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(screenChanged),
-            name: NSApplication.didChangeScreenParametersNotification, object: nil
-        )
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(wokeUp),
-            name: NSWorkspace.didWakeNotification, object: nil
-        )
     }
 
     @objc private func screenChanged() {
         recenter()
-        applyState(force: true)
-        ensureUnreadPulse()
-        // Display layouts often settle a beat after the notification —
-        // recenter again so the pill doesn't strand on stale coordinates.
+        applyState()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.recenter()
         }
@@ -1489,18 +1059,10 @@ class FloatingIndicator: NSObject {
 
     @objc private func wokeUp() {
         recenter()
-        applyState(force: true)
-        ensureUnreadPulse()
+        applyState()
     }
 
     private func recenter() {
-        // Docked to the reply bubble? Stay there.
-        if let dockFrame {
-            dock(into: dockFrame)
-            return
-        }
-        // The pill is a stable home surface. State changes (including a
-        // session selection) must not move it to the pointer's display.
         guard let display = DisplayTopology.primary else { return }
         let frame = display.frame
         let size = panelSize
@@ -1509,23 +1071,8 @@ class FloatingIndicator: NSObject {
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
     }
 
-    // ── State inputs ────────────────────────────────────
-
-    func setState(_ newState: AppState, recordingFor capability: CaptureCapability = .dictate) {
+    func setState(_ newState: AppState) {
         state = newState
-        recordingCapability = capability
-        if newState == .recording || newState == .handsFree || newState == .processing {
-            revertGrownBandToDots()
-        }
-        if newState == .idle, resumeAutoHideOnIdle {
-            resumeAutoHideOnIdle = false
-            if mode == .grown {
-                expandTimer?.invalidate()
-                expandTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
-                    self?.hideGrown()
-                }
-            }
-        }
         applyState()
         if newState == .done {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -1536,11 +1083,20 @@ class FloatingIndicator: NSObject {
 
     func setSessionActive(_ active: Bool) {
         sessionActive = active
-        applyState()
     }
 
     func setWatcherActive(_ active: Bool) {
         watcherActive = active
+        applyState()
+    }
+
+    func setAnnotating(_ active: Bool) {
+        annotating = active
+        applyState()
+    }
+
+    func setUnread(_ value: Bool) {
+        unread = value
         applyState()
     }
 
@@ -1554,297 +1110,33 @@ class FloatingIndicator: NSObject {
         applyState()
     }
 
-    // ── Rendering ───────────────────────────────────────
-    // Priority when dictation is idle: agent activity > TTS > plain idle.
-    //
-    // Everything the pill can show is reduced to one Visual value; applyState()
-    // re-paints (and restarts the repeating animations) only when that value
-    // changes. Status churn — the 10 Hz TTS playback snapshots, repeated agent
-    // activity emissions — must not reset a running loop to its first frame.
-
-    private enum Visual: Equatable {
-        case idle, handsFree, processing, booting, done
-        case recording(CaptureCapability)
-        case agent(AgentActivity)
-        case ttsPlaying, ttsGenerating, ttsPaused
-    }
-
-    private func resolveVisual() -> Visual {
-        switch state {
-        case .recording: return .recording(recordingCapability)
-        case .handsFree: return .handsFree
-        case .processing: return .processing
-        case .loading: return .booting
-        case .done: return .done
-        case .idle: break
-        }
-        if agentActivity != .idle { return .agent(agentActivity) }
-        if let snapshot = ttsSnapshot {
-            switch snapshot.phase {
-            case .playing: return .ttsPlaying
-            case .generating: return .ttsGenerating
-            case .ready where snapshot.message == "Paused": return .ttsPaused
-            default: break
-            }
-        }
-        return .idle
-    }
-
-    private func applyState(force: Bool = false) {
-        guard pillLayer != nil else { return }
-
-        // The rings are orthogonal to the pill visual — updating them
-        // alone must not restart the pill/dot loops. The watcher ring
-        // hides under a live session so only one ring reads at a time.
-        let rings = (session: sessionActive, watcher: watcherActive)
-        if force || appliedRing == nil || appliedRing! != rings {
-            appliedRing = rings
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            sessionRingLayer.borderWidth = sessionActive ? 1.5 : 0
-            sessionRingLayer.opacity = sessionActive ? 1.0 : 0.0
-            watcherRingLayer.opacity = (watcherActive && !sessionActive) ? 1.0 : 0.0
-            CATransaction.commit()
-        }
-
-        // The player strip owns the pill skin while it shows (opaque
-        // backdrop) — status churn must not repaint it translucent.
-        if mode == .player { return }
-
-        let visual = resolveVisual()
-        if !force, visual == appliedVisual { return }
-        appliedVisual = visual
-
-        pillLayer.removeAllAnimations()
-        dotLayers.forEach { $0.removeAllAnimations() }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        pillLayer.borderWidth = 1.0
-        pillLayer.shadowOpacity = 0
-        pillLayer.shadowRadius = 0
-        CATransaction.commit()
-
-        switch visual {
-        case .recording(let capability):
-            // Hue says what evidence is being collected; destination is
-            // contextual and must never leak back into capture visuals.
-            switch capability {
-            case .dictate, .continuous:
-                paint(bg: NSColor(r: 110, g: 50, b: 45, a: 115),
-                      border: NSColor(r: 220, g: 160, b: 140, a: 45),
-                      dots: NSColor(r: 255, g: 240, b: 220, a: 180))
-            case .snapshot:
-                paint(bg: NSColor(r: 34, g: 74, b: 94, a: 130),
-                      border: NSColor(r: 110, g: 205, b: 235, a: 60),
-                      dots: NSColor(r: 222, g: 244, b: 255, a: 200))
-            }
-            addPulse(duration: 1.45)
-            addDotScale(cycle: 2.4)
-
-        case .handsFree:
-            paint(bg: NSColor(r: 100, g: 75, b: 30, a: 120),
-                  border: NSColor(r: 230, g: 190, b: 100, a: 50),
-                  dots: NSColor(r: 255, g: 240, b: 200, a: 190))
-            addPulse(duration: 1.6)
-            addDotScale(cycle: 2.8)
-
-        case .processing:
-            paint(bg: NSColor(r: 100, g: 80, b: 40, a: 110),
-                  border: NSColor(r: 212, g: 168, b: 83, a: 45),
-                  dots: NSColor(r: 255, g: 240, b: 200, a: 170))
-            addPulse(duration: 1.8)
-            addDotBounce(cycle: 2.1)
-
-        case .booting:
-            // Backend still starting — cool, quiet, all dots breathing in
-            // unison ("warming up"), unlike any working state.
-            paint(bg: NSColor(r: 48, g: 52, b: 62, a: 105),
-                  border: NSColor(r: 150, g: 170, b: 205, a: 32),
-                  dots: NSColor(r: 205, g: 218, b: 240, a: 150))
-            addDotBreathe(cycle: 2.4)
-
-        case .done:
-            paint(bg: NSColor(r: 60, g: 90, b: 50, a: 120),
-                  border: NSColor(r: 160, g: 210, b: 140, a: 50),
-                  dots: NSColor(r: 255, g: 245, b: 220, a: 190))
-
-        case .agent(let activity):
-            applyAgentVisual(activity)
-
-        case .ttsPlaying:
-            paint(bg: NSColor(r: 44, g: 84, b: 68, a: 125),
-                  border: NSColor(r: 130, g: 220, b: 176, a: 60),
-                  dots: NSColor(r: 228, g: 255, b: 244, a: 195))
-            addDotEqualizer(cycle: 0.95)
-
-        case .ttsGenerating:
-            paint(bg: NSColor(r: 62, g: 78, b: 54, a: 115),
-                  border: NSColor(r: 190, g: 220, b: 132, a: 46),
-                  dots: NSColor(r: 244, g: 255, b: 215, a: 185))
-            addPulse(duration: 1.5)
-            addDotFadeSweep(cycle: 1.25)
-
-        case .ttsPaused:
-            paint(bg: NSColor(r: 42, g: 60, b: 54, a: 96),
-                  border: NSColor(r: 140, g: 206, b: 182, a: 34),
-                  dots: NSColor(r: 214, g: 236, b: 226, a: 145))
-
-        case .idle:
-            paint(bg: NSColor(r: 55, g: 48, b: 40, a: 90),
-                  border: NSColor(r: 255, g: 220, b: 180, a: 16),
-                  dots: NSColor(r: 255, g: 240, b: 220, a: 110))
-        }
-    }
-
-    private func applyAgentVisual(_ activity: AgentActivity) {
-        switch activity {
-        case .thinking:
-            paint(bg: NSColor(r: 58, g: 60, b: 92, a: 130),
-                  border: NSColor(r: 140, g: 150, b: 235, a: 60),
-                  dots: NSColor(r: 220, g: 226, b: 255, a: 190))
-            addPulse(duration: 1.6)
-            addDotFadeSweep(cycle: 1.2)
-        case .responding:
-            paint(bg: NSColor(r: 46, g: 66, b: 92, a: 130),
-                  border: NSColor(r: 120, g: 175, b: 240, a: 60),
-                  dots: NSColor(r: 216, g: 236, b: 255, a: 200))
-            addDotFadeSweep(cycle: 0.9)
-        case .acting:
-            paint(bg: NSColor(r: 112, g: 52, b: 40, a: 150),
-                  border: NSColor(r: 255, g: 130, b: 100, a: 90),
-                  dots: NSColor(r: 255, g: 230, b: 220, a: 210))
-            addPulse(duration: 0.9)
-            addDotScale(cycle: 1.4)
-            // Danger glow on the pill itself (the session ring is invisible
-            // outside a session, so its shadow can't carry this).
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            pillLayer.shadowColor = NSColor(r: 255, g: 130, b: 100, a: 255).cgColor
-            pillLayer.shadowOffset = .zero
-            pillLayer.shadowOpacity = 0.8
-            pillLayer.shadowRadius = 5
-            CATransaction.commit()
-        case .idle:
-            break
-        }
-    }
-
-    private func paint(bg: NSColor, border: NSColor, dots: NSColor) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        pillLayer.backgroundColor = bg.cgColor
-        pillLayer.borderColor = border.cgColor
-        dotLayers.forEach { $0.backgroundColor = dots.cgColor }
-        CATransaction.commit()
+    private func applyState() {
+        guard let waveView else { return }
+        waveView.mode = PillVisual.mode(state: state, annotating: annotating,
+                                        agent: agentActivity, tts: ttsSnapshot)
+        if waveView.unread != unread { waveView.unread = unread }
+        withoutAnimation { watcherRingLayer.opacity = watcherActive ? 1 : 0 }
     }
 
     func flashCapturePulse() {
-        guard sessionActive, let sessionRingLayer else { return }
-        sessionRingLayer.removeAnimation(forKey: "captureFlash")
-
+        guard sessionActive, let watcherRingLayer else { return }
+        watcherRingLayer.removeAnimation(forKey: "captureFlash")
+        let resting = watcherRingLayer.opacity
         let ease = CAMediaTimingFunction(name: .easeInEaseOut)
-        let width = CAKeyframeAnimation(keyPath: "borderWidth")
-        width.values = [1.5, 3.5, 1.5]
-        width.keyTimes = [0.0, 0.45, 1.0]
-        width.timingFunctions = [ease, ease]
-
-        let glow = CAKeyframeAnimation(keyPath: "shadowOpacity")
-        glow.values = [0.0, 0.85, 0.0]
-        glow.keyTimes = [0.0, 0.45, 1.0]
-        glow.timingFunctions = [ease, ease]
-
-        let radius = CAKeyframeAnimation(keyPath: "shadowRadius")
-        radius.values = [0.0, 6.0, 0.0]
-        radius.keyTimes = [0.0, 0.45, 1.0]
-        radius.timingFunctions = [ease, ease]
-
+        let opacity = CAKeyframeAnimation(keyPath: "opacity")
+        opacity.values = [resting, 1, resting]
+        opacity.keyTimes = [0, 0.45, 1]
+        opacity.timingFunctions = [ease, ease]
+        let color = CAKeyframeAnimation(keyPath: "borderColor")
+        let dim = watcherRingLayer.borderColor ?? Theme.accentDim.cgColor
+        color.values = [dim, Theme.accent.cgColor, dim]
+        color.keyTimes = [0, 0.45, 1]
+        color.timingFunctions = [ease, ease]
         let flash = CAAnimationGroup()
-        flash.animations = [width, glow, radius]
+        flash.animations = [opacity, color]
         flash.duration = 0.4
         flash.isRemovedOnCompletion = true
-        sessionRingLayer.add(flash, forKey: "captureFlash")
-    }
-
-    // ── Animations ─────────────────────────────────────
-    // All repeating animations use beginTime (not timeOffset) so phase
-    // shifts land correctly and the loops stay smooth.
-
-    private func addPulse(duration: Double) {
-        let a = CABasicAnimation(keyPath: "opacity")
-        a.fromValue = 0.72; a.toValue = 1.0
-        a.duration = duration; a.autoreverses = true; a.repeatCount = .infinity
-        a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        pillLayer.add(a, forKey: "pulse")
-    }
-
-    private func addDotScale(cycle: Double) {
-        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
-        let now = CACurrentMediaTime()
-        for (i, dot) in dotLayers.enumerated() {
-            let a = CAKeyframeAnimation(keyPath: "transform.scale")
-            a.values = [1.0, 1.35, 1.0]
-            a.keyTimes = [0.0, 0.5, 1.0]
-            a.timingFunctions = [ease, ease]
-            a.duration = cycle; a.repeatCount = .infinity
-            a.beginTime = now - Double(i) * cycle / 3.0
-            dot.add(a, forKey: "scale")
-        }
-    }
-
-    private func addDotBounce(cycle: Double) {
-        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
-        let now = CACurrentMediaTime()
-        let cy = H / 2.0
-        for (i, dot) in dotLayers.enumerated() {
-            let a = CAKeyframeAnimation(keyPath: "position.y")
-            a.values = [cy, cy + 2.5, cy]
-            a.keyTimes = [0.0, 0.5, 1.0]
-            a.timingFunctions = [ease, ease]
-            a.duration = cycle; a.repeatCount = .infinity
-            a.beginTime = now - Double(i) * cycle / 3.0
-            dot.add(a, forKey: "bounce")
-        }
-    }
-
-    /// All dots fade together, same phase — "warming up", not "working".
-    private func addDotBreathe(cycle: Double) {
-        let a = CABasicAnimation(keyPath: "opacity")
-        a.fromValue = 0.45; a.toValue = 1.0
-        a.duration = cycle; a.autoreverses = true; a.repeatCount = .infinity
-        a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        dotLayers.forEach { $0.add(a, forKey: "breathe") }
-    }
-
-    /// Dots stretch vertically out of phase — a small equalizer, reads as
-    /// "audio playing" without pulsing the whole pill.
-    private func addDotEqualizer(cycle: Double) {
-        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
-        let now = CACurrentMediaTime()
-        for (i, dot) in dotLayers.enumerated() {
-            let a = CAKeyframeAnimation(keyPath: "transform.scale.y")
-            a.values = [1.0, 1.55, 0.85, 1.3, 1.0]
-            a.keyTimes = [0.0, 0.3, 0.55, 0.8, 1.0]
-            a.timingFunctions = [ease, ease, ease, ease]
-            a.duration = cycle; a.repeatCount = .infinity
-            a.beginTime = now - Double(i) * cycle / 3.0
-            dot.add(a, forKey: "equalizer")
-        }
-    }
-
-    private func addDotFadeSweep(cycle: Double) {
-        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
-        let now = CACurrentMediaTime()
-        for (i, dot) in dotLayers.enumerated() {
-            let a = CAKeyframeAnimation(keyPath: "opacity")
-            a.values = [0.35, 1.0, 0.45]
-            a.keyTimes = [0.0, 0.45, 1.0]
-            a.timingFunctions = [ease, ease]
-            a.duration = cycle
-            a.repeatCount = .infinity
-            a.beginTime = now - Double(i) * cycle / 4.0
-            dot.add(a, forKey: "fadeSweep")
-        }
+        watcherRingLayer.add(flash, forKey: "captureFlash")
     }
 
     private func showContextMenu(in view: NSView, at point: NSPoint) {
@@ -1863,8 +1155,6 @@ class FloatingIndicator: NSObject {
         menu.addItem(withTitle: "Edit Next Queue…", action: #selector(ctxEditQueue), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Dictation History", action: #selector(ctxHistory), keyEquivalent: "").target = self
-        // Kick a Claude session out of the picker by hand (it comes back
-        // by itself if it's actually still alive and calls again).
         let removals = onSessionRemovals?() ?? []
         if !removals.isEmpty {
             let removeMenu = NSMenu(title: "Remove Session")
@@ -1894,9 +1184,6 @@ class FloatingIndicator: NSObject {
 }
 
 extension FloatingIndicator: NSTextFieldDelegate {
-    /// The typed-reply composer (ticket VF-48): ⏎ sends to the shown
-    /// session exactly like a voice answer would; Esc just closes the
-    /// field (never the stack).
     func control(_ control: NSControl, textView: NSTextView,
                  doCommandBy commandSelector: Selector) -> Bool {
         guard control === grownComposer else { return false }
@@ -1905,13 +1192,13 @@ extension FloatingIndicator: NSTextFieldDelegate {
             guard !text.isEmpty else { return true }
             grownComposer.stringValue = ""
             composerActive = false
-            relayoutGrown(bottomPicker: currentBottomPicker)
+            relayoutGrown()
             onGrownTypedReply?(text)
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             composerActive = false
-            relayoutGrown(bottomPicker: currentBottomPicker)
+            relayoutGrown()
             return true
         }
         return false

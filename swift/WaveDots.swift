@@ -10,6 +10,41 @@ enum WaveDotsMode: Equatable {
     case paused
 }
 
+enum PillVisual {
+    static func mode(state: AppState, annotating: Bool, agent: AgentActivity,
+                     tts: TTSStatusSnapshot?) -> WaveDotsMode {
+        switch state {
+        case .recording, .handsFree: return annotating ? .drawing : .listening
+        case .processing: return .thinking
+        case .idle, .loading, .done: break
+        }
+        if annotating { return .drawing }
+        if agent != .idle { return .thinking }
+        switch tts?.phase {
+        case .playing: return .speaking
+        case .generating: return .thinking
+        case .ready where tts?.message == "Paused": return .paused
+        default: return .rest
+        }
+    }
+
+    static func unreadSessions(_ pushes: [String: [AppDelegate.SessionPush]]) -> [String] {
+        pushes.compactMap { sessionId, queue -> (String, Date)? in
+            let active = queue.filter { $0.done != true }
+            guard active.contains(where: { !$0.seen || ($0.isAsk && $0.answer == nil) }),
+                  let newest = active.last else { return nil }
+            return (sessionId, newest.at)
+        }
+        .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
+        .map(\.0)
+    }
+
+    static func unread(pushes: [String: [AppDelegate.SessionPush]], assistantUnseen: Bool,
+                       pendingAsk: Bool) -> Bool {
+        assistantUnseen || pendingAsk || !unreadSessions(pushes).isEmpty
+    }
+}
+
 struct WaveDotsModel: Equatable {
     static let dotCount = 3
     static let attack: Float = 0.35
