@@ -38,6 +38,11 @@ struct TranscriptionFailure: Error, Equatable {
 
     var allowsRetry: Bool { ![.missingKey, .rejectedKey, .outOfCredits].contains(kind) }
 
+    var refusesSpecialWords: Bool {
+        if case .rejected(let reason) = kind { return reason.localizedCaseInsensitiveContains("keyterms") }
+        return false
+    }
+
     static func message(of error: Error) -> String {
         (error as? TranscriptionFailure)?.message ?? error.localizedDescription
     }

@@ -6,6 +6,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
@@ -30,6 +31,7 @@ data class DictationConfig(
     val dropFillers: Boolean = true,
     val llmCleanupEnabled: Boolean = false,
     val openRouterKey: String? = null,
+    val sendsKeyterms: Boolean = false,
 )
 
 object FillerWords {
@@ -95,12 +97,6 @@ object Transcriber {
     const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
     const val PIECES_IN_PARALLEL = 4
 
-    val openRouterModels = listOf(
-        "openai/gpt-transcribe",
-        "openai/gpt-4o-mini-transcribe",
-        "google/gemini-3.5-transcribe",
-    )
-
     val openAiModels = listOf(
         "gpt-transcribe",
         "gpt-4o-mini-transcribe",
@@ -130,7 +126,7 @@ object Transcriber {
         "9. Output ONLY the cleaned text with no quotes, labels, explanations, " +
         "or formatting markers"
 
-    fun takesKeyterms(model: String): Boolean = model != "openai/gpt-4o-mini-transcribe"
+    private val refusingKeyterms: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     fun audioFormat(file: File): String = when (file.extension.lowercase()) {
         "wav" -> "wav"
@@ -176,6 +172,7 @@ object Transcriber {
         vocabulary: List<String>,
         dropFillers: Boolean,
         llmCleanupEnabled: Boolean,
+        openRouterModels: List<TranscriptionModel>,
     ): DictationConfig? {
         val router = openRouterKey?.trim()?.takeIf { it.isNotBlank() }
         val openai = openAiKey?.trim()?.takeIf { it.isNotBlank() }
@@ -196,12 +193,14 @@ object Transcriber {
             dropFillers = dropFillers,
             llmCleanupEnabled = llmCleanupEnabled,
             openRouterKey = router,
+            sendsKeyterms = resolvedProvider == DictationProvider.OPENROUTER &&
+                openRouterModels.any { it.id == model && it.keyterms },
         )
     }
 
     fun pieceDeadlineMs(audioMs: Long): Long = 10_000L + audioMs / 5
 
-    fun openRouterRequestBody(audio: ByteArray, format: String, model: String, vocabulary: List<String>): JSONObject {
+    fun openRouterRequestBody(audio: ByteArray, format: String, model: String, keyterms: List<String>): JSONObject {
         val body = JSONObject()
             .put("model", model)
             .put(
@@ -211,9 +210,7 @@ object Transcriber {
                     .put("format", format),
             )
             .put("response_format", "json")
-        if (takesKeyterms(model) && vocabulary.isNotEmpty()) {
-            body.put("keyterms", JSONArray(vocabulary))
-        }
+        if (keyterms.isNotEmpty()) body.put("keyterms", JSONArray(keyterms))
         return body
     }
 
@@ -276,23 +273,34 @@ object Transcriber {
         deadlineMs: (Long) -> Long,
     ): String {
         val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
+        fun send(piece: AudioPiece, keyterms: List<String>): String = sendWithTransientRetry(retryDelayMs) {
+            val payload = Net.postJson(
+                url,
+                openRouterRequestBody(piece.bytes, piece.format, config.model, keyterms),
+                mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
+                timeoutMs = 90_000,
+                deadlineMs = piece.audioMs?.let(deadlineMs),
+            )
+            if (!payload.has("text") || payload.isNull("text")) {
+                throw Net.HttpError(502, "OpenRouter returned an unreadable transcription response")
+            }
+            payload.optString("text").trim()
+        }
         val texts = inParallel(audioPieces(audio)) { piece ->
-            sendWithTransientRetry(retryDelayMs) {
-                val payload = Net.postJson(
-                    url,
-                    openRouterRequestBody(piece.bytes, piece.format, config.model, config.vocabulary),
-                    mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
-                    timeoutMs = 90_000,
-                    deadlineMs = piece.audioMs?.let(deadlineMs),
-                )
-                if (!payload.has("text") || payload.isNull("text")) {
-                    throw Net.HttpError(502, "OpenRouter returned an unreadable transcription response")
-                }
-                payload.optString("text").trim()
+            val keyterms = if (config.sendsKeyterms && config.model !in refusingKeyterms) config.vocabulary else emptyList()
+            try {
+                send(piece, keyterms)
+            } catch (e: Net.HttpError) {
+                if (keyterms.isEmpty() || !refusesKeyterms(e)) throw e
+                refusingKeyterms.add(config.model)
+                send(piece, emptyList())
             }
         }
         return texts.filter { it.isNotBlank() }.joinToString(" ")
     }
+
+    private fun refusesKeyterms(error: Net.HttpError): Boolean =
+        error.code == 400 && error.message.orEmpty().contains("keyterms", ignoreCase = true)
 
     private fun inParallel(pieces: List<AudioPiece>, send: (AudioPiece) -> String): List<String> {
         if (pieces.size == 1) return listOf(send(pieces.single()))

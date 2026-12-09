@@ -986,6 +986,7 @@ class MainActivity : Activity() {
         vocabulary = syncClient.vocabulary(),
         dropFillers = prefs.getBoolean("dictation_drop_fillers", true),
         llmCleanupEnabled = prefs.getBoolean("llm_cleanup_enabled", false),
+        openRouterModels = OpenRouterTranscriptionCatalog.shared(this).models,
     )
 
     private fun processQueue() {

@@ -11,6 +11,15 @@
 - Breaks if violated: a long OpenRouter dictation goes up as one request after release again.
 - Open: OpenRouter has no streaming model, so pieces are what this change delivers in place of one. Safet has not seen this yet. The model comparison waits on the `Voice Flow OpenRouter` key request.
 
+## Any OpenRouter transcription model can be chosen
+
+- Decision: "you should probably let me chose from all openrouter models that are using the implemented api". Settings on Mac and Android list every model OpenRouter serves on `/api/v1/audio/transcriptions`, read from OpenRouter's public catalog and cached, with price per minute. `openai/gpt-transcribe` stays the default, and a saved model that is not in the list is kept.
+- Date: 2026-12-10
+- Source: mcp:8a749d63 2026-12-09T22:15Z ("you should probably let me chose from all openrouter models that are using the implemented api")
+- Applies to: `OpenRouterTranscriptionCatalog` (Mac and Android), the dictation model pickers in `Settings.swift` and `CloudSettingsActivity`
+- Enforced by: `tests/speech_to_text/main.swift` (catalog filtering, prices, offline fallback, kept model), `android/app/src/test/kotlin/com/voiceflow/mobile/OpenRouterTranscriptionCatalogTest.kt`
+- Breaks if violated: the picker goes back to a fixed list, or offers chat and speech models.
+
 ## A transcription can be stopped and never waits without end
 
 - Decision: every transcription request has a hard total deadline and one retry. Escape, or a click on the pill, stops a transcription in flight. A stopped or timed-out recording stays in the Inbox as not sent, with Play, Send again and Discard.

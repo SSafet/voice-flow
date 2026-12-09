@@ -1,0 +1,293 @@
+{
+ "data": [
+  {
+   "id": "cohere/transcribe-2-nano",
+   "name": "Cohere: Transcribe 2 Nano",
+   "output_modalities": [
+    {
+     "type": "transcription",
+     "supported_parameters": {
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "json",
+        "verbose_json"
+       ]
+      },
+      "timestamp_granularities": {
+       "type": "array",
+       "items": {
+        "type": "enum",
+        "values": [
+         "word",
+         "segment"
+        ]
+       }
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Cohere",
+     "provider_slug": "cohere",
+     "input_modalities": [
+      {
+       "type": "audio"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "transcription",
+       "supported_parameters": {
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "json",
+          "verbose_json"
+         ]
+        },
+        "timestamp_granularities": {
+         "type": "array",
+         "items": {
+          "type": "enum",
+          "values": [
+           "word",
+           "segment"
+          ]
+         }
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "google/gemini-3.5-transcribe",
+   "name": "Google: Gemini 3.5 Transcribe",
+   "output_modalities": [
+    {
+     "type": "transcription",
+     "supported_parameters": {
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "json",
+        "verbose_json"
+       ]
+      },
+      "keyterms": {
+       "type": "array",
+       "max_items": 1000
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Google AI Studio",
+     "provider_slug": "google-ai-studio",
+     "input_modalities": [
+      {
+       "type": "audio"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "transcription",
+       "supported_parameters": {
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "json",
+          "verbose_json"
+         ]
+        },
+        "keyterms": {
+         "type": "array",
+         "max_items": 1000
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "microsoft/mai-transcribe-2",
+   "name": "Microsoft AI: MAI-Transcribe 2",
+   "output_modalities": [
+    {
+     "type": "transcription",
+     "supported_parameters": {
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "json",
+        "verbose_json"
+       ]
+      },
+      "timestamp_granularities": {
+       "type": "array",
+       "items": {
+        "type": "enum",
+        "values": [
+         "word",
+         "segment"
+        ]
+       }
+      },
+      "diarize": {
+       "type": "boolean"
+      },
+      "keyterms": {
+       "type": "array",
+       "max_items": 1000
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "Azure",
+     "provider_slug": "azure",
+     "input_modalities": [
+      {
+       "type": "audio"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "transcription",
+       "supported_parameters": {
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "json",
+          "verbose_json"
+         ]
+        },
+        "timestamp_granularities": {
+         "type": "array",
+         "items": {
+          "type": "enum",
+          "values": [
+           "word",
+           "segment"
+          ]
+         }
+        },
+        "diarize": {
+         "type": "boolean"
+        },
+        "keyterms": {
+         "type": "array",
+         "max_items": 1000
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "openai/gpt-transcribe",
+   "name": "OpenAI: GPT Transcribe",
+   "output_modalities": [
+    {
+     "type": "transcription",
+     "supported_parameters": {
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "json"
+       ]
+      },
+      "keyterms": {
+       "type": "array",
+       "max_items": 1000
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "OpenAI",
+     "provider_slug": "openai",
+     "input_modalities": [
+      {
+       "type": "audio"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "transcription",
+       "supported_parameters": {
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "json"
+         ]
+        },
+        "keyterms": {
+         "type": "array",
+         "max_items": 1000
+        }
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "openai/gpt-4o-mini-transcribe",
+   "name": "OpenAI: GPT-4o Mini Transcribe",
+   "output_modalities": [
+    {
+     "type": "transcription",
+     "supported_parameters": {
+      "response_format": {
+       "type": "enum",
+       "values": [
+        "json"
+       ]
+      },
+      "keyterms": {
+       "type": "array",
+       "max_items": 1000
+      }
+     }
+    }
+   ],
+   "endpoints": [
+    {
+     "provider_name": "OpenAI",
+     "provider_slug": "openai",
+     "input_modalities": [
+      {
+       "type": "audio"
+      }
+     ],
+     "output_modalities": [
+      {
+       "type": "transcription",
+       "supported_parameters": {
+        "response_format": {
+         "type": "enum",
+         "values": [
+          "json"
+         ]
+        },
+        "keyterms": {
+         "type": "array",
+         "max_items": 1000
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

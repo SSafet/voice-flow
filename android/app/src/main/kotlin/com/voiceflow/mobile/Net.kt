@@ -50,6 +50,20 @@ object Net {
         }
     }
 
+    fun getTextOrNull(url: String, timeoutMs: Int): String? = runCatching {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.instanceFollowRedirects = false
+            conn.useCaches = false
+            conn.setRequestProperty("Accept", "application/json")
+            if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
     fun postJsonForAudioStream(
         url: String,
         body: JSONObject,

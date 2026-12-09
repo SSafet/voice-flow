@@ -75,21 +75,20 @@ enum DictationProvider: String, CaseIterable {
                             dollarsPerMinute: 0.003),
             ]
         case .openRouter:
-            return [
-                SpeechModel(id: "openai/gpt-transcribe", label: "GPT Transcribe", streams: true,
-                            dollarsPerMinute: 0.0045),
-                SpeechModel(id: "openai/gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: true,
-                            dollarsPerMinute: 0.003, takesSpecialWords: false),
-                SpeechModel(id: "google/gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", streams: true,
-                            dollarsPerMinute: 0.006),
-            ]
+            return OpenRouterTranscriptionCatalog.shared.models
         case .local:
             return [SpeechModel(id: "on-device", label: "On-device", streams: false, dollarsPerMinute: 0)]
         }
     }
 
     func model(_ id: String?) -> SpeechModel {
-        models.first { $0.id == id } ?? models[0]
+        if let known = models.first(where: { $0.id == id }) { return known }
+        if self == .openRouter, let id, id.contains("/") { return OpenRouterTranscriptionCatalog.custom(id) }
+        return models[0]
+    }
+
+    func choices(including chosen: SpeechModel) -> [SpeechModel] {
+        models.contains(chosen) ? models : models + [chosen]
     }
 }
 

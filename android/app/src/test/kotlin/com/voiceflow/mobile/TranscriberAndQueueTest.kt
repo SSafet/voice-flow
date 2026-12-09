@@ -10,6 +10,7 @@ import java.net.ServerSocket
 import java.net.SocketException
 import java.nio.file.Files
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -140,6 +141,7 @@ class TranscriberAndQueueTest {
                 vocabulary = listOf("Pantrella", "FLORA"),
                 dropFillers = true,
                 llmCleanupEnabled = false,
+                openRouterModels = OpenRouterTranscriptionCatalog.builtIn,
             )!!
             assertEquals(DictationProvider.OPENROUTER, config.provider)
             assertEquals("openai/gpt-transcribe", config.model)
@@ -162,11 +164,73 @@ class TranscriberAndQueueTest {
         }
     }
 
+    private fun openRouterConfig(model: String, vocabulary: List<String>) = Transcriber.resolveConfig(
+        preferredProvider = DictationProvider.OPENROUTER,
+        preferredModel = model,
+        openRouterKey = "sk-or-test-key",
+        openAiKey = null,
+        vocabulary = vocabulary,
+        dropFillers = false,
+        llmCleanupEnabled = false,
+        openRouterModels = OpenRouterTranscriptionCatalog.builtIn +
+            TranscriptionModel("test/refuses-keyterms", "Refuses keyterms", null, keyterms = true),
+    )!!
+
+    private fun sentKeyterms(body: ByteArray): Boolean = JSONObject(String(body, Charsets.UTF_8)).has("keyterms")
+
     @Test
-    fun openRouterMiniOmitsKeyterms() {
-        val wav = tempWav()
-        val body = Transcriber.openRouterRequestBody(wav.readBytes(), "wav", "openai/gpt-4o-mini-transcribe", listOf("Pantrella"))
-        assertFalse(body.has("keyterms"))
+    fun openRouterKeytermsFollowTheCatalogFlag() {
+        val bodies = CopyOnWriteArrayList<Boolean>()
+        val models = mutableListOf<String>()
+        HttpFixture { _, _, body ->
+            bodies.add(sentKeyterms(body))
+            jsonResponse(200, "OK", """{"text":"hello"}""")
+        }.use { server ->
+            for (model in listOf("openai/gpt-transcribe", "openai/gpt-4o-mini-transcribe", "acme/custom-stt")) {
+                val config = openRouterConfig(model, listOf("Pantrella"))
+                models.add(config.model)
+                Transcriber.transcribe(tempWav(), config, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0)
+            }
+        }
+        assertEquals(listOf("openai/gpt-transcribe", "openai/gpt-4o-mini-transcribe", "acme/custom-stt"), models)
+        assertEquals(listOf(true, false, false), bodies.toList())
+    }
+
+    @Test
+    fun keytermsRefusalResendsThePieceWithoutKeytermsAndRemembersTheModel() {
+        val bodies = CopyOnWriteArrayList<Boolean>()
+        HttpFixture { _, _, body ->
+            val withKeyterms = sentKeyterms(body)
+            bodies.add(withKeyterms)
+            if (withKeyterms) {
+                jsonResponse(400, "Bad Request", """{"error":{"message":"Provider returned error: unsupported parameter KEYTERMS"}}""")
+            } else {
+                jsonResponse(200, "OK", """{"text":"hello there"}""")
+            }
+        }.use { server ->
+            val config = openRouterConfig("test/refuses-keyterms", listOf("Pantrella"))
+            assertTrue(config.sendsKeyterms)
+            assertEquals("hello there", Transcriber.transcribe(tempWav(), config, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0))
+            assertEquals(listOf(true, false), bodies.toList())
+            assertEquals("hello there", Transcriber.transcribe(tempWav(), config, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0))
+            assertEquals(listOf(true, false, false), bodies.toList())
+        }
+    }
+
+    @Test
+    fun otherBadRequestsAreNotResent() {
+        val requests = AtomicInteger(0)
+        HttpFixture { _, _, _ ->
+            requests.incrementAndGet()
+            jsonResponse(400, "Bad Request", """{"error":{"message":"audio too short"}}""")
+        }.use { server ->
+            val config = openRouterConfig("openai/gpt-transcribe", listOf("Pantrella"))
+            val error = assertThrows(Net.HttpError::class.java) {
+                Transcriber.transcribe(tempWav(), config, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0)
+            }
+            assertEquals(400, error.code)
+        }
+        assertEquals(1, requests.get())
     }
 
     @Test
@@ -179,6 +243,7 @@ class TranscriberAndQueueTest {
             vocabulary = emptyList(),
             dropFillers = true,
             llmCleanupEnabled = false,
+            openRouterModels = OpenRouterTranscriptionCatalog.builtIn,
         )!!
         assertEquals(DictationProvider.OPENROUTER, fromOpenAiPref.provider)
         assertEquals("openai/gpt-transcribe", fromOpenAiPref.model)
@@ -192,6 +257,7 @@ class TranscriberAndQueueTest {
             vocabulary = emptyList(),
             dropFillers = true,
             llmCleanupEnabled = false,
+            openRouterModels = OpenRouterTranscriptionCatalog.builtIn,
         )!!
         assertEquals(DictationProvider.OPENAI, explicitOpenAi.provider)
         assertEquals("gpt-transcribe", explicitOpenAi.model)
@@ -302,7 +368,7 @@ class TranscriberAndQueueTest {
         val received = java.util.concurrent.ConcurrentHashMap<Int, ReceivedPiece>()
         val inFlight = AtomicInteger(0)
         val mostInFlight = AtomicInteger(0)
-        val config = DictationConfig(DictationProvider.OPENROUTER, "openai/gpt-transcribe", "sk-or-key", listOf("Pantrella"))
+        val config = DictationConfig(DictationProvider.OPENROUTER, "openai/gpt-transcribe", "sk-or-key", listOf("Pantrella"), sendsKeyterms = true)
 
         val text = HttpFixture { _, _, body ->
             val now = inFlight.incrementAndGet()

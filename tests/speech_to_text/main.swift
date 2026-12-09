@@ -520,6 +520,117 @@ do {
     waitFor("the stop to settle") { outcomes == [.failed(TranscriptionsInFlight.stoppedMessage)] }
 }
 
+let transcriptionCatalogJSON = """
+{"data":[
+ {"id":"openai/gpt-transcribe","name":"OpenAI: GPT Transcribe","output_modalities":[{"type":"transcription","supported_parameters":{"response_format":{"type":"enum","values":["json"]},"keyterms":{"type":"array"}}}]},
+ {"id":"openai/gpt-4o-mini-transcribe","name":"OpenAI: GPT-4o mini Transcribe","output_modalities":[{"type":"transcription","supported_parameters":{"keyterms":{"type":"array"}}}]},
+ {"id":"cohere/transcribe-2-nano","name":"Cohere: Transcribe 2 Nano","output_modalities":[{"type":"transcription","supported_parameters":{"timestamp_granularities":{"type":"array"}}}]}
+]}
+"""
+let transcriptionPricesJSON = """
+{"data":[
+ {"id":"openai/gpt-transcribe","name":"OpenAI: GPT Transcribe","pricing":{"prompt":"0.000075","completion":"0"},"endpoints":["/api/v1/audio/transcriptions"]},
+ {"id":"openai/gpt-4o-mini-transcribe","name":"OpenAI: GPT-4o mini Transcribe","pricing":{"prompt":"0.00000125","completion":"0.000005"},"endpoints":["/api/v1/audio/transcriptions"]},
+ {"id":"cohere/transcribe-2-nano","name":"Cohere: Transcribe 2 Nano","pricing":{"prompt":"0.00000833","completion":"0"},"endpoints":["/api/v1/audio/transcriptions"]},
+ {"id":"microsoft/mai-transcribe-2","name":"Microsoft AI: MAI-Transcribe 2","pricing":{"prompt":"0.1","completion":"0"},"endpoints":["/api/v1/audio/transcriptions"]},
+ {"id":"fish-audio/transcribe-2-pro:free","name":"Fish Audio: Transcribe 2 Pro (free)","pricing":{"prompt":"0","completion":"0"},"endpoints":["/api/v1/audio/transcriptions"]},
+ {"id":"openai/gpt-5","name":"OpenAI: GPT-5","pricing":{"prompt":"0.00000125","completion":"0.00001"},"endpoints":["/api/v1/chat/completions"]},
+ {"id":"google/gemini-3.8-flash-tts","name":"Google: Gemini 3.8 Flash TTS","pricing":{"prompt":"0.0000005","completion":"0"},"endpoints":["/api/v1/audio/speech"]}
+]}
+"""
+
+do {
+    let entries = OpenRouterTranscriptionCatalog.entries(transcriptionCatalog: Data(transcriptionCatalogJSON.utf8),
+                                                         modelList: Data(transcriptionPricesJSON.utf8))
+    let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+    expect(Set(byID.keys) == ["openai/gpt-transcribe", "openai/gpt-4o-mini-transcribe", "cohere/transcribe-2-nano",
+                              "microsoft/mai-transcribe-2", "fish-audio/transcribe-2-pro:free"],
+           "only models served by the transcription endpoint are offered, never chat or speech models: \(byID.keys)")
+    expect(byID["openai/gpt-transcribe"]?.keyterms == true && byID["cohere/transcribe-2-nano"]?.keyterms == false
+           && byID["microsoft/mai-transcribe-2"]?.keyterms == false,
+           "special words go only to models whose catalog entry declares keyterms")
+    expect(byID["openai/gpt-4o-mini-transcribe"]?.keyterms == false,
+           "GPT-4o mini gets no special words even though the catalog declares them, because OpenRouter refused them")
+    expect(byID["openai/gpt-transcribe"]?.dollarsPerMinute == 0.0045
+           && abs((byID["cohere/transcribe-2-nano"]?.dollarsPerMinute ?? 0) - 0.0004998) < 1e-9
+           && byID["fish-audio/transcribe-2-pro:free"]?.dollarsPerMinute == 0,
+           "a per-second audio price becomes a price per minute")
+    expect(byID["openai/gpt-4o-mini-transcribe"]?.dollarsPerMinute == 0.003 && byID["microsoft/mai-transcribe-2"]?.dollarsPerMinute == nil,
+           "a token price falls back to the known price, and an unknown unit is not shown as a price")
+    let models = OpenRouterTranscriptionCatalog.models(entries)
+    expect(models.first?.id == "openai/gpt-transcribe" && models.allSatisfy(\.streams),
+           "GPT Transcribe stays first and every OpenRouter model is sent while speaking")
+    expect(models.map(\.priceLabel).contains("0.05¢ a minute") && models.map(\.priceLabel).contains("price not published"),
+           "prices read as cents a minute: \(models.map(\.priceLabel))")
+}
+
+do {
+    let cache = configRoot.appendingPathComponent("catalog-test/openrouter-transcription-models.json")
+    func catalog() -> OpenRouterTranscriptionCatalog {
+        OpenRouterTranscriptionCatalog(cacheURL: cache, baseURL: server.base)
+    }
+    StubHTTP.reset { call in
+        switch call.path {
+        case "/audio/transcriptions/models": return (200, transcriptionCatalogJSON)
+        case "/models": return (200, transcriptionPricesJSON)
+        default: return (404, "{}")
+        }
+    }
+    let fresh = catalog()
+    expect(fresh.models.map(\.id) == OpenRouterTranscriptionCatalog.models([]).map(\.id),
+           "with no cache the built-in models are offered")
+    _ = outcome { await fresh.refreshIfStale(); return "" }
+    expect(fresh.models.count == 5 && StubHTTP.calls.count == 2, "the live catalog replaces the built-in list")
+    _ = outcome { await fresh.refreshIfStale(); return "" }
+    expect(StubHTTP.calls.count == 2, "a fresh catalog is not fetched again within a day")
+    StubHTTP.reset { _ in (200, "") }
+    StubHTTP.failure = URLError(.notConnectedToInternet)
+    let offline = catalog()
+    _ = outcome { await offline.refreshIfStale(now: Date().addingTimeInterval(2 * 24 * 3600)); return "" }
+    expect(offline.models.map(\.id) == fresh.models.map(\.id), "offline, the cached catalog stays in use")
+    try? FileManager.default.removeItem(at: cache)
+    let neverFetched = catalog()
+    _ = outcome { await neverFetched.refreshIfStale(); return "" }
+    expect(neverFetched.models.map(\.id) == OpenRouterTranscriptionCatalog.models([]).map(\.id),
+           "offline with no cache, the built-in models are offered")
+}
+
+do {
+    let custom = DictationProvider.openRouter.model("mistralai/voxtral-mini-transcribe")
+    expect(custom.id == "mistralai/voxtral-mini-transcribe" && !custom.takesSpecialWords && custom.streams,
+           "a saved model that is not in the list is kept, without special words")
+    expect(DictationProvider.openRouter.choices(including: custom).last == custom
+           && DictationProvider.openRouter.choices(including: DictationProvider.openRouter.models[0])
+               == DictationProvider.openRouter.models,
+           "the Settings picker shows a kept model once, and adds nothing for a listed one")
+    try! Data(#"{"dictation_models":{"openrouter":"mistralai/voxtral-mini-transcribe"}}"#.utf8)
+        .write(to: configRoot.appendingPathComponent("settings.json"))
+    let loaded = UserSettings()
+    loaded.load()
+    expect(loaded.dictationModel(for: .openRouter).id == "mistralai/voxtral-mini-transcribe",
+           "a saved custom OpenRouter model survives a restart")
+    try? FileManager.default.removeItem(at: configRoot.appendingPathComponent("settings.json"))
+}
+
+do {
+    let base = use(.openRouter)
+    let refuser = SpeechModel(id: "vendor/refuses-keyterms", label: "Refuser", streams: true, dollarsPerMinute: nil)
+    let request = TranscriptionRequest(provider: .openRouter, transcriber: OpenRouterTranscriber(), model: refuser,
+                                       key: base.key, languages: base.languages, vocabulary: base.vocabulary,
+                                       sonioxRegion: base.sonioxRegion, dropFillers: true)
+    StubHTTP.reset { call in
+        json(String(decoding: call.body, as: UTF8.self))["keyterms"] == nil
+            ? (200, #"{"text":"Pantrella works."}"#)
+            : (400, #"{"error":{"message":"Parameter 'keyterms' is not supported by this model"}}"#)
+    }
+    let first = outcome { try await request.transcriber.transcribe(pcm: speech(seconds: 1), request) }
+    expect(first == .success("Pantrella works.") && StubHTTP.calls.count == 2,
+           "a model that refuses special words gets the same audio again without them: \(first)")
+    let second = outcome { try await request.transcriber.transcribe(pcm: speech(seconds: 1), request) }
+    expect(second == .success("Pantrella works.") && StubHTTP.calls.count == 3,
+           "after one refusal the model is sent no special words")
+}
+
 do {
     let recorder = AudioRecorder()
     recorder.start()
