@@ -788,8 +788,8 @@ extension AppDelegate {
             }
             var selected = false
             DispatchQueue.main.sync {
-                selected = self.pickerSessions().contains { $0.id == sessionID }
-                if selected { self.setTargetSession(sessionID, announce: true) }
+                selected = self.sessionPushes[sessionID]?.isEmpty == false
+                if selected { self.growSessionStack(sessionID) }
             }
             return selected ? .ok(["selected": sessionID]) : .error(404, "session not selectable.")
         case ("POST", "/__qa/pill/action"):
@@ -803,9 +803,7 @@ extension AppDelegate {
                 case "trash":
                     self.replyBubble.onTrashed?()
                     self.replyBubble.hide()
-                case "picker":
-                    let picker = self.pickerEntries()
-                    self.indicator.showPicker(entries: picker.entries, activeName: picker.activeName)
+                case "click": self.pillClicked()
                 case "flash":
                     self.indicator.flashMessage("QA receipt", seconds: 30)
                 case "collapse":
@@ -818,13 +816,6 @@ extension AppDelegate {
                     let points = payload["points"] as? [Double] ?? [300, 300, 700, 500]
                     self.annotationOverlay.qaDrag(from: NSPoint(x: points[0], y: points[1]),
                                                   to: NSPoint(x: points[2], y: points[3]), tool: .rect)
-                case "user_select":
-                    guard let sessionID = payload["session_id"] as? String,
-                          self.pickerSessions().contains(where: { $0.id == sessionID }) else {
-                        accepted = false
-                        return
-                    }
-                    self.userSelectSession(sessionID)
                 case "speaker":
                     guard self.indicator.isGrownVisible else {
                         accepted = false
@@ -969,10 +960,6 @@ extension AppDelegate {
             ] as [String: Any]
             var pill = self.indicator.qaState
             pill["current_push_session_id"] = self.currentPushSessionId ?? ""
-            pill["slots"] = self.slottedSessions().map { session in
-                ["number": session.slot, "id": session.id, "label": session.label]
-                    as [String: Any]
-            }
             pill["pushes"] = self.sessionPushes.map { sessionID, queue in
                 [
                     "session_id": sessionID,

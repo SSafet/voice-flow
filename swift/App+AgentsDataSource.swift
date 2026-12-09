@@ -840,10 +840,9 @@ extension AppDelegate: AgentsDataSource {
             overlayManager.removeAll(forSession: id.value)
             _ = mcpServer.sessions.close(id.value)
             if targetSessionId == id.value {
-                setTargetSession(firstAvailableTarget(excluding: id.value), announce: false)
+                setTargetSession(firstAvailableTarget(excluding: id.value))
             }
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
         replyBubble.showTransient("thread completed", seconds: 4)
@@ -865,7 +864,6 @@ extension AppDelegate: AgentsDataSource {
             inbox.clearUserClosed(id.value)
             reopenStack(id.value)
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
     }
@@ -901,10 +899,9 @@ extension AppDelegate: AgentsDataSource {
             _ = mcpServer.sessions.close(id.value)
             if currentPushSessionId == id.value { currentPushSessionId = nil }
             if targetSessionId == id.value {
-                setTargetSession(firstAvailableTarget(excluding: id.value), announce: false)
+                setTargetSession(firstAvailableTarget(excluding: id.value))
             }
         }
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
         replyBubble.showTransient("thread deleted", seconds: 4)
@@ -1373,7 +1370,6 @@ extension AppDelegate: AgentsDataSource {
             queue[index].seen = true
         }
         sessionPushes[sid] = queue
-        refreshSessionIndicator()
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
     }
