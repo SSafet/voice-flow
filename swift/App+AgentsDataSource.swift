@@ -974,9 +974,10 @@ extension AppDelegate: AgentsDataSource {
             presentSpeechFailure(error.localizedDescription)
             return
         }
+        guard let reading = ttsController.reading else { return }
         playerContext = PlayerContext(
             source: .sessionStack(id: sessionId, indices: indices),
-            sentences: sentences)
+            reading: reading, sentences: sentences)
         refreshUnreadIndicator()
         chatPanel.refreshAgents()
         refreshPlayerSurface(karaoke: true)
@@ -1000,9 +1001,11 @@ extension AppDelegate: AgentsDataSource {
            SpeechSanitizer.hasHeavyContent(text) {
             replyBubble.showTransient("preparing speech…", seconds: 2)
             let original = text
+            let asked = ttsController.requests
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let polished = await SpeechCleanupLLM.shared.cleanup(original)
+                guard self.ttsController.requests == asked else { return }
                 _ = self.speakTextThroughPlayer(
                     polished ?? SpeechSanitizer.sanitize(original), source: source,
                     request: baseRequest, showSettingsOnMissingKey: showSettingsOnMissingKey,
@@ -1043,7 +1046,8 @@ extension AppDelegate: AgentsDataSource {
             }
             return message
         }
-        playerContext = PlayerContext(source: source, sentences: [sentences])
+        guard let reading = ttsController.reading else { return nil }
+        playerContext = PlayerContext(source: source, reading: reading, sentences: [sentences])
         refreshPlayerSurface(karaoke: true)
         return nil
     }
@@ -1276,8 +1280,8 @@ extension AppDelegate: AgentsDataSource {
     /// fully behind the playhead are spoken (a soft tick marks each
     /// boundary); the one under it keeps a resume point so stopping never
     /// loses the place. Main thread.
-    func handlePlayerChunkChange(_ chunk: Int) {
-        guard let context = playerContext else { return }
+    func handlePlayerChunkChange(_ chunk: Int, reading: Int) {
+        guard let context = playerContext, context.reading == reading else { return }
         guard let sid = context.sessionId, let indices = context.sessionIndices,
               var queue = sessionPushes[sid] else {
             // Sources without consumption (reply, selection, drawer) just
@@ -1308,8 +1312,8 @@ extension AppDelegate: AgentsDataSource {
     /// Natural end of the whole stack: everything is heard, the end tone
     /// sounds — and deliberately NOTHING else happens (Safet's call: the
     /// end of a stack is where the user decides what's next). Main thread.
-    func handlePlayerQueueFinished() {
-        if let context = playerContext, let sid = context.sessionId,
+    func handlePlayerQueueFinished(reading: Int) {
+        if let context = playerContext, context.reading == reading, let sid = context.sessionId,
            let indices = context.sessionIndices, var queue = sessionPushes[sid] {
             for index in indices where queue.indices.contains(index) {
                 queue[index].spoken = true
@@ -1327,19 +1331,9 @@ extension AppDelegate: AgentsDataSource {
     /// speakSessionUnconsumed leaves generating/playing — natural finish,
     /// stop, barge-in, or error — its pushes become done history and the
     /// thread leaves the pill's quick surfaces. Main thread.
-    func settleSpeechConsumption(_ phase: TTSPlaybackPhase) {
-        guard let context = playerContext else { return }
-        switch phase {
-        case .generating, .playing:
-            context.playbackSeen = true
-        case .idle, .ready, .error:
-            // Ignore transitions from before our request actually started.
-            guard context.playbackSeen else { return }
-            // A paused player is not finished (ticket VF-48): the sentence
-            // queue is still active, just silent — nothing settles yet.
-            if ttsController.queuedSpeechActive { return }
-            finalizeSpeechConsumption()
-        }
+    func settleSpeechConsumption() {
+        guard let context = playerContext, ttsController.reading != context.reading else { return }
+        finalizeSpeechConsumption()
     }
 
     func finalizeSpeechConsumption() {

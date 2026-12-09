@@ -866,15 +866,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 self?.indicator.setTTSStatus(snapshot)
                 self?.chatPanel.setTTSStatus(snapshot)
-                self?.settleSpeechConsumption(snapshot.phase)
+                self?.settleSpeechConsumption()
                 self?.refreshPlayerSurface()
             }
         }
-        ttsController.onQueuedChunkChanged = { [weak self] index, _ in
-            DispatchQueue.main.async { self?.handlePlayerChunkChange(index) }
+        ttsController.onQueuedChunkChanged = { [weak self] reading, index, _ in
+            DispatchQueue.main.async { self?.handlePlayerChunkChange(index, reading: reading) }
         }
-        ttsController.onQueuedSpeechFinished = { [weak self] in
-            DispatchQueue.main.async { self?.handlePlayerQueueFinished() }
+        ttsController.onQueuedSpeechFinished = { [weak self] reading in
+            DispatchQueue.main.async { self?.handlePlayerQueueFinished(reading: reading) }
         }
         ttsController.onFailure = { [weak self] message in
             DispatchQueue.main.async { self?.presentSpeechFailure(message) }
@@ -1084,13 +1084,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if UserSettings.shared.voiceRepliesEnabled && !self.assistantTurnUsesReceiptPresentation {
                 if self.playerContext != nil { self.finalizeSpeechConsumption() }
                 self.replySpeaker.begin()
-                if self.replySpeaker.isActive {
+                if self.replySpeaker.isActive, let reading = self.ttsController.reading {
                     // The reply rides the same player as everything else
                     // (VF-48 unification): band + transport from the first
                     // word, karaoke once the full text has landed.
                     let context = PlayerContext(
                         source: .assistantReply(title: self.assistantPlayerTitle()),
-                        sentences: [[]])
+                        reading: reading, sentences: [[]])
                     context.streaming = true
                     self.playerContext = context
                 }
@@ -3483,12 +3483,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func speakSelectedText() {
         guard !readingSelection else { return }
         readingSelection = true
+        let asked = ttsController.requests
         Task { @MainActor in
             let askedAt = Date()
             let selectedText = await paster.selectedText()
             readingSelection = false
             vflog("tts: selection read in \(Int(Date().timeIntervalSince(askedAt) * 1_000)) ms")
-            guard activeRunId == nil else { return }
+            guard activeRunId == nil, ttsController.requests == asked else { return }
             guard let selectedText else {
                 replyBubble.showTransient("No text selected", seconds: 3)
                 vflog("tts hotkey: no selected text available")

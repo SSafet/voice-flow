@@ -120,12 +120,10 @@ final class PlayerContext {
     }
 
     let source: Source
+    let reading: Int
     /// Sentences per item, in play order. Fixed for session stacks;
     /// refreshed from the live TTS queue for still-growing replies.
     var sentences: [[String]]
-    /// This run has actually been heard generating/playing — the settle
-    /// guard against status transitions from before it started.
-    var playbackSeen = false
     /// Reply text still streaming in: karaoke waits for the full text so
     /// it never fights the delta renderer for the same text view.
     var streaming = false
@@ -141,8 +139,9 @@ final class PlayerContext {
         return nil
     }
 
-    init(source: Source, sentences: [[String]]) {
+    init(source: Source, reading: Int, sentences: [[String]]) {
         self.source = source
+        self.reading = reading
         self.sentences = sentences
     }
 }

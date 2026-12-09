@@ -119,6 +119,7 @@ final class TTSController {
     }
 
     private final class Run {
+        let id: Int
         let provider: SpeechProvider
         let model: String
         let voice: String
@@ -128,6 +129,7 @@ final class TTSController {
         var sentences: [String]
         var feedOpen: Bool
         var take = 0
+        var outputTake = 0
         var fetchRound = 0
         var requestedAudio = false
         var nextChunk: Int
@@ -143,8 +145,9 @@ final class TTSController {
         var announcedChunk: Int?
         var movedAt = Date()
 
-        init(provider: SpeechProvider, model: String, voice: String, delivery: String, speed: Double,
+        init(id: Int, provider: SpeechProvider, model: String, voice: String, delivery: String, speed: Double,
              sentences: [String], feedOpen: Bool, nextChunk: Int) {
+            self.id = id
             self.provider = provider
             self.model = model
             self.voice = voice
@@ -165,10 +168,11 @@ final class TTSController {
     private static var abandonedOutputs: [SpeechOutput] = []
 
     var onStatusChanged: ((TTSStatusSnapshot) -> Void)?
-    var onQueuedChunkChanged: ((Int, Int) -> Void)?
-    var onQueuedSpeechFinished: (() -> Void)?
+    var onQueuedChunkChanged: ((_ reading: Int, _ chunk: Int, _ count: Int) -> Void)?
+    var onQueuedSpeechFinished: ((_ reading: Int) -> Void)?
     var onFailure: ((String) -> Void)?
     private(set) var lastOutcome: Outcome?
+    private(set) var requests = 0
 
     private let stream: SpeechSource
     private let makeOutput: () -> SpeechOutput
@@ -179,6 +183,7 @@ final class TTSController {
     private var interrupted: Run?
     private var interruptionExpiry: DispatchWorkItem?
     private var takes = 0
+    private var readings = 0
     private var watchdog: Timer?
     private var wakeObserver: NSObjectProtocol?
     private(set) var status = TTSStatusSnapshot(
@@ -219,6 +224,7 @@ final class TTSController {
     }
 
     var queuedSpeechActive: Bool { run != nil }
+    var reading: Int? { run?.id }
     var queuedSpeed: Double? { run?.speed }
     var queuedSentences: [String] { run?.sentences ?? [] }
     var isPaused: Bool { run?.paused == true }
@@ -275,12 +281,14 @@ final class TTSController {
     }
 
     func stop() {
+        requests += 1
         discardInterrupted()
         end(.stopped)
     }
 
     func interrupt() {
         guard let run else { return }
+        requests += 1
         discardInterrupted()
         output.setPaused(true, take: run.take)
         interrupted = run
@@ -317,7 +325,6 @@ final class TTSController {
         guard let run, run.sentences.indices.contains(index) else { return }
         run.paused = false
         run.movedAt = Date()
-        run.announcedChunk = nil
         if let boundary = run.boundaries.first(where: { $0.chunk == index }) {
             run.frame = boundary.frame
             takes += 1
@@ -351,7 +358,8 @@ final class TTSController {
         guard stream.hasKey else { throw TTSError.missingAPIKey(provider) }
         stop()
         let request = TTSRequest(text: "", voice: voice, speed: speed, instructions: instructions).normalized()
-        let next = Run(provider: provider, model: provider.chosenModel, voice: request.voice,
+        readings += 1
+        let next = Run(id: readings, provider: provider, model: provider.chosenModel, voice: request.voice,
                        delivery: request.instructions, speed: request.speed,
                        sentences: sentences, feedOpen: feedOpen, nextChunk: index)
         run = next
@@ -375,6 +383,7 @@ final class TTSController {
         run.fetching = false
         run.failure = nil
         run.sounding = false
+        run.outputTake = run.take
         output.begin(take: run.take, rate: run.speed)
         fetchNext(run)
     }
@@ -434,11 +443,29 @@ final class TTSController {
 
     private func listen(to output: SpeechOutput) {
         output.onEvent = { [weak self] take, event in
-            guard let self, let run = self.run, run.take == take else { return }
-            switch event {
-            case .progress(let frame, let sounding): self.advance(run, to: frame, sounding: sounding)
-            case .drained: self.end(run.failure.map(Outcome.failed) ?? .finished)
+            guard let self else { return }
+            if let run = self.run, run.take == take {
+                switch event {
+                case .progress(let frame, let sounding): self.advance(run, to: frame, sounding: sounding)
+                case .drained: self.end(run.failure.map(Outcome.failed) ?? .finished)
+                }
+            } else if case .drained = event {
+                self.outputDropped(take)
             }
+        }
+    }
+
+    private func outputDropped(_ take: Int) {
+        if let run, run.outputTake <= take, take < run.take {
+            vflog("tts: output finished before a skip reached it; restarting at sentence \(chunkUnderPlayhead(run))")
+            startTake(run, at: chunkUnderPlayhead(run))
+            publish()
+        } else if let held = interrupted, held.take == take {
+            interruptionExpiry?.cancel()
+            interrupted = nil
+            stream.cancel()
+            lastOutcome = held.failure.map(Outcome.failed) ?? .finished
+            vflog("tts: finished during a recording")
         }
     }
 
@@ -465,7 +492,7 @@ final class TTSController {
         let chunk = chunkUnderPlayhead(run)
         guard run === self.run, run.sentences.indices.contains(chunk), chunk != run.announcedChunk else { return }
         run.announcedChunk = chunk
-        onQueuedChunkChanged?(chunk, run.sentences.count)
+        onQueuedChunkChanged?(run.id, chunk, run.sentences.count)
     }
 
     private func end(_ outcome: Outcome) {
@@ -478,7 +505,7 @@ final class TTSController {
         vflog("tts: \(outcome)")
         switch outcome {
         case .finished:
-            onQueuedSpeechFinished?()
+            onQueuedSpeechFinished?(ended.id)
             publish()
         case .stopped:
             publish()

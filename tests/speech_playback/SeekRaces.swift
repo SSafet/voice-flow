@@ -159,4 +159,44 @@ let seekRaceCases: [(name: String, run: () -> Void)] = [
         expect(near(audibleSeconds(heard), 3, 0.3), "a skip during a growing reply hears the rest whole, got \(audibleSeconds(heard))")
         expect(rig.chunks.last == 2 && rig.finishes == 1, "a skip during a growing reply reaches the new sentence")
     }),
+    ("callbacks carry the reading", {
+        let rig = Rig()
+        var stale: [String] = []
+        rig.tts.onQueuedChunkChanged = { reading, chunk, _ in
+            if reading != rig.tts.reading { stale.append("chunk \(chunk) of \(reading)") }
+        }
+        var finished: [Int] = []
+        rig.tts.onQueuedSpeechFinished = { finished.append($0) }
+        readFetched(rig, [("A.", 1_000, 300), ("B.", 1_000, 1_200)])
+        let first = rig.tts.reading
+        _ = rig.output.render(seconds: 1.2)
+        rig.read(["New."])
+        let second = rig.tts.reading
+        expect(second != nil && second != first, "every reading has its own identity")
+        _ = rig.listenToEnd()
+        expect(stale.isEmpty, "chunk changes name the reading they belong to, got \(stale)")
+        expect(finished == [second!], "only the reading that ran to its end reports finished, got \(finished)")
+    }),
+    ("requests count what the user asked for", {
+        let rig = Rig()
+        let start = rig.tts.requests
+        readFetched(rig, [("A.", 600, 300), ("B.", 600, 1_200)])
+        let reading = rig.tts.requests
+        expect(reading > start, "starting a reading is a new request")
+        rig.tts.pause()
+        rig.tts.togglePause()
+        rig.tts.skipQueuedSpeech(to: 1)
+        rig.tts.setQueuedSpeed(1.2)
+        _ = rig.listenToEnd()
+        expect(rig.tts.requests == reading, "pause, skip, speed and a natural end are not new requests")
+        rig.read(["C."])
+        let next = rig.tts.requests
+        rig.tts.stop()
+        expect(rig.tts.requests > next, "a stop is a new request")
+        rig.read(["D."])
+        let last = rig.tts.requests
+        rig.tts.interrupt()
+        expect(rig.tts.requests > last, "a recording barging in is a new request")
+        rig.tts.stop()
+    }),
 ]
