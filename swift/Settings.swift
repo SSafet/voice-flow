@@ -16,6 +16,10 @@ final class SettingsStore: ObservableObject {
     var onSettingsChanged: (() -> Void)?
 
     @Published var provider: DictationProvider { didSet { commit() } }
+    @Published var dictationModels: [String: String] { didSet { commit() } }
+    @Published var sonioxRegion: SonioxRegion { didSet { commit() } }
+    @Published var dictationLanguagesText: String { didSet { commit() } }
+    @Published var dropFillers: Bool { didSet { commit() } }
     @Published var micDeviceUID: String { didSet { commit() } }
     @Published var micDeviceName: String { didSet { commit() } }
     @Published var soundsEnabled: Bool { didSet { commit() } }
@@ -48,12 +52,9 @@ final class SettingsStore: ObservableObject {
     @Published var watcherCameraId: String { didSet { commit() } }
 
     // Keychain state
-    @Published var hasOpenAIKey: Bool
-    @Published var hasAgentKey: Bool
-    @Published var openAIKeyDraft = ""
-    @Published var agentKeyDraft = ""
-    @Published var openAIKeyMessage: String?
-    @Published var agentKeyMessage: String?
+    @Published private(set) var savedKeys: Set<APIKeyAccount>
+    @Published var keyDrafts: [APIKeyAccount: String] = [:]
+    @Published var keyMessages: [APIKeyAccount: String] = [:]
 
     // Hotkeys (display state; commits happen via setHotkey)
     @Published var hotkey: HotkeySpec
@@ -68,6 +69,10 @@ final class SettingsStore: ObservableObject {
     init() {
         let s = UserSettings.shared
         provider = s.dictationProvider
+        dictationModels = s.dictationModels
+        sonioxRegion = s.sonioxRegion
+        dictationLanguagesText = s.dictationLanguages.joined(separator: ", ")
+        dropFillers = s.dictationDropFillers
         micDeviceUID = s.micDeviceUID
         micDeviceName = s.micDeviceName
         soundsEnabled = s.soundsEnabled
@@ -98,8 +103,7 @@ final class SettingsStore: ObservableObject {
         watcherKeepDays = Double(s.watcherKeepDays)
         watcherActionsEnabled = s.watcherActionsEnabled
         watcherCameraId = s.watcherCameraId
-        hasOpenAIKey = KeychainStore.shared.hasOpenAIAPIKey
-        hasAgentKey = KeychainStore.shared.hasAgentAPIKey
+        savedKeys = Set(APIKeyAccount.allCases.filter(KeychainStore.shared.has))
         hotkey = s.hotkey
         handsFreeHotkey = s.handsFreeHotkey
         ttsHotkey = s.ttsHotkey
@@ -109,7 +113,13 @@ final class SettingsStore: ObservableObject {
         loaded = true
     }
 
-    var needsOpenAIKey: Bool { provider == .openai && !hasOpenAIKey }
+    var missingDictationKey: APIKeyAccount? {
+        provider.keyAccount.flatMap { savedKeys.contains($0) ? nil : $0 }
+    }
+
+    var dictationModel: SpeechModel { provider.model(dictationModels[provider.rawValue]) }
+
+    func setDictationModel(_ id: String) { dictationModels[provider.rawValue] = id }
 
     func reloadAssistantSettings() {
         loaded = false
@@ -124,7 +134,7 @@ final class SettingsStore: ObservableObject {
         codexModel = settings.codexModel
         agentRunCommands = settings.agentRunCommands
         assistantComputerUse = settings.assistantComputerUse
-        hasAgentKey = KeychainStore.shared.hasAgentAPIKey
+        savedKeys = Set(APIKeyAccount.allCases.filter(KeychainStore.shared.has))
         loaded = true
     }
 
@@ -143,6 +153,10 @@ final class SettingsStore: ObservableObject {
         guard loaded else { return }
         let s = UserSettings.shared
         s.dictationProvider = provider
+        s.dictationModels = dictationModels
+        s.sonioxRegion = sonioxRegion
+        s.dictationLanguages = SpokenLanguages.parse(dictationLanguagesText)
+        s.dictationDropFillers = dropFillers
         s.micDeviceUID = micDeviceUID
         s.micDeviceName = micDeviceName
         s.soundsEnabled = soundsEnabled
@@ -215,50 +229,31 @@ final class SettingsStore: ObservableObject {
 
     // ── Keychain actions ──
 
-    func saveOpenAIKey() {
-        let key = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    func saveKey(_ account: APIKeyAccount) {
+        let key = (keyDrafts[account] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
-        if KeychainStore.shared.saveOpenAIAPIKey(key) {
-            openAIKeyDraft = ""
-            hasOpenAIKey = true
-            openAIKeyMessage = nil
+        if KeychainStore.shared.save(key, for: account) {
+            keyDrafts[account] = nil
+            savedKeys.insert(account)
+            keyMessages[account] = nil
         } else {
             Desktop.beep()
-            openAIKeyMessage = "Couldn't save the key to your Keychain. Please try again."
+            keyMessages[account] = "Couldn't save the key to your Keychain. Please try again."
         }
     }
 
-    func removeOpenAIKey() {
-        if KeychainStore.shared.removeOpenAIAPIKey() {
-            hasOpenAIKey = false
-            openAIKeyMessage = nil
+    func removeKey(_ account: APIKeyAccount) {
+        if KeychainStore.shared.remove(account) {
+            savedKeys.remove(account)
+            keyMessages[account] = nil
         } else {
             Desktop.beep()
-            openAIKeyMessage = "Couldn't remove the saved key."
+            keyMessages[account] = "Couldn't remove the saved key."
         }
     }
 
-    func saveAgentKey() {
-        let key = agentKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
-        if KeychainStore.shared.saveAgentAPIKey(key) {
-            agentKeyDraft = ""
-            hasAgentKey = true
-            agentKeyMessage = nil
-        } else {
-            Desktop.beep()
-            agentKeyMessage = "Couldn't save the key to your Keychain. Please try again."
-        }
-    }
-
-    func removeAgentKey() {
-        if KeychainStore.shared.removeAgentAPIKey() {
-            hasAgentKey = false
-            agentKeyMessage = nil
-        } else {
-            Desktop.beep()
-            agentKeyMessage = "Couldn't remove the saved key."
-        }
+    func keyDraft(_ account: APIKeyAccount) -> Binding<String> {
+        Binding(get: { self.keyDrafts[account] ?? "" }, set: { self.keyDrafts[account] = $0 })
     }
 }
 
@@ -315,40 +310,40 @@ private struct ShortcutRow: View {
 }
 
 private struct APIKeyRow: View {
-    let label: String
-    let placeholder: String
-    let hasKey: Bool
-    @Binding var draft: String
-    let message: String?
-    let onSave: () -> Void
-    let onRemove: () -> Void
+    let account: APIKeyAccount
+    @ObservedObject var store: SettingsStore
+    var note: String? = nil
 
     var body: some View {
-        if hasKey {
+        let label = "\(account.service) API key"
+        let draft = store.keyDraft(account)
+        if store.savedKeys.contains(account) {
             LabeledContent {
-                Button("Remove…", role: .destructive, action: onRemove)
+                Button("Remove…", role: .destructive) { store.removeKey(account) }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.seal.fill")
                         .foregroundStyle(.green)
-                    SettingRowLabel(title: label, subtitle: "Saved securely in your Mac's Keychain")
+                    SettingRowLabel(title: label,
+                                    subtitle: ["Saved securely in your Mac's Keychain", note].compactMap { $0 }
+                                        .joined(separator: ". "))
                 }
             }
         } else {
             LabeledContent {
                 HStack(spacing: 8) {
-                    SecureField("", text: $draft, prompt: Text(placeholder))
+                    SecureField("", text: draft, prompt: Text(account.placeholder))
                         .textFieldStyle(.roundedBorder)
                         .frame(minWidth: 200)
-                        .onSubmit(onSave)
-                    Button("Save", action: onSave)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .onSubmit { store.saveKey(account) }
+                    Button("Save") { store.saveKey(account) }
+                        .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             } label: {
-                SettingRowLabel(title: label)
+                SettingRowLabel(title: label, subtitle: note)
             }
         }
-        if let message {
+        if let message = store.keyMessages[account] {
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)
                 .foregroundStyle(.orange)
@@ -357,6 +352,29 @@ private struct APIKeyRow: View {
 }
 
 // ── Dictation tab ──
+
+private extension DictationProvider {
+    var cheapestPriceLabel: String {
+        guard let cheapest = models.min(by: { ($0.dollarsPerMinute ?? .infinity) < ($1.dollarsPerMinute ?? .infinity) })
+        else { return "" }
+        if cheapest.dollarsPerMinute == 0 { return "free" }
+        return Set(models.map(\.dollarsPerMinute)).count > 1 ? "from \(cheapest.priceLabel)" : cheapest.priceLabel
+    }
+
+    var takesLanguages: Bool { self == .soniox || self == .openai }
+
+    var privacyNote: String {
+        switch self {
+        case .local: return "Everything stays on your Mac. Slightly less accurate than the cloud services."
+        case .openRouter: return "Audio goes to OpenRouter, which passes it to the model's maker. It is billed on your OpenRouter account."
+        default: return "Audio goes to \(service) for transcription. It is billed on your own \(service) account."
+        }
+    }
+}
+
+private extension SpeechModel {
+    var timingLabel: String { streams ? "streams while you speak" : "after you stop" }
+}
 
 private struct DictationSettingsView: View {
     @ObservedObject var store: SettingsStore
@@ -420,36 +438,71 @@ private struct DictationSettingsView: View {
 
             Section {
                 Picker(selection: $store.provider) {
-                    Text("OpenAI cloud — best quality").tag(DictationProvider.openai)
-                    Text("On this Mac — private, works offline").tag(DictationProvider.local)
+                    ForEach(DictationProvider.allCases, id: \.self) { provider in
+                        Text("\(provider.label) · \(provider.cheapestPriceLabel)").tag(provider)
+                    }
                 } label: {
                     SettingRowLabel(title: "Transcribe speech using")
                 }
                 .pickerStyle(.menu)
 
-                if store.provider == .openai {
-                    APIKeyRow(
-                        label: "OpenAI API key",
-                        placeholder: "sk-…",
-                        hasKey: store.hasOpenAIKey,
-                        draft: $store.openAIKeyDraft,
-                        message: store.openAIKeyMessage,
-                        onSave: { store.saveOpenAIKey() },
-                        onRemove: { store.removeOpenAIKey() }
-                    )
-                    if store.needsOpenAIKey {
-                        Label("Add your OpenAI key to start dictating, or switch to on-device transcription.",
+                if store.provider != .local {
+                    Picker(selection: Binding(get: { store.dictationModel.id }, set: store.setDictationModel)) {
+                        ForEach(store.provider.models) { model in
+                            Text("\(model.label) · \(model.priceLabel) · \(model.timingLabel)").tag(model.id)
+                        }
+                    } label: {
+                        SettingRowLabel(title: "Model", subtitle: store.dictationModel.streams
+                                        ? "Your words are ready the moment you let go"
+                                        : "Your words arrive a second or two after you let go")
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                if let account = store.provider.keyAccount {
+                    APIKeyRow(account: account, store: store,
+                              note: account == .openRouter ? "Shared with the Assistant" : nil)
+                    if let missing = store.missingDictationKey {
+                        Label("Add your \(missing.service) key to start dictating, or choose another service.",
                               systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
                 }
+
+                if store.provider == .soniox {
+                    Picker(selection: $store.sonioxRegion) {
+                        ForEach(SonioxRegion.allCases, id: \.self) { region in
+                            Text(region.label).tag(region)
+                        }
+                    } label: {
+                        SettingRowLabel(title: "Region", subtitle: "Where Soniox processes your audio")
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                if store.provider.takesLanguages {
+                    LabeledContent {
+                        TextField("", text: $store.dictationLanguagesText,
+                                  prompt: Text(SpokenLanguages.codes(Locale.preferredLanguages).joined(separator: ", ")))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 200)
+                    } label: {
+                        SettingRowLabel(title: "Languages",
+                                        subtitle: "Codes such as en, bg. Leave empty to follow your Mac's languages")
+                    }
+                }
+
+                if store.provider != .local {
+                    Toggle(isOn: $store.dropFillers) {
+                        SettingRowLabel(title: "Drop fillers",
+                                        subtitle: "Removes um, uh and similar sounds from the text")
+                    }
+                }
             } header: {
                 Text("Transcription")
             } footer: {
-                Text(store.provider == .openai
-                     ? "Audio is sent to OpenAI for transcription. Your key is billed on your own OpenAI account."
-                     : "Everything stays on your Mac. Slightly less accurate than the cloud option.")
+                Text(store.provider.privacyNote)
             }
 
             Section("Accuracy") {
@@ -659,15 +712,7 @@ private struct AssistantSettingsView: View {
             }
 
             Section {
-                APIKeyRow(
-                    label: "OpenRouter API key",
-                    placeholder: "sk-or-…",
-                    hasKey: store.hasAgentKey,
-                    draft: $store.agentKeyDraft,
-                    message: store.agentKeyMessage,
-                    onSave: { store.saveAgentKey() },
-                    onRemove: { store.removeAgentKey() }
-                )
+                APIKeyRow(account: .openRouter, store: store)
             } header: {
                 Text("Account")
             } footer: {
