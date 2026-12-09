@@ -186,4 +186,39 @@ let retainedImages = try FileManager.default.contentsOfDirectory(at: shots, incl
 expect(retainedImages.count == 60,
        "mixed screenshot retention exceeded its limit")
 
+let recordingStore = CaptureStore()
+recordingStore.beginSession(runId: UUID())
+let screens = [red, blue, red]
+var grabbed: [Set<Int>] = []
+let scheduler = CaptureScheduler(interval: 60) { _, excluded in
+    grabbed.append(excluded)
+    return screens[grabbed.count - 1]
+}
+scheduler.excludedWindows = { [4242] }
+var counts: [Int] = []
+var previous: Data?
+scheduler.onCapture = { frame in
+    DispatchQueue.main.async {
+        guard CaptureFrameDeduplicator.shouldKeep(previous: previous, candidate: frame) else { return }
+        previous = frame
+        recordingStore.addFrame(frame)
+        counts.append(recordingStore.frameCount)
+    }
+}
+scheduler.start()
+waitFor("the first continuous frame did not arrive") { counts.count == 1 }
+scheduler.captureNow()
+waitFor("the second continuous frame did not arrive") { counts.count == 2 }
+scheduler.captureNow()
+waitFor("the third continuous frame did not arrive") { counts.count == 3 }
+scheduler.stop()
+expect(grabbed == [[4242], [4242], [4242]], "a continuous frame included the draw toolbar")
+expect(counts == [1, 2, 3], "the live frame count skipped or repeated (got \(counts))")
+let recorded = recordingStore.endSession(transcript: "drawn narration")!
+expect(recorded.frameCount == 3, "continuous capture lost a frame")
+waitFor("continuous frames were not written in order") {
+    guard let meta = CaptureStore.readMeta(in: recorded.directory) else { return false }
+    return meta.frames.map { String($0.file.prefix(15)) } == ["frames/frame-01", "frames/frame-02", "frames/frame-03"]
+}
+
 print("capture store tests passed")

@@ -167,6 +167,9 @@ struct AnnotationDrawing {
 final class AnnotationOverlay {
     var onEditingChanged: ((Bool) -> Void)?
     var onSaveError: (() -> Void)?
+    var onRecordToggle: (() -> Void)?
+    var recordShortcutLabel = "" { didSet { toolbar?.recordShortcutLabel = recordShortcutLabel } }
+    private var recording: (badge: String?, stoppable: Bool) = (nil, true)
 
     private struct Surface {
         let display: DisplayContext
@@ -276,6 +279,15 @@ final class AnnotationOverlay {
         Set((surfaces.map(\.panel) + [toolbar?.panel].compactMap { $0 }).map(\.windowNumber))
     }
 
+    var toolbarWindowNumbers: Set<Int> {
+        Set([toolbar?.panel].compactMap { $0?.windowNumber })
+    }
+
+    func setRecording(badge: String?, stoppable: Bool) {
+        recording = (badge, stoppable)
+        toolbar?.setRecording(badge: badge, stoppable: stoppable)
+    }
+
     func takeDrawing() -> AnnotationDrawing? {
         surfaces.forEach { $0.canvas.completeMark() }
         let drawn = surfaces.filter { !$0.canvas.items.isEmpty }
@@ -375,6 +387,9 @@ final class AnnotationOverlay {
             toolbar?.onRedo = { [weak self] in self?.activeCanvas?.redo(nil) }
             toolbar?.onClear = { [weak self] in self?.clear() }
             toolbar?.onDone = { [weak self] in self?.endEditing() }
+            toolbar?.onRecord = { [weak self] in self?.onRecordToggle?() }
+            toolbar?.recordShortcutLabel = recordShortcutLabel
+            toolbar?.setRecording(badge: recording.badge, stoppable: recording.stoppable)
         }
         toolbar?.show()
         activeCanvas.map(shareSelection)
@@ -1619,8 +1634,11 @@ final class AnnotationToolbar {
     var onRedo: (() -> Void)?
     var onClear: (() -> Void)?
     var onDone: (() -> Void)?
+    var onRecord: (() -> Void)?
+    var recordShortcutLabel = "" { didSet { recordCaption?.stringValue = recordShortcutLabel; paintRecord() } }
 
     private static let accent = NSColor(r: 255, g: 194, b: 75)
+    private static let recordRed = NSColor(r: 255, g: 92, b: 77)
     private static let height: CGFloat = 54
 
     private(set) var panel: NSPanel?
@@ -1628,14 +1646,45 @@ final class AnnotationToolbar {
     private var colorButtons: [NSButton] = []
     private var sizeButtons: [NSButton] = []
     private var lastAutoOrigin: NSPoint?
+    private var recordButton: NSButton?
+    private var recordCaption: NSTextField?
+    private(set) var recordBadge: String?
+    private(set) var recordStoppable = true
 
     /// The strip's content, for offscreen rendering in tests and proofs.
     var contentView: NSView? { panel?.contentView }
 
+    var recordTitle: String { recordButton?.title ?? "" }
+    var recordEnabled: Bool { recordButton != nil && (recordBadge == nil || recordStoppable) }
+
+    func prepare() {
+        if panel == nil { build() }
+    }
+
+    func setRecording(badge: String?, stoppable: Bool) {
+        recordBadge = badge
+        recordStoppable = stoppable
+        paintRecord()
+    }
+
+    private func paintRecord() {
+        guard let recordButton else { return }
+        let live = recordBadge != nil
+        let title = recordBadge.map { (recordStoppable ? "■ " : "● ") + $0 } ?? "● Record"
+        recordButton.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: live ? NSColor.white : Self.recordRed,
+        ])
+        recordButton.layer?.backgroundColor = (live ? Self.recordRed.withAlphaComponent(0.85)
+                                                    : NSColor.white.withAlphaComponent(0.1)).cgColor
+        let key = recordShortcutLabel.isEmpty ? "" : " (\(recordShortcutLabel))"
+        recordButton.toolTip = live
+            ? (recordStoppable ? "Stop recording and send\(key)" : "Recording your voice. Finish the dictation to send it")
+            : "Record your voice and a frame whenever the screen changes\(key)"
+    }
+
     func show() {
-        if panel == nil {
-            build()
-        }
+        prepare()
         position()
         panel?.orderFront(nil)
     }
@@ -1749,6 +1798,22 @@ final class AnnotationToolbar {
         stack.addArrangedSubview(captioned(
             iconButton(symbol: "trash", action: #selector(clearTapped), tip: "Clear all (⌘⌫, undoable)"), key: "⌘⌫"))
 
+        stack.addArrangedSubview(divider())
+
+        let record = NSButton(title: "", target: self, action: #selector(recordTapped))
+        record.isBordered = false
+        record.wantsLayer = true
+        record.layer?.cornerRadius = 11
+        record.setAccessibilityLabel("Record voice and frames")
+        record.translatesAutoresizingMaskIntoConstraints = false
+        record.widthAnchor.constraint(equalToConstant: 118).isActive = true
+        record.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        recordButton = record
+        let recordColumn = captioned(record, key: recordShortcutLabel, width: 122)
+        recordCaption = (recordColumn as? NSStackView)?.arrangedSubviews.last as? NSTextField
+        stack.addArrangedSubview(recordColumn)
+        paintRecord()
+
         let doneButton = NSButton(title: "Done", target: self, action: #selector(doneTapped))
         doneButton.bezelStyle = .rounded
         doneButton.controlSize = .small
@@ -1850,4 +1915,8 @@ final class AnnotationToolbar {
     @objc private func redoTapped() { onRedo?() }
     @objc private func clearTapped() { onClear?() }
     @objc private func doneTapped() { onDone?() }
+    @objc private func recordTapped() {
+        guard recordEnabled else { return }
+        onRecord?()
+    }
 }

@@ -552,7 +552,7 @@ extension AppDelegate: AgentsDataSource {
             .filter { !pickerIds.contains($0.key) && !$0.value.isEmpty }
             .sorted { ($0.value.last?.at ?? .distantPast) > ($1.value.last?.at ?? .distantPast) }
             .map { (id: $0.key,
-                    label: mcpServer.sessions.session($0.key)?.label
+                    label: mcpServer?.sessions.session($0.key)?.label
                         ?? sessionLabels[$0.key] ?? Self.senderLabel($0.value)) }
         let entries: [(id: String, label: String, eligible: Bool)] =
             picker.map { ($0.id, $0.label, true) }
@@ -573,8 +573,8 @@ extension AppDelegate: AgentsDataSource {
             }
             if preview.count > 120 { preview = String(preview.prefix(120)) + "…" }
             let archived = !queue.isEmpty && queue.allSatisfy { $0.done == true }
-            let connected = mcpServer.sessions.session(session.id)?.engaged == true
-            let listening = inbox.hasWaiter(exactSession: session.id)
+            let connected = mcpServer?.sessions.session(session.id)?.engaged == true
+            let listening = inbox?.hasWaiter(exactSession: session.id) ?? false
             let row = AgentSessionRow(
                 id: session.id,
                 kind: .mcp,
@@ -589,7 +589,7 @@ extension AppDelegate: AgentsDataSource {
                 running: false,
                 archived: archived,
                 completed: archived,
-                ghost: session.eligible && mcpServer.sessions.session(session.id) == nil)
+                ghost: session.eligible && mcpServer?.sessions.session(session.id) == nil)
             return (row, newest?.at)
         }
         let mcpRows = rows.sorted {

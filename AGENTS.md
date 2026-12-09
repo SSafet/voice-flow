@@ -261,10 +261,14 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
   the prompt and reply grow only after the user explicitly selects FLORA.
 - **The pill IS the whole surface**. `FloatingIndicator` is a 52×18 obsidian
   pill whose three dots are a `WaveDotsView` (`swift/WaveDots.swift`): quiet
-  at rest, the middle dot amber while anything is unread, and two wave lines
-  weaving through the dots while listening, drawing, thinking or speaking
-  (`PillVisual.mode` maps app state to the wave mode; the mic level comes from
-  `AudioRecorder.level`). Its modes are `pill`, `flash` (one-line receipts,
+  at rest, the middle dot amber while anything is unread, and two bold wave
+  lines weaving through the dots while listening, drawing while recording,
+  thinking or speaking. Then the pill eases out to 84×30
+  (`WaveDotsStyle.pillActive`); the mic level comes from `AudioRecorder.level`
+  through a square-root voice gain. Draw mode with nothing recording keeps the
+  small pill with still coral dots (`.marking`). While continuous capture runs
+  the pill also shows a coral frame count (`RecordingStatus`), and the draw
+  toolbar shows Record / `REC · N frames`, which starts or stops voice + frames. Its modes are `pill`, `flash` (one-line receipts,
   `flashMessage`), `grown` (`showGrown`: a push stack or a FLORA preview with
   title, text, ask hint and speaker/trash/✕) and `reader` (below). There are
   no numbered sessions. Pushes queue **per session** (`sessionPushes`; each

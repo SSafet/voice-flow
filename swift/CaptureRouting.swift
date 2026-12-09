@@ -178,3 +178,30 @@ enum CaptureCorrelation {
         return pending.count == 1 ? pending[0].id : nil
     }
 }
+
+enum RecordingStatus: Equatable {
+    case off
+    case voice
+    case voiceAndFrames(Int)
+
+    static func of(capability: CaptureCapability?, frames: Int) -> RecordingStatus {
+        switch capability {
+        case nil: return .off
+        case .continuous?: return .voiceAndFrames(max(0, frames))
+        case .dictate?, .snapshot?: return .voice
+        }
+    }
+
+    var badge: String? {
+        switch self {
+        case .off: return nil
+        case .voice: return "REC · voice"
+        case .voiceAndFrames(let frames): return "REC · \(frames) \(frames == 1 ? "frame" : "frames")"
+        }
+    }
+
+    var frames: Int? {
+        if case .voiceAndFrames(let frames) = self { return frames }
+        return nil
+    }
+}

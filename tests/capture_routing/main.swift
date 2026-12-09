@@ -124,4 +124,15 @@ expect(!marked.isReadyToDeliver, "words wait for the marked-up screenshot")
 marked.snapshot = .unavailable
 expect(marked.isReadyToDeliver, "words are still delivered when the screenshot fails")
 
+expect(RecordingStatus.of(capability: nil, frames: 9) == .off && RecordingStatus.off.badge == nil,
+       "nothing recording shows no REC badge")
+expect(RecordingStatus.of(capability: .dictate, frames: 9).badge == "REC · voice",
+       "a dictation shows that the voice is recording")
+expect(RecordingStatus.of(capability: .snapshot, frames: 0) == .voice, "Dictate + snapshot records the voice")
+expect(RecordingStatus.of(capability: .continuous, frames: 1).badge == "REC · 1 frame",
+       "continuous capture counts a single frame")
+expect(RecordingStatus.of(capability: .continuous, frames: 12).badge == "REC · 12 frames",
+       "continuous capture counts its frames")
+expect(RecordingStatus.of(capability: .continuous, frames: 0).frames == 0 && RecordingStatus.voice.frames == nil,
+       "only continuous capture carries a frame count")
 print("capture routing tests passed")

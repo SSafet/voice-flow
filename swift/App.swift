@@ -287,6 +287,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let capability = activeRunId.flatMap { captureRuns[$0]?.capability } ?? .dictate
                 indicator?.setState(state)
                 chatPanel?.setRecording(state == .recording && capability == .dictate)
+                refreshRecordingStatus()
             }
         }
     }
@@ -299,6 +300,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
         setupCore()
         setupAgent()
+        chatPanel.agentsDataSource = self
         setupHotkeys()
 
         requestInitialPermissionsIfNeeded()
@@ -411,6 +413,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         indicator.show()
 
         annotationOverlay = AnnotationOverlay()
+        annotationOverlay.recordShortcutLabel = UserSettings.shared.continuousCaptureHotkey.label
+        annotationOverlay.onRecordToggle = { [weak self] in
+            self?.indicator.collapseNow()
+            self?.toggleSession()
+        }
         annotationOverlay.onSaveError = { [weak self] in
             self?.indicator.flashMessage("Annotations could not be saved", seconds: 8, isError: true)
         }
@@ -541,7 +548,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // must not keep routing trash/replies (interaction audit).
             self?.currentPushSessionId = nil
         }
-        chatPanel.agentsDataSource = self
         chatPanel.onNewAssistant = { [weak self] in
             guard let self, !self.agent.isRunning else {
                 self?.replyBubble.showTransient("wait for the Assistant to finish first", seconds: 4)
@@ -685,6 +691,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settingsPanel.onContinuousCaptureHotkeyChanged = { [weak self] spec in
             self?.continuousCaptureHotkeyManager.updateSpec(spec)
+            self?.annotationOverlay.recordShortcutLabel = spec.label
         }
         settingsPanel.onSnapshotHotkeyChanged = { [weak self] spec in
             self?.snapshotHotkeyManager.updateSpec(spec)
@@ -940,6 +947,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             screenCapture: screenCapture,
             interval: TimeInterval(UserSettings.shared.captureIntervalSeconds)
         )
+        captureScheduler.excludedWindows = { [weak self] in self?.annotationOverlay?.toolbarWindowNumbers ?? [] }
         captureScheduler.onCapture = { [weak self] imageData in
             DispatchQueue.main.async {
                 guard let self, self.sessionActive else { return }
@@ -1515,9 +1523,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             // Final frame: how the screen looks the moment the session ends.
             let display = activeRunId.flatMap { captureRuns[$0]?.display }
-            if let fresh = try? await screenCapture.captureScreen(on: display) {
+            if let fresh = try? await screenCapture.captureScreen(
+                on: display, excluding: annotationOverlay.toolbarWindowNumbers) {
                 pendingSessionShots.append(fresh)
                 captureStore.addFrame(fresh)
+                refreshRecordingStatus()
             }
             if let id = activeRunId, var run = captureRuns[id], run.capability == .continuous {
                 run.continuousScreenshots = pendingSessionShots
@@ -1539,9 +1549,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         appendSessionShot(imageData)
     }
 
+    private func refreshRecordingStatus() {
+        let capability = activeRunId.flatMap { captureRuns[$0]?.capability }
+        let status = RecordingStatus.of(capability: capability, frames: captureStore?.frameCount ?? 0)
+        indicator?.setRecording(status)
+        annotationOverlay?.setRecording(badge: status.badge, stoppable: status != .voice)
+    }
+
     private func appendSessionShot(_ imageData: Data) {
         indicator.flashCapturePulse()
         captureStore.addFrame(imageData)
+        refreshRecordingStatus()
         ambientScreenshots.append(imageData)
         if ambientScreenshots.count > maxAmbientScreenshots {
             ambientScreenshots.removeFirst(ambientScreenshots.count - maxAmbientScreenshots)
@@ -1593,16 +1611,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // listener, a blocked ask, on-screen overlays, or being the voice
         // target) — otherwise it lingers as an empty no-message entry the
         // user can't do anything with (ticket #14).
-        let overlayOwners = overlayManager.sessionsWithOverlays()
+        let overlayOwners = overlayManager?.sessionsWithOverlays() ?? []
         // Done pushes are panel history, not pill business — a stack of
         // nothing but done pushes offers the picker nothing (ticket #17).
-        let live = mcpServer.sessions.ordered().filter { session in
+        let live = (mcpServer?.sessions.ordered() ?? []).filter { session in
             guard session.engaged else { return false }
             // A LIVE session with any thread history stays reachable even
             // fully consumed (Safet QA: he couldn't answer a heard message
             // without hunting in the panel) — only dead sessions retire.
             return sessionPushes[session.id]?.isEmpty == false
-                || inbox.hasWaiter(for: session.id)
+                || (inbox?.hasWaiter(for: session.id) ?? false)
                 || pendingInteraction?.sessionId == session.id
                 || overlayOwners.contains(session.id)
                 || session.id == targetSessionId
