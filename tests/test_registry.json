@@ -58,6 +58,7 @@
         "system_agents",
         "voice_flow_paths",
         "watcher_bus",
+        "wave_dots",
         "window_placement",
         "workspace_ui"
       ]
@@ -1296,6 +1297,13 @@
       "runner": "unit",
       "suites": [
         "agent_tool_mcp"
+      ]
+    },
+    {
+      "id": "tests/wave_dots/main.swift",
+      "runner": "unit",
+      "suites": [
+        "wave_dots"
       ]
     }
   ]

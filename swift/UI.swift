@@ -1,21 +1,22 @@
 import Cocoa
 import QuartzCore
 
-// ── Colors (warm amber/gold palette — matches Python original) ──
-
 struct Theme {
-    static let bg        = NSColor(r: 28, g: 26, b: 24)
-    static let bgLighter = NSColor(r: 36, g: 32, b: 24)
-    static let text      = NSColor(r: 240, g: 230, b: 214)
-    static let text2     = NSColor(r: 176, g: 160, b: 144)
-    static let text3     = NSColor(r: 120, g: 104, b: 88)
-    static let accent    = NSColor(r: 212, g: 168, b: 83)
-    static let accentDim = NSColor(r: 160, g: 120, b: 48)
-    static let border    = NSColor(r: 255, g: 220, b: 180, a: 16)
-    static let borderHover = NSColor(r: 255, g: 220, b: 180, a: 28)
-    static let card      = NSColor(r: 255, g: 245, b: 230, a: 8)
-    static let cardHover = NSColor(r: 255, g: 245, b: 230, a: 16)
-    static let accentGlow = NSColor(r: 212, g: 168, b: 83, a: 25)
+    static let bg        = NSColor(hex: "#0D0E11")
+    static let bgLighter = NSColor(hex: "#13151A")
+    static let surface   = NSColor(hex: "#111216")
+    static let text      = NSColor(hex: "#F2F4F8")
+    static let text2     = NSColor(hex: "#B4B9C3")
+    static let text3     = NSColor(hex: "#828894")
+    static let accent    = NSColor(hex: "#F0A83C")
+    static let accentDim = NSColor(r: 240, g: 168, b: 60, a: 150)
+    static let coral     = NSColor(hex: "#F2735A")
+    static let dotRest   = NSColor(r: 242, g: 244, b: 248, a: 120)
+    static let border    = NSColor(r: 255, g: 255, b: 255, a: 20)
+    static let borderHover = NSColor(r: 255, g: 255, b: 255, a: 36)
+    static let card      = NSColor(r: 255, g: 255, b: 255, a: 8)
+    static let cardHover = NSColor(r: 255, g: 255, b: 255, a: 14)
+    static let accentGlow = NSColor(r: 240, g: 168, b: 60, a: 30)
 
     static func stateColor(_ s: AppState) -> NSColor {
         switch s {

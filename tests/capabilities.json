@@ -772,6 +772,16 @@
       ]
     },
     {
+      "id": "PIL-10",
+      "area": "pill",
+      "name": "The three dots rest quietly and weave wave lines through the dots while dictating, thinking or reading aloud",
+      "kind": "new",
+      "risk": "medium",
+      "tests": [
+        "tests/wave_dots/main.swift"
+      ]
+    },
+    {
       "id": "RUN-01",
       "area": "runtime",
       "name": "Discover and authenticate Codex CLI",
