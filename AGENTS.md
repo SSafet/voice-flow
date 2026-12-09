@@ -2,7 +2,8 @@
 
 A native macOS menu-bar app for **voice dictation**, **text-to-speech**, and an
 **on-device screen agent**. The UI is hand-built AppKit (with a couple of SwiftUI
-windows). Dictation goes to OpenAI from Swift; the optional on-device models run
+windows). Dictation streams to Soniox from Swift while the user speaks (OpenAI and
+OpenRouter are after-release options in Settings); the optional on-device models run
 in a bundled Python backend driven over a subprocess pipe. How a dictation is
 recorded, sent, pasted and recovered: docs/architecture/dictation.md (read before
 changing capture, transcription or paste).
@@ -474,6 +475,6 @@ synthetic integration check documented in that proof file.
 - `agent-security.jsonl` — redacted permission/security decisions for private agent tools.
 - `runtime/opencode/<trust-profile>/` — generated private config/XDG roots and bounded runtime logs; never provider credentials.
 - `app.log` — `vflog` output.
-- OpenAI / agent API keys live in the **Keychain** (`KeychainStore`), not on disk.
+- Soniox, OpenAI and OpenRouter (agent) API keys live in the **Keychain** (`KeychainStore`, one account per `APIKeyAccount`), not on disk.
 
 Module map: docs/architecture/module-map.md (read before cross-module changes).
