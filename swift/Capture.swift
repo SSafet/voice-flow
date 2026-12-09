@@ -75,6 +75,7 @@ final class CaptureStore {
     var onFinalized: ((CaptureSummary) -> Void)?
 
     var isCapturing: Bool { activeDir != nil }
+    var frameCount: Int { frames.count }
 
     // ── Session lifecycle ───────────────────────────────
 

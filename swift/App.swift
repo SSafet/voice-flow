@@ -286,6 +286,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let capability = activeRunId.flatMap { captureRuns[$0]?.capability } ?? .dictate
                 indicator?.setState(state)
                 chatPanel?.setRecording(state == .recording && capability == .dictate)
+                refreshRecordingStatus()
             }
         }
     }
@@ -411,6 +412,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         indicator.show()
 
         annotationOverlay = AnnotationOverlay()
+        annotationOverlay.recordShortcutLabel = UserSettings.shared.continuousCaptureHotkey.label
+        annotationOverlay.onRecordToggle = { [weak self] in
+            self?.indicator.collapseNow()
+            self?.toggleSession()
+        }
         annotationOverlay.onSaveError = { [weak self] in
             self?.indicator.flashMessage("Annotations could not be saved", seconds: 8, isError: true)
         }
@@ -684,6 +690,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settingsPanel.onContinuousCaptureHotkeyChanged = { [weak self] spec in
             self?.continuousCaptureHotkeyManager.updateSpec(spec)
+            self?.annotationOverlay.recordShortcutLabel = spec.label
         }
         settingsPanel.onSnapshotHotkeyChanged = { [weak self] spec in
             self?.snapshotHotkeyManager.updateSpec(spec)
@@ -939,6 +946,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             screenCapture: screenCapture,
             interval: TimeInterval(UserSettings.shared.captureIntervalSeconds)
         )
+        captureScheduler.excludedWindows = { [weak self] in self?.annotationOverlay?.toolbarWindowNumbers ?? [] }
         captureScheduler.onCapture = { [weak self] imageData in
             DispatchQueue.main.async {
                 guard let self, self.sessionActive else { return }
@@ -1514,9 +1522,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             // Final frame: how the screen looks the moment the session ends.
             let display = activeRunId.flatMap { captureRuns[$0]?.display }
-            if let fresh = try? await screenCapture.captureScreen(on: display) {
+            if let fresh = try? await screenCapture.captureScreen(
+                on: display, excluding: annotationOverlay.toolbarWindowNumbers) {
                 pendingSessionShots.append(fresh)
                 captureStore.addFrame(fresh)
+                refreshRecordingStatus()
             }
             if let id = activeRunId, var run = captureRuns[id], run.capability == .continuous {
                 run.continuousScreenshots = pendingSessionShots
@@ -1538,9 +1548,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         appendSessionShot(imageData)
     }
 
+    private func refreshRecordingStatus() {
+        let capability = activeRunId.flatMap { captureRuns[$0]?.capability }
+        let status = RecordingStatus.of(capability: capability, frames: captureStore?.frameCount ?? 0)
+        indicator?.setRecording(status)
+        annotationOverlay?.setRecording(badge: status.badge, stoppable: status != .voice)
+    }
+
     private func appendSessionShot(_ imageData: Data) {
         indicator.flashCapturePulse()
         captureStore.addFrame(imageData)
+        refreshRecordingStatus()
         ambientScreenshots.append(imageData)
         if ambientScreenshots.count > maxAmbientScreenshots {
             ambientScreenshots.removeFirst(ambientScreenshots.count - maxAmbientScreenshots)

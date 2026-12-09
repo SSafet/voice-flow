@@ -5,6 +5,7 @@ enum WaveDotsMode: Equatable {
     case rest
     case listening
     case drawing
+    case marking
     case thinking
     case speaking
     case paused
@@ -18,7 +19,7 @@ enum PillVisual {
         case .processing: return .thinking
         case .idle, .loading, .done: break
         }
-        if annotating { return .drawing }
+        if annotating { return .marking }
         if agent != .idle { return .thinking }
         switch tts?.phase {
         case .playing: return .speaking
@@ -45,63 +46,95 @@ enum PillVisual {
     }
 }
 
+struct WaveDotsStyle: Equatable {
+    var size: CGSize
+    var spacing: CGFloat
+    var dotRadius: CGFloat
+    var amplitude: CGFloat
+    var lineWidth: CGFloat
+
+    static let pillRest = WaveDotsStyle(size: CGSize(width: 52, height: 18), spacing: 11,
+                                        dotRadius: 3, amplitude: 6, lineWidth: 1.6)
+    static let pillActive = WaveDotsStyle(size: CGSize(width: 84, height: 30), spacing: 20,
+                                          dotRadius: 3.6, amplitude: 10.5, lineWidth: 2.4)
+
+    func blended(to other: WaveDotsStyle, by amount: CGFloat) -> WaveDotsStyle {
+        let t = min(1, max(0, amount))
+        func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
+        return WaveDotsStyle(size: CGSize(width: mix(size.width, other.size.width),
+                                          height: mix(size.height, other.size.height)),
+                             spacing: mix(spacing, other.spacing), dotRadius: mix(dotRadius, other.dotRadius),
+                             amplitude: mix(amplitude, other.amplitude), lineWidth: mix(lineWidth, other.lineWidth))
+    }
+}
+
 struct WaveDotsModel: Equatable {
     static let dotCount = 3
-    static let attack: Float = 0.35
-    static let release: Float = 0.08
+    static let attack: Float = 0.45
+    static let release: Float = 0.09
+    static let growRate: Float = 0.2
 
     private(set) var mode: WaveDotsMode = .rest
     private(set) var envelope: Float = 0
+    private(set) var growth: Float = 0
     private(set) var phase: Double = 0
     var unread = false
 
-    var animates: Bool { mode != .rest && mode != .paused || envelope > 0.001 }
+    var isActive: Bool { ![.rest, .paused, .marking].contains(mode) }
+    var animates: Bool { isActive || envelope > 0.001 || growth > 0.001 }
 
     mutating func setMode(_ next: WaveDotsMode) {
         mode = next
     }
 
+    static func voiceGain(_ level: Float) -> Float {
+        sqrt(min(1, max(0, level)))
+    }
+
     func target(level: Float) -> Float {
-        let clamped = min(1, max(0, level))
+        let voice = Self.voiceGain(level)
         switch mode {
-        case .rest, .paused: return 0
-        case .listening, .drawing: return 0.22 + 0.78 * clamped
-        case .speaking: return 0.30 + 0.55 * clamped
-        case .thinking: return 0.42
+        case .rest, .paused, .marking: return 0
+        case .listening, .drawing: return 0.28 + 0.72 * voice
+        case .speaking: return 0.34 + 0.6 * voice
+        case .thinking: return 0.5
         }
     }
 
     var driftSpeed: Double {
+        let lively = 0.75 + 0.9 * Double(envelope)
         switch mode {
-        case .rest, .paused: return 0
-        case .listening, .drawing: return 2.4
-        case .speaking: return 2.0
-        case .thinking: return 1.1
+        case .rest, .paused, .marking: return 0
+        case .listening, .drawing: return 2.6 * lively
+        case .speaking: return 2.2 * lively
+        case .thinking: return 1.3
         }
     }
 
     mutating func step(dt: Double, level: Float) {
+        let frames = Float(max(0, dt) * 60)
         let goal = target(level: level)
         let rate = goal > envelope ? Self.attack : Self.release
-        let frames = Float(max(0, dt) * 60)
-        let keep = pow(1 - rate, frames)
-        envelope = goal + (envelope - goal) * keep
+        envelope = goal + (envelope - goal) * pow(1 - rate, frames)
         if abs(envelope - goal) < 0.0005 { envelope = goal }
+        let grown: Float = isActive ? 1 : 0
+        growth = grown + (growth - grown) * pow(1 - Self.growRate, frames)
+        if abs(growth - grown) < 0.001 { growth = grown }
         phase = (phase + driftSpeed * max(0, dt)).truncatingRemainder(dividingBy: 2 * .pi * 64)
     }
 
-    static func dotCenters(in bounds: CGRect, spacing: CGFloat) -> [CGPoint] {
-        let mid = CGPoint(x: bounds.midX, y: bounds.midY)
+    static func dotCenters(in bounds: CGRect, spacing: CGFloat, height: CGFloat? = nil) -> [CGPoint] {
+        let mid = CGPoint(x: bounds.midX, y: height.map { bounds.minY + $0 / 2 } ?? bounds.midY)
         return (0..<dotCount).map { CGPoint(x: mid.x + CGFloat($0 - 1) * spacing, y: mid.y) }
     }
 
-    func curves(in bounds: CGRect, spacing: CGFloat, amplitude: CGFloat,
+    func curves(in bounds: CGRect, spacing: CGFloat, amplitude: CGFloat, height: CGFloat? = nil,
                 samples: Int = 48) -> (CGPath, CGPath) {
-        let centers = Self.dotCenters(in: bounds, spacing: spacing)
+        let centers = Self.dotCenters(in: bounds, spacing: spacing, height: height)
         let a = CGMutablePath(), b = CGMutablePath()
         guard let first = centers.first, let last = centers.last, samples > 1 else { return (a, b) }
         let span = last.x - first.x
-        let height = amplitude * CGFloat(envelope)
+        let lift = amplitude * CGFloat(envelope)
         for index in 0...samples {
             let t = CGFloat(index) / CGFloat(samples)
             let u = Double(t) * Double(Self.dotCount - 1)
@@ -110,8 +143,8 @@ struct WaveDotsModel: Equatable {
             let weaveA = primary * cos(phase) * 0.85 + harmonic * sin(phase * 0.7) * 0.35
             let weaveB = -primary * cos(phase + 0.9) * 0.85 + harmonic * cos(phase * 0.6) * 0.35
             let x = first.x + t * span
-            let pa = CGPoint(x: x, y: first.y + height * CGFloat(weaveA))
-            let pb = CGPoint(x: x, y: first.y + height * CGFloat(weaveB))
+            let pa = CGPoint(x: x, y: first.y + lift * CGFloat(weaveA))
+            let pb = CGPoint(x: x, y: first.y + lift * CGFloat(weaveB))
             if index == 0 { a.move(to: pa); b.move(to: pb) } else { a.addLine(to: pa); b.addLine(to: pb) }
         }
         return (a, b)
@@ -119,11 +152,14 @@ struct WaveDotsModel: Equatable {
 }
 
 final class WaveDotsView: NSView {
-    var spacing: CGFloat = 11 { didSet { needsLayout = true } }
-    var dotRadius: CGFloat = 3 { didSet { needsLayout = true } }
-    var amplitude: CGFloat = 6 { didSet { render() } }
-    var lineWidth: CGFloat = 1.3 { didSet { lineA.lineWidth = lineWidth; lineB.lineWidth = lineWidth } }
+    var style = WaveDotsStyle.pillRest { didSet { render() } }
+    var activeStyle: WaveDotsStyle? { didSet { render() } }
     var levelProvider: (() -> Float)?
+    var onRender: ((WaveDotsStyle) -> Void)?
+
+    var currentStyle: WaveDotsStyle {
+        activeStyle.map { style.blended(to: $0, by: CGFloat(model.growth)) } ?? style
+    }
 
     private(set) var model = WaveDotsModel()
     private let lineA = CAShapeLayer()
@@ -139,7 +175,6 @@ final class WaveDotsView: NSView {
         layer?.masksToBounds = false
         for line in [lineA, lineB] {
             line.fillColor = nil
-            line.lineWidth = lineWidth
             line.lineCap = .round
             line.lineJoin = .round
             layer?.addSublayer(line)
@@ -223,7 +258,7 @@ final class WaveDotsView: NSView {
             return (Theme.accent.withAlphaComponent(0.55), Theme.accent, Theme.accent.withAlphaComponent(0.55))
         case .listening:
             return (Theme.accent, Theme.coral, Theme.accent)
-        case .drawing:
+        case .drawing, .marking:
             return (Theme.coral, Theme.coral, Theme.coral)
         case .thinking, .speaking:
             return (Theme.accent, Theme.accent, Theme.accent)
@@ -234,8 +269,10 @@ final class WaveDotsView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let colors = palette
-        let centers = WaveDotsModel.dotCenters(in: bounds, spacing: spacing)
-        let radius = dotRadius * (1 - 0.22 * CGFloat(model.envelope))
+        let look = currentStyle
+        let anchor: CGFloat? = activeStyle == nil ? nil : look.size.height
+        let centers = WaveDotsModel.dotCenters(in: bounds, spacing: look.spacing, height: anchor)
+        let radius = look.dotRadius * (1 + 0.1 * CGFloat(model.envelope))
         for (index, dot) in dots.enumerated() {
             let center = centers[index]
             dot.frame = CGRect(x: center.x - radius, y: center.y - radius,
@@ -243,14 +280,17 @@ final class WaveDotsView: NSView {
             dot.cornerRadius = radius
             dot.backgroundColor = (index == 1 ? colors.accentDot : colors.dot).cgColor
         }
-        let (a, b) = model.curves(in: bounds, spacing: spacing, amplitude: amplitude)
+        let (a, b) = model.curves(in: bounds, spacing: look.spacing, amplitude: look.amplitude, height: anchor)
         lineA.path = a
         lineB.path = b
-        lineA.strokeColor = colors.line.withAlphaComponent(0.95).cgColor
-        lineB.strokeColor = colors.line.withAlphaComponent(0.6).cgColor
-        let visible = model.envelope > 0.01
-        lineA.opacity = visible ? 1 : 0
-        lineB.opacity = visible ? 1 : 0
+        lineA.lineWidth = look.lineWidth
+        lineB.lineWidth = look.lineWidth * 0.85
+        lineA.strokeColor = colors.line.cgColor
+        lineB.strokeColor = colors.line.withAlphaComponent(0.7).cgColor
+        let opacity = Float(min(1, model.envelope * 5))
+        lineA.opacity = opacity
+        lineB.opacity = opacity
         CATransaction.commit()
+        onRender?(look)
     }
 }

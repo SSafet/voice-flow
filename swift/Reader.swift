@@ -558,9 +558,8 @@ final class ReaderView: NSView {
         divider.wantsLayer = true
         divider.layer?.backgroundColor = Theme.border.cgColor
         addSubview(divider)
-        dots.spacing = 10
-        dots.dotRadius = 2.6
-        dots.amplitude = 6
+        dots.style = WaveDotsStyle(size: CGSize(width: 48, height: 24), spacing: 12,
+                                   dotRadius: 2.8, amplitude: 7.5, lineWidth: 1.9)
         addSubview(dots)
         titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         titleLabel.textColor = Theme.text2

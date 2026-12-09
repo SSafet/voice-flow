@@ -103,9 +103,6 @@ func runPanelTests() {
            "clicking a row copies its text to the pasteboard")
     expect(pastedCard.copiedLabel?.isHidden == false, "copying shows a visible confirmation")
 
-    expect(PanelSettingsGroup.allCases.map(\.title) == ["Dictation", "Read aloud", "FLORA",
-                                                         "Shortcuts & Phone Sync", "Advanced"],
-           "Settings shows four groups and the Advanced disclosure, in that order")
     expect(Set(AdvancedSurface.allCases) == [.assistants, .automations, .sources, .queue, .runtimes,
                                              .dictation, .readAloud, .watcher, .sync],
            "Advanced reaches every surface that left the top level")

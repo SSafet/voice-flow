@@ -31,9 +31,26 @@ for frame in 0..<60 {
 let largestJump = zip(steps, steps.dropFirst()).map { abs($1 - $0) }.max() ?? 0
 check(largestJump < 0.3, "an alternating mic level moves the wave smoothly (largest frame jump \(largestJump))")
 
+var speaking = WaveDotsModel()
+speaking.setMode(.listening)
+settle(&speaking, level: 0.3, seconds: 1)
+check(speaking.envelope > 0.65, "an ordinary speaking voice (level 0.3) drives a lively wave (got \(speaking.envelope))")
+check(WaveDotsModel.voiceGain(0.3) > 0.3 && WaveDotsModel.voiceGain(0.3) < 1,
+      "the voice gain lifts quiet and ordinary speech without clipping it")
+var snappy = WaveDotsModel()
+snappy.setMode(.listening)
+settle(&snappy, level: 0, seconds: 1)
+let restingEnvelope = snappy.envelope
+for _ in 0..<3 { snappy.step(dt: 1.0 / 60.0, level: 1) }
+check(snappy.envelope - restingEnvelope > 0.4, "a syllable lifts the wave within three frames")
+let peak = snappy.envelope
+for _ in 0..<3 { snappy.step(dt: 1.0 / 60.0, level: 0) }
+check(snappy.envelope > restingEnvelope + 0.2 && snappy.envelope < peak, "the wave falls back smoothly between syllables")
+check(snappy.growth > 0.99, "dictating grows the pill to its active size")
+
 model.setMode(.thinking)
 settle(&model, level: 1, seconds: 2)
-check(abs(model.envelope - 0.42) < 0.01, "thinking ignores the mic and holds a steady drift")
+check(abs(model.envelope - 0.5) < 0.01, "thinking ignores the mic and holds a steady drift")
 let phaseBefore = model.phase
 settle(&model, level: 0, seconds: 0.5)
 check(model.phase != phaseBefore, "thinking keeps drifting")
@@ -42,10 +59,28 @@ model.setMode(.rest)
 check(model.animates, "returning to rest eases the wave out instead of cutting it")
 settle(&model, level: 1, seconds: 3)
 check(model.envelope < 0.01, "the wave fades out at rest")
+check(model.growth < 0.01, "the pill shrinks back to its resting size")
 check(!model.animates, "the animation stops once the wave has faded")
 
 model.setMode(.paused)
 check(!model.animates, "paused reading holds still")
+
+let rest = WaveDotsStyle.pillRest, active = WaveDotsStyle.pillActive
+check(rest.size == CGSize(width: 52, height: 18), "the resting pill stays 52x18")
+check(active.size.width >= 78 && active.size.height >= 28, "the active pill grows to at least 78x28 (got \(active.size))")
+check(active.lineWidth >= 2.2 && active.lineWidth <= 2.6, "the active wave lines are 2.2-2.6 pt thick")
+check(active.amplitude >= 9 && active.amplitude <= 11, "the active wave swings 9-11 pt")
+check(active.dotRadius >= 3.5, "the active dots stay bold")
+check(active.amplitude * 1.2 + active.lineWidth / 2 <= active.size.height / 2,
+      "the loudest wave stays inside the active pill")
+check(rest.blended(to: active, by: 0) == rest && rest.blended(to: active, by: 1) == active,
+      "the pill style eases between rest and active")
+
+var marking = WaveDotsModel()
+marking.setMode(.marking)
+settle(&marking, level: 1, seconds: 1)
+check(marking.envelope == 0 && marking.growth == 0 && !marking.animates,
+      "draw mode without a recording holds still dots, so it never looks like recording")
 
 let bounds = CGRect(x: 0, y: 0, width: 52, height: 18)
 let centers = WaveDotsModel.dotCenters(in: bounds, spacing: 11)
@@ -87,7 +122,7 @@ check(pill(.done) == .rest, "a delivered dictation returns to rest")
 check(pill(.recording) == .listening, "holding Dictate shows the listening wave")
 check(pill(.handsFree) == .listening, "hands-free dictation shows the listening wave")
 check(pill(.recording, annotating: true) == .drawing, "drawing while dictating shows the drawing wave")
-check(pill(.idle, annotating: true) == .drawing, "annotate mode on its own shows the drawing wave")
+check(pill(.idle, annotating: true) == .marking, "annotate mode on its own shows still coral dots")
 check(pill(.processing) == .thinking, "transcribing a dictation shows the thinking drift")
 for activity in [AgentActivity.thinking, .responding, .acting] {
     check(pill(.idle, agent: activity) == .thinking, "FLORA \(activity.rawValue) shows the thinking drift")
@@ -129,6 +164,52 @@ check(AudioRecorder.meterLevel(rms: 0.5) == 1, "a loud voice reads as full level
 let speech = [0.005, 0.01, 0.03, 0.1].map { AudioRecorder.meterLevel(rms: Float($0)) }
 check(zip(speech, speech.dropFirst()).allSatisfy { $0 < $1 } && speech.allSatisfy { $0 > 0 && $0 < 1 },
       "speech levels rise smoothly with loudness (\(speech))")
+
+let view = WaveDotsView(frame: NSRect(x: 0, y: 0, width: 84, height: 30))
+view.activeStyle = .pillActive
+func dotRadii() -> [CGFloat] { view.layer!.sublayers!.filter { !($0 is CAShapeLayer) }.map { $0.bounds.width / 2 } }
+let restRadii = dotRadii()
+view.mode = .listening
+view.advance(by: 1, level: 0.9)
+for _ in 0..<60 { view.advance(by: 1.0 / 60.0, level: 0.9) }
+let loudRadii = dotRadii()
+check(zip(restRadii, loudRadii).allSatisfy { $1 >= $0 && $1 >= active.dotRadius },
+      "the dots never shrink while talking (rest \(restRadii), loud \(loudRadii))")
+let strokes = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }
+check(strokes.map(\.lineWidth).max() == active.lineWidth, "the talking wave draws at the active line width")
+check(strokes.allSatisfy { $0.lineCap == .round }, "the wave lines have round caps")
+
+let indicator = FloatingIndicator()
+_ = indicator.qaBuildSurface()
+func pillSize() -> (Int, Int) { (indicator.qaState["width"] as? Int ?? 0, indicator.qaState["height"] as? Int ?? 0) }
+check(pillSize() == (52, 18), "the pill rests at 52x18 (got \(pillSize()))")
+indicator.setState(.recording)
+indicator.qaAdvanceWave(seconds: 1, level: 0.5)
+check(pillSize() == (84, 30), "dictating grows the pill to 84x30 (got \(pillSize()))")
+indicator.setRecording(.voiceAndFrames(3))
+check(pillSize() == (114, 30), "continuous capture widens the pill for its frame count (got \(pillSize()))")
+check(indicator.qaState["recording_badge"] as? String == "● 3", "the pill shows how many frames were recorded")
+indicator.setRecording(.voiceAndFrames(4))
+check(indicator.qaState["recording_badge"] as? String == "● 4", "the frame count updates live")
+indicator.setRecording(.off)
+indicator.setState(.idle)
+indicator.qaAdvanceWave(seconds: 2, level: 0)
+check(pillSize() == (52, 18), "the pill shrinks back to 52x18 at rest (got \(pillSize()))")
+check(indicator.qaState["recording_badge"] as? String == "", "the frame badge leaves with the recording")
+indicator.flashMessage("FLORA · working", seconds: 30)
+indicator.setAgentActivity(.thinking)
+indicator.collapseNow()
+check(pillSize().0 >= 84 && pillSize().1 >= 30,
+      "a flash folding into the active pill never clips it mid-collapse (got \(pillSize()))")
+RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+indicator.qaAdvanceWave(seconds: 1, level: 0)
+check(pillSize() == (84, 30), "the collapse settles on the active pill (got \(pillSize()))")
+indicator.setAgentActivity(.idle)
+indicator.qaAdvanceWave(seconds: 2, level: 0)
+indicator.setAnnotating(true)
+indicator.qaAdvanceWave(seconds: 1, level: 0)
+check(pillSize() == (52, 18) && indicator.qaState["wave_mode"] as? String == "marking",
+      "draw mode alone keeps the small still pill")
 
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("wave_dots: all checks passed")
