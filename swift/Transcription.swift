@@ -152,7 +152,7 @@ final class Transcription {
     func cancel() { live?.cancel() }
 
     func text(of pcm: Data) async throws -> String {
-        guard let live else { return request.finished(try await request.transcriber.transcribe(pcm: pcm, request)) }
+        guard let live else { return try await wholeRecording(pcm) }
         let started = Date()
         do {
             let text = try await live.finish()
@@ -160,7 +160,21 @@ final class Transcription {
             return request.finished(text)
         } catch let failure as TranscriptionFailure where failure.allowsRetry {
             vflog("transcription: live \(request.provider.service) failed (\(failure.message)), sending the whole recording")
-            return request.finished(try await request.transcriber.transcribe(pcm: pcm, request))
+            return try await wholeRecording(pcm)
+        }
+    }
+
+    private func wholeRecording(_ pcm: Data) async throws -> String {
+        let started = Date()
+        let name = "\(request.provider.service) \(request.provider == .soniox ? SonioxTranscriber.wholeRecordingModel : request.model.id)"
+        func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
+        do {
+            let text = request.finished(try await request.transcriber.transcribe(pcm: pcm, request))
+            vflog("transcription: \(name) answered in \(elapsed()) ms, \(text.count) characters for \(String(format: "%.1f", TranscriptionNetwork.seconds(pcm))) s of audio")
+            return text
+        } catch {
+            vflog("transcription: \(name) failed after \(elapsed()) ms: \((error as? TranscriptionFailure)?.message ?? error.localizedDescription)")
+            throw error
         }
     }
 }

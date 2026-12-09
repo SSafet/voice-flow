@@ -28,7 +28,7 @@ struct OpenRouterTranscriber: Transcriber {
             "input_audio": ["data": TranscriptionNetwork.wav(pcm: pcm).base64EncodedString(), "format": "wav"],
             "response_format": "json",
         ]
-        if !request.vocabulary.isEmpty { body["keyterms"] = request.vocabulary }
+        if request.model.takesSpecialWords, !request.vocabulary.isEmpty { body["keyterms"] = request.vocabulary }
         return try! JSONSerialization.data(withJSONObject: body)
     }
 }

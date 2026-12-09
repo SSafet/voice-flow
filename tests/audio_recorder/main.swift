@@ -32,6 +32,20 @@ do {
     expect(results["first"] == fixture, "a recording must survive a new one that starts while it is finishing")
     expect(results["second"] == fixture, "a recording started right after another must be kept")
     expect(results["cancelled"] == .noInput, "stopping a finished recorder must still report an outcome")
+
+    let zeros = pcm([Int16](repeating: 0, count: 16_000))
+    let silentFile = FileManager.default.temporaryDirectory.appendingPathComponent("vf-silent-\(UUID().uuidString).wav")
+    defer { try? FileManager.default.removeItem(at: silentFile) }
+    try! PendingAudioStore.wavData(pcm: zeros, sampleRate: AudioRecorder.sampleRate).write(to: silentFile)
+    setenv("VOICE_FLOW_QA_AUDIO_FIXTURE", silentFile.path, 1)
+    let silent = AudioRecorder()
+    silent.start()
+    setenv("VOICE_FLOW_QA_AUDIO_FIXTURE", "1", 1)
+    silent.stop { results["silent"] = $0 }
+    wait("a silent recording must report an outcome") { results["silent"] != nil }
+    expect(results["silent"] == .silent(zeros), "a silent recording hands back its audio, so it can be kept")
+    expect(AudioRecorder.peak(zeros) == 0 && AudioRecorder.peak(pcm([3, -700, 12])) == 700,
+           "the peak is the loudest sample")
 }
 
 do {
@@ -63,11 +77,17 @@ do {
         PendingAudioStore.save(pcm: audio, runId: id, root: root)
         PendingAudioStore.mark(.failed("offline"), runId: id, root: root)
     }
-    for _ in 0..<(PendingAudioStore.emptyLimit + 5) {
-        let id = UUID()
+    let oldEmpties = (0..<(PendingAudioStore.emptyLimit + 5)).map { _ in UUID() }
+    for (index, id) in oldEmpties.enumerated() {
         PendingAudioStore.save(pcm: audio, runId: id, root: root)
+        let wav = PendingAudioStore.directory(root: root).appendingPathComponent("\(id.uuidString).wav")
+        try! FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(Double(index - 1_000) * 60)], ofItemAtPath: wav.path)
         PendingAudioStore.mark(.empty, runId: id, root: root)
     }
+    let newestEmpty = UUID()
+    PendingAudioStore.save(pcm: audio, runId: newestEmpty, root: root)
+    PendingAudioStore.mark(.empty, runId: newestEmpty, root: root)
     let interrupted = UUID()
     PendingAudioStore.save(pcm: audio, runId: interrupted, root: root)
     PendingAudioStore.attach(screenshot: Data("png".utf8), runId: interrupted, root: root)
@@ -76,8 +96,9 @@ do {
     let kept = PendingAudioStore.recordings(root: root)
     expect(Set(kept.filter { $0.status == .failed("offline") }.map(\.id)) == Set(failed),
            "a recording that was not delivered must never be deleted automatically")
-    expect(kept.filter { $0.status == .empty }.count == PendingAudioStore.emptyLimit,
-           "recordings without speech are capped")
+    let empties = Set(kept.filter { $0.status == .empty }.map(\.id))
+    expect(empties == Set(oldEmpties.suffix(PendingAudioStore.emptyLimit - 1) + [newestEmpty]),
+           "recordings without speech are capped by dropping the oldest, never the newest")
     let waiting = kept.filter { $0.status == .waiting }
     expect(waiting.map(\.id) == [interrupted] && waiting[0].screenshot != nil && waiting[0].seconds == 1,
            "a recording interrupted by a quit is found again with its screenshot")

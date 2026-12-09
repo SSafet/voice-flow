@@ -494,9 +494,11 @@ private struct DictationSettingsView: View {
                             Text("\(model.label) · \(model.priceLabel) · \(model.timingLabel)").tag(model.id)
                         }
                     } label: {
-                        SettingRowLabel(title: "Model", subtitle: store.dictationModel.streams
+                        SettingRowLabel(title: "Model", subtitle: (store.dictationModel.streams
                                         ? "Your words are ready the moment you let go"
                                         : "Your words arrive a second or two after you let go")
+                                        + (store.dictationModel.takesSpecialWords
+                                           ? "" : ". Special words are not used with this model"))
                     }
                     .pickerStyle(.menu)
                 }
