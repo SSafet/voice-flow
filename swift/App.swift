@@ -298,6 +298,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
         setupCore()
         setupAgent()
+        chatPanel.refreshAgents()
         setupHotkeys()
 
         requestInitialPermissionsIfNeeded()
@@ -1592,10 +1593,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // listener, a blocked ask, on-screen overlays, or being the voice
         // target) — otherwise it lingers as an empty no-message entry the
         // user can't do anything with (ticket #14).
-        let overlayOwners = overlayManager.sessionsWithOverlays()
+        let overlayOwners = overlayManager?.sessionsWithOverlays() ?? []
         // Done pushes are panel history, not pill business — a stack of
         // nothing but done pushes offers the picker nothing (ticket #17).
-        let live = mcpServer.sessions.ordered().filter { session in
+        let live = (mcpServer?.sessions.ordered() ?? []).filter { session in
             guard session.engaged else { return false }
             // A LIVE session with any thread history stays reachable even
             // fully consumed (Safet QA: he couldn't answer a heard message
