@@ -20,6 +20,7 @@ enum AgentToolError: LocalizedError, Equatable {
 
 struct AgentToolOutput {
     let data: [String: Any]
+    var imagePath: String? = nil
 
     func json(maxBytes: Int = 24_000) -> String {
         var value = data
@@ -40,6 +41,174 @@ struct AgentToolOutput {
         }
         return String(data: encoded, encoding: .utf8)!
     }
+}
+
+struct AgentToolParameter {
+    enum Kind {
+        case text(maxLength: Int?)
+        case integer(minimum: Int, maximum: Int)
+        case number(minimum: Double, maximum: Double)
+        case choice([String])
+        case coordinate
+        case texts(maxItems: Int, maxLength: Int)
+        case object
+    }
+
+    let name: String
+    let kind: Kind
+    var required = false
+    var description: String? = nil
+
+    var jsonSchema: [String: Any] {
+        var schema: [String: Any]
+        switch kind {
+        case .text(let maxLength):
+            schema = ["type": "string"]
+            if let maxLength { schema["maxLength"] = maxLength }
+        case .integer(let minimum, let maximum):
+            schema = ["type": "integer", "minimum": minimum, "maximum": maximum]
+        case .number(let minimum, let maximum):
+            schema = ["type": "number", "minimum": minimum, "maximum": maximum]
+        case .choice(let values):
+            schema = ["type": "string", "enum": values]
+        case .coordinate:
+            schema = ["type": "array", "items": ["type": "number"], "minItems": 2, "maxItems": 2]
+        case .texts(let maxItems, let maxLength):
+            schema = ["type": "array", "items": ["type": "string", "maxLength": maxLength],
+                      "maxItems": maxItems]
+        case .object:
+            schema = ["type": "object", "additionalProperties": true]
+        }
+        if let description { schema["description"] = description }
+        return schema
+    }
+
+    var zodSource: String {
+        var source: String
+        switch kind {
+        case .text(let maxLength):
+            source = "tool.schema.string()" + (maxLength.map { ".max(\($0))" } ?? "")
+        case .integer(let minimum, let maximum):
+            source = "tool.schema.number().int().min(\(minimum)).max(\(maximum))"
+        case .number(let minimum, let maximum):
+            source = "tool.schema.number().min(\(Self.literal(minimum))).max(\(Self.literal(maximum)))"
+        case .choice(let values):
+            source = "tool.schema.enum([\(values.map { "'\($0)'" }.joined(separator: ","))])"
+        case .coordinate:
+            source = "tool.schema.array(tool.schema.number()).length(2)"
+        case .texts(let maxItems, let maxLength):
+            source = "tool.schema.array(tool.schema.string().max(\(maxLength))).max(\(maxItems))"
+        case .object:
+            source = "tool.schema.record(tool.schema.string(), tool.schema.any())"
+        }
+        if let description { source += ".describe(\(Self.js(description)))" }
+        if !required { source += ".optional()" }
+        return "\(name): \(source)"
+    }
+
+    private static func literal(_ value: Double) -> String {
+        value.rounded() == value ? String(Int(value)) : String(value)
+    }
+
+    private static func js(_ value: String) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
+        return String(data: data, encoding: .utf8)!
+    }
+}
+
+struct AgentToolSpec {
+    let name: String
+    let description: String
+    let parameters: [AgentToolParameter]
+
+    var mcpDefinition: [String: Any] {
+        [
+            "name": name,
+            "description": description,
+            "inputSchema": [
+                "type": "object",
+                "properties": Dictionary(uniqueKeysWithValues: parameters.map { ($0.name, $0.jsonSchema) }),
+                "required": parameters.filter(\.required).map(\.name),
+                "additionalProperties": false,
+            ] as [String: Any],
+        ]
+    }
+}
+
+enum AgentToolCatalog {
+    static let tools: [AgentToolSpec] = [
+        AgentToolSpec(
+            name: "voiceflow_computer",
+            description: "Look at or control the user's Mac. screenshot saves the current screen and returns its path, pixel size, display_id, and cursor position; the image itself is attached where the runtime shows tool images, otherwise read the path to see it. Its pixel coordinates are the ones voiceflow_overlay and the pointer actions use.",
+            parameters: [
+                AgentToolParameter(name: "action", kind: .choice([
+                    "screenshot", "cursor_position", "left_click", "right_click", "double_click",
+                    "mouse_move", "drag", "type", "key", "scroll", "wait",
+                ]), required: true),
+                AgentToolParameter(name: "coordinate", kind: .coordinate),
+                AgentToolParameter(name: "start_coordinate", kind: .coordinate),
+                AgentToolParameter(name: "text", kind: .text(maxLength: nil)),
+                AgentToolParameter(name: "direction", kind: .choice(["up", "down", "left", "right"])),
+                AgentToolParameter(name: "amount", kind: .integer(minimum: 1, maximum: 30)),
+                AgentToolParameter(name: "duration", kind: .number(minimum: 0, maximum: 30)),
+            ]),
+        AgentToolSpec(
+            name: "voiceflow_context",
+            description: "Read bounded Voice Flow captures or recent dictations. Results are paginated and newest-first unless stated otherwise.",
+            parameters: [
+                AgentToolParameter(name: "operation", kind: .choice([
+                    "latest_capture", "list_captures", "recent_dictations",
+                ]), required: true),
+                AgentToolParameter(name: "limit", kind: .integer(minimum: 1, maximum: 40)),
+                AgentToolParameter(name: "cursor", kind: .text(maxLength: nil)),
+            ]),
+        AgentToolSpec(
+            name: "voiceflow_overlay",
+            description: """
+            Draw on the user's live screen, show a guide or panel, or remove what you drew. Coordinates are pixels in the voiceflow_computer screenshot image; take one first unless the user gave coordinates, and pass its display_id. Colors: red, amber, blue, green, white.
+            annotate payload: {"items":[{"type":"circle","center":[x,y],"radius":r,"color":"red"},{"type":"arrow","from":[x,y],"to":[x,y]},{"type":"label","position":[x,y],"text":"...","size":22},{"type":"rect","rect":[x,y,w,h]},{"type":"line","from":[x,y],"to":[x,y]}],"display_id":n}.
+            show_guide payload: {"title":"...","note":"...","steps":[{"text":"...","detail":"..."}],"active_step":1,"position":"center-right"}. update_guide: same id, payload holds only the changed fields such as active_step.
+            show_panel payload: {"title":"...","blocks":[{"kind":"heading|text|code","text":"..."},{"kind":"bullets","items":["..."]}],"position":"top-right","width":380}.
+            position is top-left, top-center, top-right, center-left, center, center-right, bottom-left, bottom-right, or [x,y]. Each id holds one element; showing it again replaces it. remove takes the id; list shows yours.
+            """,
+            parameters: [
+                AgentToolParameter(name: "operation", kind: .choice([
+                    "show_guide", "update_guide", "show_panel", "annotate", "remove", "list",
+                ]), required: true),
+                AgentToolParameter(name: "id", kind: .text(maxLength: 80)),
+                AgentToolParameter(name: "payload", kind: .object),
+            ]),
+        AgentToolSpec(
+            name: "voiceflow_user",
+            description: "Report to the user or collect a response within this Voice Flow Assistant run.",
+            parameters: [
+                AgentToolParameter(name: "operation", kind: .choice(["report", "ask", "check", "wait"]),
+                                   required: true),
+                AgentToolParameter(name: "summary", kind: .text(maxLength: 500)),
+                AgentToolParameter(name: "details", kind: .text(maxLength: 8_000)),
+                AgentToolParameter(name: "question", kind: .text(maxLength: 2_000)),
+                AgentToolParameter(name: "timeout_seconds", kind: .integer(minimum: 5, maximum: 14_400)),
+            ]),
+        AgentToolSpec(
+            name: "voiceflow_memory",
+            description: "Read or atomically update the current assistant's bounded core memory or ledger. Update requires the exact revision returned by read; secrets are rejected.",
+            parameters: [
+                AgentToolParameter(name: "operation", kind: .choice(["read", "update"]), required: true),
+                AgentToolParameter(name: "kind", kind: .choice(["core", "ledger"]), required: true),
+                AgentToolParameter(name: "content", kind: .text(maxLength: nil)),
+                AgentToolParameter(name: "expected_revision", kind: .text(maxLength: nil)),
+            ]),
+        AgentToolSpec(
+            name: "voiceflow_queue",
+            description: "Read or update the user's small on-screen next-task queue. Only add items the user explicitly asked to queue; never populate it on your own. done and remove need an id from list.",
+            parameters: [
+                AgentToolParameter(name: "operation", kind: .choice(["list", "add", "done", "remove"]),
+                                   required: true),
+                AgentToolParameter(name: "texts", kind: .texts(maxItems: 10, maxLength: 200)),
+                AgentToolParameter(name: "text", kind: .text(maxLength: 200)),
+                AgentToolParameter(name: "id", kind: .text(maxLength: nil)),
+            ]),
+    ]
 }
 
 struct AgentToolEnvironment {
@@ -111,10 +280,7 @@ final class AgentToolSessionRegistry {
 }
 
 enum AgentToolDispatcher {
-    static let names = [
-        "voiceflow_computer", "voiceflow_context", "voiceflow_overlay",
-        "voiceflow_user", "voiceflow_memory", "voiceflow_queue",
-    ]
+    static var names: [String] { AgentToolCatalog.tools.map(\.name) }
 
     static func execute(tool: String, arguments: [String: Any],
                         session: AgentToolSession) async throws -> AgentToolOutput {
@@ -314,22 +480,9 @@ struct AgentToolProjection {
     }
 
     private func sources() -> [(String, String)] {
-        let schemas: [(String, String, String)] = [
-            ("voiceflow_computer", "Look at or control the user's Mac through Voice Flow. A screenshot returns a bounded absolute image path; call read on that path to see pixels.",
-             "action: tool.schema.enum(['screenshot','cursor_position','left_click','right_click','double_click','mouse_move','drag','type','key','scroll','wait']), coordinate: tool.schema.array(tool.schema.number()).length(2).optional(), start_coordinate: tool.schema.array(tool.schema.number()).length(2).optional(), text: tool.schema.string().optional(), direction: tool.schema.enum(['up','down','left','right']).optional(), amount: tool.schema.number().int().min(1).max(30).optional(), duration: tool.schema.number().min(0).max(30).optional()"),
-            ("voiceflow_context", "Read bounded Voice Flow captures or recent dictations. Results are paginated and newest-first unless stated otherwise.",
-             "operation: tool.schema.enum(['latest_capture','list_captures','recent_dictations']), limit: tool.schema.number().int().min(1).max(40).optional(), cursor: tool.schema.string().optional()"),
-            ("voiceflow_overlay", "Create, update, remove, or list session-scoped Voice Flow overlays.",
-             "operation: tool.schema.enum(['show_guide','update_guide','show_panel','annotate','remove','list']), id: tool.schema.string().max(80).optional(), payload: tool.schema.record(tool.schema.string(), tool.schema.any()).optional()"),
-            ("voiceflow_user", "Report to the user or collect a response within this Voice Flow Assistant run.",
-             "operation: tool.schema.enum(['report','ask','check','wait']), summary: tool.schema.string().max(500).optional(), details: tool.schema.string().max(8000).optional(), question: tool.schema.string().max(2000).optional(), timeout_seconds: tool.schema.number().int().min(5).max(14400).optional()"),
-            ("voiceflow_memory", "Read or atomically update the current assistant's bounded core memory or ledger. Update requires the exact revision returned by read; secrets are rejected.",
-             "operation: tool.schema.enum(['read','update']), kind: tool.schema.enum(['core','ledger']), content: tool.schema.string().optional(), expected_revision: tool.schema.string().optional()"),
-            ("voiceflow_queue", "Read or update the user's small on-screen next-task queue. Only add items the user explicitly asked to queue — never populate it on your own. done/remove need an id from list.",
-             "operation: tool.schema.enum(['list','add','done','remove']), texts: tool.schema.array(tool.schema.string().max(200)).max(10).optional(), text: tool.schema.string().max(200).optional(), id: tool.schema.string().optional()"),
-        ]
-        return schemas.map { name, description, arguments in
-            (name, source(name: name, description: description, arguments: arguments))
+        AgentToolCatalog.tools.map { spec in
+            (spec.name, source(name: spec.name, description: spec.description,
+                               arguments: spec.parameters.map(\.zodSource).joined(separator: ", ")))
         }
     }
 
