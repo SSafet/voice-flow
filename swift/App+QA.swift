@@ -244,10 +244,11 @@ extension AppDelegate {
             }
             return response
         case ("POST", "/__qa/hotkey/post"):
+            let flags = (payload["flags"] as? NSNumber).map { CGEventFlags(rawValue: $0.uint64Value) }
             guard let rawKeyCode = (payload["key_code"] as? NSNumber)?.intValue,
                   (0...127).contains(rawKeyCode),
                   let action = payload["action"] as? String,
-                  HotkeyManager.qaPost(keyCode: CGKeyCode(rawKeyCode), action: action) else {
+                  HotkeyManager.qaPost(keyCode: CGKeyCode(rawKeyCode), action: action, flags: flags) else {
                 return .error(400, "key_code 0...127 and action press|release|tap|double_tap are required.")
             }
             return .accepted(["key_code": rawKeyCode, "action": action])
@@ -573,6 +574,19 @@ extension AppDelegate {
             }
             guard !captureID.isEmpty else { return .error(500, "capture did not finalize.") }
             return .accepted(["capture_id": captureID])
+        case ("POST", "/__qa/capture/hold"):
+            guard let action = payload["action"] as? String, ["press", "release"].contains(action) else {
+                return .error(400, "action press|release is required.")
+            }
+            DispatchQueue.main.sync {
+                if action == "press" {
+                    self.hotkeyManager.onArm?()
+                    self.hotkeyManager.onPress?()
+                } else {
+                    self.hotkeyManager.onRelease?()
+                }
+            }
+            return .accepted(["action": action])
         case ("POST", "/__qa/capture/deliver"):
             guard let rawCapability = payload["capability"] as? String,
                   let capability = CaptureCapability(rawValue: rawCapability),
@@ -800,6 +814,10 @@ extension AppDelegate {
                 case "barge_in": self.stopSpeechPlayback()
                 case "escape": self.handleVoiceFlowEscape()
                 case "annotate_begin": self.annotationOverlay.beginEditing()
+                case "annotate_drag":
+                    let points = payload["points"] as? [Double] ?? [300, 300, 700, 500]
+                    self.annotationOverlay.qaDrag(from: NSPoint(x: points[0], y: points[1]),
+                                                  to: NSPoint(x: points[2], y: points[3]), tool: .rect)
                 case "user_select":
                     guard let sessionID = payload["session_id"] as? String,
                           self.pickerSessions().contains(where: { $0.id == sessionID }) else {
@@ -996,14 +1014,14 @@ extension AppDelegate {
             }
             state["capture"] = [
                 "state": self.state.rawValue,
-                "recording": self.recorder.isRecording,
+                "recording": self.recorder != nil,
                 "session_active": self.sessionActive,
                 "capability": self.activeRunId.flatMap {
                     self.captureRuns[$0]?.capability.rawValue
                 } ?? "",
             ] as [String: Any]
             state["clipboard_text"] = String(
-                (NSPasteboard.general.string(forType: .string) ?? "").prefix(16_000))
+                (Desktop.pasteboard.string(forType: .string) ?? "").prefix(16_000))
             state["overlays"] = [
                 "active_session": self.overlayManager.qaActiveSession,
                 "rendered_ids": self.overlayManager.qaRenderedIDs,

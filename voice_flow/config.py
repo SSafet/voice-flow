@@ -8,7 +8,6 @@ from pathlib import Path
 
 # ── Models (not user-configurable) ────────────────────────
 STT_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
-OPENAI_STT_MODEL = "gpt-4o-mini-transcribe"
 LLM_MODEL = "mlx-community/Qwen3-4B-4bit"
 SAMPLE_RATE = 16000
 

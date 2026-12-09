@@ -31,6 +31,7 @@
         "daily_focus",
         "data_sources",
         "data_sources_ui",
+        "desktop_isolation",
         "display_context",
         "evidence",
         "fake_openai_server",
@@ -49,6 +50,7 @@
         "sandbox_containment",
         "source_review",
         "source_review_transport",
+        "speech_playback",
         "speech_sanitizer",
         "speech_speed",
         "system_agents",
@@ -959,6 +961,13 @@
       ]
     },
     {
+      "id": "tests/desktop_isolation/main.swift",
+      "runner": "unit",
+      "suites": [
+        "desktop_isolation"
+      ]
+    },
+    {
       "id": "tests/capture_clipboard/main.swift",
       "runner": "unit",
       "suites": [
@@ -1040,6 +1049,13 @@
       "runner": "unit",
       "suites": [
         "sandbox_containment"
+      ]
+    },
+    {
+      "id": "tests/speech_playback/main.swift",
+      "runner": "unit",
+      "suites": [
+        "speech_playback"
       ]
     },
     {

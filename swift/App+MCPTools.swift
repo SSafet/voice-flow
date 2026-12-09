@@ -707,7 +707,6 @@ extension AppDelegate {
             "position": status.currentTime,
             "duration": status.duration,
             "has_audio": status.hasAudio,
-            "is_cached": status.isCached,
             "text": request.text,
             "voice": request.voice,
             "speed": request.speed,

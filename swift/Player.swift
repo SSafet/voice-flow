@@ -147,6 +147,72 @@ final class PlayerContext {
     }
 }
 
+enum TransportPlayback {
+    case idle, starting, playing, paused
+}
+
+struct TransportGesture {
+    enum Action: Equatable {
+        case read, pause, resume, stop
+        case skip(Int)
+    }
+
+    private enum Opening {
+        case control, spent
+    }
+
+    private var opening: Opening?
+    private var presses = 0
+    private var resumesOnRelease = false
+    private var held = false
+
+    mutating func pressed(_ playback: TransportPlayback) -> Action? {
+        held = false
+        resumesOnRelease = false
+        if opening != nil {
+            presses += 1
+            return opening == .control && playback == .playing ? .pause : nil
+        }
+        presses = 1
+        switch playback {
+        case .idle:
+            return nil
+        case .starting:
+            opening = .spent
+            return .stop
+        case .playing:
+            opening = .control
+            return .pause
+        case .paused:
+            opening = .control
+            resumesOnRelease = true
+            return nil
+        }
+    }
+
+    mutating func released() -> Action? {
+        guard !held else { return nil }
+        if opening == nil {
+            opening = .spent
+            return .read
+        }
+        return resumesOnRelease ? .resume : nil
+    }
+
+    mutating func heldDown(_ playback: TransportPlayback) -> Action? {
+        guard playback != .idle else { return nil }
+        self = TransportGesture()
+        held = true
+        return .stop
+    }
+
+    mutating func settled() -> Action? {
+        defer { self = TransportGesture() }
+        guard opening == .control, presses > 1 else { return nil }
+        return .skip(presses == 2 ? 1 : -1)
+    }
+}
+
 /// Generation runs well ahead of playback (each sentence streams in faster
 /// than it plays), so anything the user SEES must follow the playhead, not
 /// the fetcher (VF-48 QA: "text and audio are out of sync"). Boundaries are

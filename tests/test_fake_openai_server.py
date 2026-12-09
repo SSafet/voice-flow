@@ -1,6 +1,7 @@
 """Contract checks for streaming and ordinary-completion QA fixtures."""
 import http.client
 import json
+import socket
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
@@ -37,6 +38,40 @@ class FakeCompletionContract(unittest.TestCase):
             return response.getheader("Content-Type"), response.read()
         finally:
             connection.close()
+
+    def open_speech(self, key):
+        connection = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=3)
+        connection.sendall((
+            "GET /v1/realtime?model=gpt-realtime-2.1-mini HTTP/1.1\r\nHost: localhost\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+            f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer {key}\r\n\r\n").encode())
+        return connection, connection.makefile("rb")
+
+    def test_realtime_speech_streams_five_seconds(self):
+        connection, stream = self.open_speech("qa-openai-secret")
+        with connection, stream:
+            self.assertIn(b"101", stream.readline())
+            headers = b"".join(iter(stream.readline, b"\r\n"))
+            self.assertIn(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", headers)
+
+            def event():
+                length = stream.read(2)[1]
+                if length > 125:
+                    length = int.from_bytes(stream.read(2 if length == 126 else 8), "big")
+                return json.loads(stream.read(length))
+
+            self.assertEqual(event()["type"], "session.created")
+            body = json.dumps({"type": "response.create", "response": {"metadata": {"line": "a"}}}).encode()
+            connection.sendall(bytes([129, 128 | len(body)]) + bytes(4) + body)
+            events = [event() for _ in range(7)]
+            self.assertEqual(events[0]["response"]["metadata"], {"line": "a"})
+            self.assertEqual(sum(len(item.get("delta", "")) for item in events), 5 * 64_000)
+            self.assertEqual(events[-1]["response"]["status"], "completed")
+
+    def test_realtime_speech_rejects_a_wrong_key(self):
+        connection, stream = self.open_speech("wrong")
+        with connection, stream:
+            self.assertIn(b"401", stream.readline())
 
     def test_streaming_contract_unchanged(self):
         content_type, body = self.complete(True)

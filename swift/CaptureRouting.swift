@@ -41,6 +41,7 @@ enum CaptureRunPhase: Equatable {
     case recording
     case awaitingTranscription
     case ready
+    case delivering
     case delivered
     case failed
 }
@@ -55,6 +56,30 @@ enum SnapshotState {
         switch self {
         case .pending: return false
         case .notNeeded, .captured, .unavailable: return true
+        }
+    }
+}
+
+enum CaptureTrigger {
+    case hold
+    case toggle
+}
+
+enum CaptureHoldPolicy {
+    static let longestTap: TimeInterval = 0.3
+    static let longestChord: TimeInterval = 0.6
+
+    static func isDictation(heldFor seconds: TimeInterval, pressedWithChord: Bool) -> Bool {
+        seconds >= (pressedWithChord ? longestChord : longestTap)
+    }
+}
+
+enum CaptureDeliveryOrder {
+    static func mustWait(_ run: CaptureRun, runs: [UUID: CaptureRun], drawing: Bool) -> Bool {
+        guard case .paste = run.route else { return false }
+        return drawing || runs.values.contains { other in
+            guard case .paste = other.route, other.startedAt < run.startedAt else { return false }
+            return [.recording, .awaitingTranscription, .ready].contains(other.phase)
         }
     }
 }
@@ -89,6 +114,11 @@ struct CaptureRun {
     /// transcript appends to. Frozen at capture start so later UI changes
     /// cannot reroute the result to a different entry.
     let appendEntryId: String?
+    let trigger: CaptureTrigger
+    var pressedWithChord = false
+    var releasedAt: Date?
+    var transcriptionFailed = false
+    var drawing: AnnotationDrawing?
     var phase: CaptureRunPhase = .recording
     var transcript: String?
     var snapshot: SnapshotState
@@ -97,7 +127,7 @@ struct CaptureRun {
 
     init(id: UUID, capability: CaptureCapability, route: CaptureRoute,
          startedAt: Date, display: DisplayContext? = nil, snapshot: SnapshotState,
-         appendEntryId: String? = nil) {
+         appendEntryId: String? = nil, trigger: CaptureTrigger = .toggle) {
         self.id = id
         self.capability = capability
         self.route = route
@@ -105,14 +135,13 @@ struct CaptureRun {
         self.display = display
         self.snapshot = snapshot
         self.appendEntryId = appendEntryId
+        self.trigger = trigger
     }
 
     var isReadyToDeliver: Bool {
         guard transcript != nil else { return false }
         switch capability {
-        case .dictate:
-            return true
-        case .snapshot:
+        case .dictate, .snapshot:
             return snapshot.isTerminal
         case .continuous:
             return continuousSummary != nil

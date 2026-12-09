@@ -556,6 +556,9 @@ private final class WeakHotkeyManagerRef {
 }
 
 class HotkeyManager {
+    var onArm: (() -> Void)?
+    var onDisarm: (() -> Void)?
+    var joinsHeldPrefix = false
     var onPress: (() -> Void)?
     var onRelease: (() -> Void)?
     /// Roll back a modifier-only prefix when a longer configured chord wins.
@@ -584,7 +587,7 @@ class HotkeyManager {
     private var pressedModifierKeyCodes: Set<CGKeyCode> = []
     private var doubleTapWaitingForSecond = false
     private var doubleTapTimer: Timer?
-    private var doubleTapExactDown = false
+    private var doubleTapPressedAt: TimeInterval?
     private var doubleTapSessionActive = false
     private var doubleTapContaminated = false
     private var eventTap: CFMachPort?
@@ -600,7 +603,6 @@ class HotkeyManager {
     private static var registry: [WeakHotkeyManagerRef] = []
     private static let ownPID = Int64(ProcessInfo.processInfo.processIdentifier)
 #if VOICE_FLOW_QA
-    private static let qaSyntheticEventTag: Int64 = 0x56465141
     /// Desktop E2E runs beside the user's real session. In this mode only the
     /// explicitly tagged fixture events may reach Voice Flow's hotkey state;
     /// physical Shift/Control/Fn input must remain completely inert.
@@ -652,9 +654,7 @@ class HotkeyManager {
             self.pendingRelease = false
             self.pendingTimer?.invalidate()
             self.pendingTimer = nil
-            self.pendingActivation = false
-            self.pendingActivationTimer?.invalidate()
-            self.pendingActivationTimer = nil
+            self.cancelPendingActivation()
             self.pressedModifierKeyCodes.removeAll()
             self.resetDoubleTapState()
         }
@@ -662,6 +662,9 @@ class HotkeyManager {
     }
 
     func start() {
+#if VOICE_FLOW_QA
+        if Self.qaSyntheticInputOnly { return }
+#endif
         let eventMask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
@@ -682,18 +685,7 @@ class HotkeyManager {
                 }
                 // Never touch events we synthesized ourselves — the paste
                 // Cmd+V and read-aloud Cmd+C must sail through untouched.
-                let isOwnEvent = event.getIntegerValueField(.eventSourceUnixProcessID)
-                    == HotkeyManager.ownPID
-#if VOICE_FLOW_QA
-                let isQASynthetic = event.getIntegerValueField(.eventSourceUserData)
-                    == HotkeyManager.qaSyntheticEventTag
-                if HotkeyManager.qaSyntheticInputOnly && !isQASynthetic {
-                    return Unmanaged.passUnretained(event)
-                }
-#else
-                let isQASynthetic = false
-#endif
-                if isOwnEvent && !isQASynthetic {
+                if event.getIntegerValueField(.eventSourceUnixProcessID) == HotkeyManager.ownPID {
                     return Unmanaged.passUnretained(event)
                 }
                 if mgr.handleEvent(event) {
@@ -718,7 +710,7 @@ class HotkeyManager {
     /// Post a tagged HID event through the actual global event taps. The tag
     /// is accepted only by QA builds; production keeps ignoring every event
     /// synthesized by Voice Flow itself.
-    static func qaPost(keyCode: CGKeyCode, action: String) -> Bool {
+    static func qaPost(keyCode: CGKeyCode, action: String, flags: CGEventFlags? = nil) -> Bool {
         guard ["press", "release", "tap", "double_tap"].contains(action) else {
             return false
         }
@@ -732,14 +724,14 @@ class HotkeyManager {
                 event.type = .flagsChanged
                 event.flags = down ? modifier : []
             }
-            event.setIntegerValueField(.eventSourceUserData, value: qaSyntheticEventTag)
-            if modifier != nil {
-                event.post(tap: .cghidEventTap)
+            if let flags { event.flags = flags }
+            if modifier != nil || flags != nil {
+                CFRunLoopPerformBlock(tapRunLoop, CFRunLoopMode.defaultMode.rawValue) {
+                    activeManagers.forEach { _ = $0.handleEvent(event) }
+                }
+                CFRunLoopWakeUp(tapRunLoop)
             } else {
-                // Secure Input suppresses synthetic keyDown/keyUp at the HID
-                // tap in headless QA. Deliver those events to the signed app
-                // itself so its real key window/responder handles Escape.
-                event.postToPid(pid_t(ProcessInfo.processInfo.processIdentifier))
+                Desktop.post(event, to: getpid())
             }
         }
         func tap() {
@@ -770,7 +762,7 @@ class HotkeyManager {
     /// Returns true when the event belongs to this hotkey and must not
     /// reach other apps. Modifier-only triggers ride on flagsChanged, which
     /// is never consumed.
-    private func handleEvent(_ event: CGEvent) -> Bool {
+    func handleEvent(_ event: CGEvent) -> Bool {
         if Self.isCapturingHotkey { return false }
         if allowsHandsFreeDoublePress {
             return handleDoublePressEvent(event)
@@ -797,7 +789,10 @@ class HotkeyManager {
             }
             return false
         } else if type == .keyDown || type == .keyUp {
-            guard HotkeySpec.modifierFlag(for: keyCode) == nil else { return false }
+            guard HotkeySpec.modifierFlag(for: keyCode) == nil else {
+                if type == .keyDown { yieldToShortcut(kc) }
+                return false
+            }
             guard kc == keyCode else { return false }
             let held = normalizeModifiers(event.flags)
             let required = normalizeModifiers(requiredModifiers)
@@ -910,6 +905,7 @@ class HotkeyManager {
 
     private func armOrHandleModifierPress() {
         supersedeModifierPrefixes()
+        if !pressed, !pendingActivation { pressTime = ProcessInfo.processInfo.systemUptime }
         guard shouldDelayModifierActivation() else {
             cancelPendingActivation()
             handlePress()
@@ -917,6 +913,7 @@ class HotkeyManager {
         }
         guard !pressed, !pendingActivation else { return }
         pendingActivation = true
+        DispatchQueue.main.async { self.onArm?() }
         pendingActivationTimer = Timer.scheduledTimer(withTimeInterval: Self.chordResolutionDelay, repeats: false) { [weak self] _ in
             guard let self, self.pendingActivation else { return }
             self.pendingActivation = false
@@ -926,6 +923,7 @@ class HotkeyManager {
     }
 
     private func cancelPendingActivation() {
+        if pendingActivation { DispatchQueue.main.async { self.onDisarm?() } }
         pendingActivation = false
         pendingActivationTimer?.invalidate()
         pendingActivationTimer = nil
@@ -979,11 +977,20 @@ class HotkeyManager {
     /// Runs on the shared hotkey thread before this manager enqueues onPress.
     /// That guarantees main-queue order: cancel prefix, then start descendant.
     private func supersedeModifierPrefixes() {
+        guard !joinsHeldPrefix else { return }
         let candidate = precedenceSpec
         for other in Self.activeManagers where other !== self {
             guard HotkeyPrecedence.descendant(candidate, supersedes: other.precedenceSpec) else { continue }
             other.cancelForDescendantChord()
         }
+    }
+
+    private func yieldToShortcut(_ pressedKey: CGKeyCode) {
+        let heldFor = ProcessInfo.processInfo.systemUptime - pressTime
+        guard pendingActivation || (pressed && heldFor < CaptureHoldPolicy.longestChord),
+              !isTriggerAliasKeyCode(pressedKey),
+              !Self.activeManagers.contains(where: { $0.joinsHeldPrefix && $0.keyCode == pressedKey }) else { return }
+        cancelForDescendantChord()
     }
 
     private func cancelForDescendantChord() {
@@ -1047,7 +1054,7 @@ class HotkeyManager {
             if !isTriggerAliasKeyCode(kc) {
                 if doubleTapSessionActive {
                     doubleTapContaminated = true
-                    doubleTapExactDown = false
+                    doubleTapPressedAt = nil
                     vflog("double-tap: chord keyDown \(kc) contaminated the tap")
                 }
                 if doubleTapWaitingForSecond {
@@ -1080,21 +1087,21 @@ class HotkeyManager {
             }
         }
 
-        if exact && !doubleTapExactDown {
-            doubleTapExactDown = true
+        if exact && doubleTapPressedAt == nil {
+            doubleTapPressedAt = ProcessInfo.processInfo.systemUptime
         }
 
-        if doubleTapExactDown && !exact {
+        if let pressedAt = doubleTapPressedAt, !exact {
             if !contaminated && !doubleTapContaminated {
-                completeDoubleTap()
+                completePress(since: pressedAt)
             }
-            doubleTapExactDown = false
+            doubleTapPressedAt = nil
         }
 
         if !triggerDown {
             doubleTapSessionActive = false
             doubleTapContaminated = false
-            doubleTapExactDown = false
+            doubleTapPressedAt = nil
         }
     }
 
@@ -1122,26 +1129,31 @@ class HotkeyManager {
                 return held == required  // swallow held-key repeats
             }
             guard held == required else { return false }
-            doubleTapExactDown = true
+            doubleTapPressedAt = ProcessInfo.processInfo.systemUptime
             return true
         }
 
-        if doubleTapExactDown {
+        if let pressedAt = doubleTapPressedAt {
             // The down matched exactly — count the tap even if the
             // modifiers were released a beat before the key.
-            completeDoubleTap()
-            doubleTapExactDown = false
+            completePress(since: pressedAt)
+            doubleTapPressedAt = nil
             return true
         }
         return held == required
     }
 
-    private func completeDoubleTap() {
+    private func completePress(since pressedAt: TimeInterval) {
         if handsFree {
             vflog("double-tap: toggling hands-free OFF")
             handsFree = false
             resetDoubleTapWindow()
             DispatchQueue.main.async { self.onHandsFree?(false) }
+            return
+        }
+
+        guard ProcessInfo.processInfo.systemUptime - pressedAt < CaptureHoldPolicy.longestTap else {
+            resetDoubleTapWindow()
             return
         }
 
@@ -1173,483 +1185,9 @@ class HotkeyManager {
 
     private func resetDoubleTapState() {
         resetDoubleTapWindow()
-        doubleTapExactDown = false
+        doubleTapPressedAt = nil
         doubleTapSessionActive = false
         doubleTapContaminated = false
-    }
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Audio Recorder (AVCaptureSession → PCM int16)
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-// Capture runs on AVCaptureSession, not AVAudioEngine. AVAudioEngine's
-// inputNode is welded to the system-default input device: when Bluetooth
-// buds with a wedged HFP mic are the default, the engine's HAL queue
-// deadlocks (freezing any thread that touches it), deallocating a failed
-// engine crashes in its own property-listener callbacks (EXC_BAD_ACCESS in
-// AVAudioIOUnit::IOUnitPropertyListener), and pinning another device via
-// kAudioOutputUnitProperty_CurrentDevice takes on the unit but the engine
-// keeps the stale default-device format (start fails with -10868 or runs
-// silent). AVCaptureSession pinned to the chosen device has none of that —
-// verified working while the engine path was wedged.
-class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    private var session: AVCaptureSession?
-    private var audioData = Data()
-    private(set) var isRecording = false
-    /// Recording, or stopped but still draining/handing off its audio. A new
-    /// capture must not begin while this is true: inside the drain window
-    /// `isRecording` is already false, and a start keyed off that flag alone
-    /// resets `audioData` and destroys the stopping recording (VF-44).
-    var isBusy: Bool { isRecording || drainCompletion != nil }
-    private(set) var clippingDetected = false
-    /// Bytes captured by the last completed recording (0 = no buffer ever
-    /// arrived — a wedged device or missing mic, not a short press).
-    private(set) var lastCaptureBytes = 0
-    /// The last recording never crossed the speech threshold — pure room
-    /// tone. Transcribing it makes Whisper hallucinate words out of the
-    /// vocabulary prompt, so it's discarded before it gets there.
-    private(set) var lastCaptureWasSilent = false
-    private let sampleRate: Double = 16000
-    private let audioLock = DispatchQueue(label: "com.voiceflow.audioData")
-    private let captureQueue = DispatchQueue(label: "com.voiceflow.audioCapture")
-
-    // Capture setup/teardown talks to CoreAudio, and when a device is wedged
-    // those calls can block indefinitely. They must never run on the main
-    // thread. Concurrent so one wedged attempt doesn't block the next.
-    private static let setupQueue = DispatchQueue(label: "com.voiceflow.audioSetup",
-                                                  qos: .userInitiated, attributes: .concurrent)
-    private final class SessionBox {
-        var setup: (session: AVCaptureSession, output: AVCaptureAudioDataOutput)?
-    }
-    private var startGeneration = 0
-    /// Only buffers from this output belong to the current generation. A
-    /// cancelled session may emit a late buffer while its replacement starts.
-    private var activeOutput: AVCaptureAudioDataOutput?
-
-    // Drain state — wait for capture to flush after stop()
-    private var drainCompletion: ((Data?) -> Void)?
-    private var drainTimer: Timer?
-
-    // ── High-pass filter state (2nd-order Butterworth @ 80Hz) ──
-    // Pre-computed coefficients for 80Hz cutoff at 16kHz sample rate
-    // Using bilinear transform of s-domain Butterworth
-    private var hpX1: Float = 0, hpX2: Float = 0
-    private var hpY1: Float = 0, hpY2: Float = 0
-    private let hpB0: Float =  0.9837613  // numerator coefficients
-    private let hpB1: Float = -1.9675226
-    private let hpB2: Float =  0.9837613
-    private let hpA1: Float = -1.9674474  // denominator coefficients (a0=1)
-    private let hpA2: Float =  0.9675978
-
-    // ── Silence trimming (trailing only) ──
-    // Very low threshold to preserve whispered/quiet speech (~-66dBFS)
-    private let silenceThresholdRMS: Float = 0.0005
-
-    // ── Speech detection (for streaming) ──
-    private let speechThreshold: Float = 0.01  // ~-40dBFS, above background noise
-    private var speechSinceLastPartial = false
-    private var lastSpeechDataLength: Int = 0  // audioData.count at last speech buffer
-    // 16kHz frames delivered in buffers that peaked above the threshold.
-    // A hotkey click or breath spikes one short buffer; the shortest spoken
-    // word spans ~85ms+ — the silence gate requires sustained signal, not
-    // one transient. (Frame-based so the gate doesn't depend on buffer size.)
-    private var voicedFrames = 0
-    private let minVoicedFrames = 1400  // ≈ 85ms at 16kHz
-
-    /// Posted whenever the set of audio devices changes (buds connecting,
-    /// USB mic unplugged, …) once monitorMicList() has been called.
-    static let micListChanged = Notification.Name("vfMicListChanged")
-    private static var micListListenerInstalled = false
-
-    /// Idempotent: installs a system-wide CoreAudio listener that reposts
-    /// device-list changes as `micListChanged` on the main queue.
-    static func monitorMicList() {
-        guard !micListListenerInstalled else { return }
-        micListListenerInstalled = true
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { _, _ in
-            NotificationCenter.default.post(name: micListChanged, object: nil)
-        }
-    }
-
-    /// All connected input devices as (CoreAudio UID, display name).
-    static func availableMicrophones() -> [(id: String, name: String)] {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
-              size > 0 else { return [] }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
-
-        var mics: [(id: String, name: String)] = []
-        for id in ids {
-            var streamsAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreams,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain)
-            var streamsSize: UInt32 = 0
-            guard AudioObjectGetPropertyDataSize(id, &streamsAddr, 0, nil, &streamsSize) == noErr,
-                  streamsSize > 0,
-                  let uid = stringProperty(id, kAudioDevicePropertyDeviceUID) else { continue }
-            mics.append((uid, stringProperty(id, kAudioObjectPropertyName) ?? uid))
-        }
-        return mics
-    }
-
-    private static func stringProperty(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var value: CFString?
-        var size = UInt32(MemoryLayout<CFString?>.size)
-        let status = withUnsafeMutablePointer(to: &value) {
-            AudioObjectGetPropertyData(id, &addr, 0, nil, &size, $0)
-        }
-        guard status == noErr, let value else { return nil }
-        return value as String
-    }
-
-    private static func deviceID(forUID uid: String) -> AudioDeviceID? {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var cfuid: CFString? = uid as CFString
-        var devID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = withUnsafeMutablePointer(to: &cfuid) {
-            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr,
-                                       UInt32(MemoryLayout<CFString?>.size), $0, &size, &devID)
-        }
-        guard status == noErr, devID != AudioDeviceID(kAudioObjectUnknown) else { return nil }
-        return devID
-    }
-
-    func start() {
-        // A start that races a stop's drain window must not clobber the
-        // draining recording (VF-44): settle the pending drain synchronously
-        // so the stopping run's audio reaches its completion before this
-        // run's buffer replaces it.
-        if drainCompletion != nil {
-            vflog("audio: start during drain — settling previous recording first")
-            finishStop()
-        }
-#if VOICE_FLOW_QA
-        if ProcessInfo.processInfo.environment["VOICE_FLOW_QA_AUDIO_FIXTURE"] == "1" {
-            var samples = [Int16](repeating: 6_000, count: 3_200)
-            audioData = samples.withUnsafeBytes { Data($0) }
-            isRecording = true
-            clippingDetected = false
-            speechSinceLastPartial = true
-            lastSpeechDataLength = audioData.count
-            voicedFrames = samples.count
-            lastCaptureBytes = 0
-            lastCaptureWasSilent = false
-            return
-        }
-#endif
-        // Pre-allocate for up to 60 seconds of 16kHz int16 audio
-        audioData = Data(capacity: Int(sampleRate) * 2 * 60)
-        isRecording = true
-        clippingDetected = false
-        speechSinceLastPartial = false
-        lastSpeechDataLength = 0
-        voicedFrames = 0
-
-        // Reset filter state
-        hpX1 = 0; hpX2 = 0; hpY1 = 0; hpY2 = 0
-
-        // Build + start the capture off-main with a bounded wait: a healthy
-        // device completes in milliseconds; a wedged HAL makes this recording
-        // fail (callers see isRecording == false) instead of freezing the app.
-        // An abandoned attempt that eventually finishes tears itself down.
-        startGeneration &+= 1
-        let gen = startGeneration
-        let preferredMic = UserSettings.shared.micDeviceUID
-        let sema = DispatchSemaphore(value: 0)
-        let box = SessionBox()
-        Self.setupQueue.async { [weak self] in
-            box.setup = self?.makeSession(preferredMic: preferredMic)
-            sema.signal()
-            DispatchQueue.main.async {
-                guard let self, let session = box.setup?.session,
-                      self.startGeneration != gen || self.session !== session else { return }
-                Self.setupQueue.async { session.stopRunning() }
-            }
-        }
-        if sema.wait(timeout: .now() + 2.0) == .timedOut {
-            vflog("audio: capture setup did not finish in 2s — device wedged, recording aborted")
-            isRecording = false
-            return
-        }
-        guard let setup = box.setup else {
-            isRecording = false
-            return
-        }
-        self.session = setup.session
-        audioLock.sync { activeOutput = setup.output }
-    }
-
-    /// Builds and starts a capture session pinned to the chosen mic (system
-    /// default when none chosen). Runs on setupQueue — CoreAudio calls in
-    /// here can block indefinitely when a device is wedged.
-    private func makeSession(preferredMic: String)
-        -> (session: AVCaptureSession, output: AVCaptureAudioDataOutput)? {
-        // Pin the input to the mic chosen in Settings → Dictation. The system
-        // default silently switches to Bluetooth earbuds' (low-quality) mic
-        // when they connect.
-        if !preferredMic.isEmpty {
-            if let preferredDevice = AVCaptureDevice(uniqueID: preferredMic),
-               let setup = makeSession(device: preferredDevice) {
-                return setup
-            }
-            vflog("audio: preferred mic \(preferredMic) unavailable — using system default")
-        }
-        guard let device = AVCaptureDevice.default(for: .audio) else {
-            vflog("audio: no input device available")
-            return nil
-        }
-        return makeSession(device: device)
-    }
-
-    private func makeSession(device: AVCaptureDevice)
-        -> (session: AVCaptureSession, output: AVCaptureAudioDataOutput)? {
-        do {
-            let input = try AVCaptureDeviceInput(device: device)
-            let session = AVCaptureSession()
-            guard session.canAddInput(input) else {
-                vflog("audio: cannot capture from \(device.localizedName)")
-                return nil
-            }
-            session.addInput(input)
-
-            // The output converts to the pipeline format for us:
-            // 16kHz mono float32, non-interleaved.
-            let output = AVCaptureAudioDataOutput()
-            output.audioSettings = [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsNonInterleaved: true,
-                AVLinearPCMIsBigEndianKey: false,
-            ]
-            output.setSampleBufferDelegate(self, queue: captureQueue)
-            guard session.canAddOutput(output) else {
-                vflog("audio: cannot add capture output for \(device.localizedName)")
-                return nil
-            }
-            session.addOutput(output)
-            session.startRunning()
-            return (session, output)
-        } catch {
-            vflog("audio: capture setup error: \(error)")
-            return nil
-        }
-    }
-
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
-                       from connection: AVCaptureConnection) {
-        guard audioLock.sync(execute: { activeOutput === output }) else { return }
-        guard let fd = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd),
-              let fmt = AVAudioFormat(streamDescription: asbd) else { return }
-        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
-        guard frames > 0, let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { return }
-        pcm.frameLength = frames
-        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(frames),
-                                                           into: pcm.mutableAudioBufferList) == noErr,
-              let floatData = pcm.floatChannelData else { return }
-        let frameCount = Int(frames)
-        let ptr = floatData[0]
-
-        // ── 1. High-pass filter (80Hz, removes rumble/HVAC) ──
-        for i in 0..<frameCount {
-            let x = ptr[i]
-            let y = hpB0 * x + hpB1 * hpX1 + hpB2 * hpX2
-                  - hpA1 * hpY1 - hpA2 * hpY2
-            hpX2 = hpX1; hpX1 = x
-            hpY2 = hpY1; hpY1 = y
-            ptr[i] = y
-        }
-
-        // ── 2. Clipping detection ──
-        var maxVal: Float = 0
-        vDSP_maxmgv(ptr, 1, &maxVal, vDSP_Length(frameCount))
-        if maxVal >= 0.99 {
-            clippingDetected = true
-        }
-
-        // ── 2b. Speech detection (gate partial transcription + trim silence) ──
-        if maxVal >= speechThreshold {
-            speechSinceLastPartial = true
-        }
-
-        // ── 3. Convert float32 → int16, accumulate ──
-        var scale: Float = 32767.0
-        var int16Buf = [Int16](repeating: 0, count: frameCount)
-        var scaled = [Float](repeating: 0, count: frameCount)
-        vDSP_vsmul(ptr, 1, &scale, &scaled, 1, vDSP_Length(frameCount))
-        vDSP_vfix16(scaled, 1, &int16Buf, 1, vDSP_Length(frameCount))
-
-        audioLock.sync {
-            int16Buf.withUnsafeBufferPointer { bufPtr in
-                audioData.append(bufPtr)
-            }
-            if maxVal >= speechThreshold {
-                // Mark end of speech region (+ this buffer) for trimming
-                lastSpeechDataLength = audioData.count
-                voicedFrames += frameCount
-            }
-        }
-
-        // If we're draining (stop was called), this buffer confirms
-        // the capture has flushed — signal teardown on main thread
-        if !isRecording {
-            DispatchQueue.main.async { self.finishStop() }
-        }
-    }
-
-    func stop(completion: @escaping (Data?) -> Void) {
-        isRecording = false
-        drainCompletion = completion
-
-        // Safety timeout — if no buffer arrives within 200ms, tear down anyway
-        drainTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
-            self?.finishStop()
-        }
-    }
-
-    /// Stop immediately and discard the recording. Used when a modifier-only
-    /// hotkey is later resolved as the prefix of a longer chord.
-    func cancel() {
-        isRecording = false
-        startGeneration &+= 1
-        drainCompletion = nil
-        drainTimer?.invalidate()
-        drainTimer = nil
-        if let session {
-            self.session = nil
-            Self.setupQueue.async { session.stopRunning() }
-        }
-        audioLock.sync {
-            activeOutput = nil
-            audioData.removeAll(keepingCapacity: true)
-            speechSinceLastPartial = false
-            voicedFrames = 0
-        }
-        lastCaptureBytes = 0
-        lastCaptureWasSilent = false
-    }
-
-    /// Returns a thread-safe copy of all accumulated PCM data and whether new speech occurred since last call.
-    /// Returns nil if too short or not recording.
-    func currentAudioSnapshot() -> (data: Data, hasNewSpeech: Bool)? {
-        guard isRecording else { return nil }
-        return audioLock.sync {
-            guard audioData.count > 3200 else { return nil }  // >100ms at 16kHz int16
-            let hasNew = speechSinceLastPartial
-            speechSinceLastPartial = false
-            return (Data(audioData), hasNew)
-        }
-    }
-
-    private func finishStop() {
-        guard let completion = drainCompletion else { return }
-        drainCompletion = nil
-        drainTimer?.invalidate()
-        drainTimer = nil
-
-        // Teardown can block on a wedged device just like setup — never on main.
-        if let session {
-            self.session = nil
-            audioLock.sync { activeOutput = nil }
-            Self.setupQueue.async { session.stopRunning() }
-        }
-
-        if clippingDetected {
-            vflog("warning: clipping detected in recording")
-        }
-
-        lastCaptureBytes = audioData.count
-        lastCaptureWasSilent = false
-        guard audioData.count > 3200 else { // < 100ms at 16kHz int16
-            vflog(audioData.isEmpty
-                ? "audio: no audio arrived from the microphone — device wedged or gone"
-                : "audio: recording too short (\(audioData.count) bytes) — discarded")
-            completion(nil)
-            return
-        }
-
-        let voiced = audioLock.sync { voicedFrames }
-        guard voiced >= minVoicedFrames else {
-            lastCaptureWasSilent = true
-            vflog("audio: no sustained speech (\(voiced) voiced frames in \(audioData.count) bytes) — discarded")
-            completion(nil)
-            return
-        }
-
-        let snapshot = audioLock.sync { Data(audioData) }
-
-        // Trim only true trailing silence. The higher live-speech threshold is
-        // too aggressive for final dictation because quiet word endings can sit
-        // below it.
-        let trimmed = trimTrailingSilence(snapshot, sampleRate: Int(sampleRate))
-
-        guard trimmed.count > 3200 else {
-            completion(nil)
-            return
-        }
-
-        completion(trimmed)
-    }
-
-    /// Remove trailing silent samples (below threshold) from int16 PCM data.
-    private func trimTrailingSilence(_ data: Data, sampleRate: Int) -> Data {
-        let sampleCount = data.count / 2
-        guard sampleCount > 0 else { return data }
-
-        // Work in chunks of 50ms from the end (larger chunks prevent
-        // brief quiet moments from being mistaken for trailing silence)
-        let chunkSamples = sampleRate / 20  // 800 samples at 16kHz
-        let tailPaddingSamples = sampleRate / 4
-        let threshold: Int16 = Int16(silenceThresholdRMS * 32767)
-
-        return data.withUnsafeBytes { rawBuf -> Data in
-            let samples = rawBuf.bindMemory(to: Int16.self)
-            var lastSpeechSample = sampleCount
-
-            // Walk backwards in chunks
-            var chunkEnd = sampleCount
-            while chunkEnd > 0 {
-                let chunkStart = max(0, chunkEnd - chunkSamples)
-                var maxAbs: Int16 = 0
-                for i in chunkStart..<chunkEnd {
-                    let abs = samples[i] < 0 ? -samples[i] : samples[i]
-                    if abs > maxAbs { maxAbs = abs }
-                }
-                if maxAbs > threshold {
-                    lastSpeechSample = chunkEnd
-                    break
-                }
-                chunkEnd = chunkStart
-            }
-
-            if lastSpeechSample == 0 {
-                return Data()  // All silence
-            }
-            let paddedSpeechSample = min(sampleCount, lastSpeechSample + tailPaddingSamples)
-            return Data(rawBuf.prefix(paddedSpeechSample * 2))
-        }
     }
 }
 
@@ -1658,25 +1196,22 @@ class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class BackendBridge {
-    var onReady: (() -> Void)?
     var onResult: ((String?, String, String) -> Void)?
-    var onPartialResult: ((String?, String, Int) -> Void)?
     var onError: ((String?, String) -> Void)?
     var onStatus: ((String) -> Void)?
 
+    private let writeQueue = DispatchQueue(label: "com.voiceflow.backendWrite")
     private var process: Process?
     private var stdin: FileHandle?
-    private var readyReceived = false
+    private var unanswered: Set<String> = []
 
-    func start() {
+    private func startIfNeeded() throws -> FileHandle {
+        if let stdin, process?.isRunning == true { return stdin }
         let projectDir = Self.projectDir()
         let python = projectDir + "/.venv/bin/python"
-
-        // Use bundled Python source (self-contained), fall back to project dir
         let resourcesDir = Bundle.main.resourcePath ?? projectDir
         let bundledModule = resourcesDir + "/voice_flow"
         let moduleDir = FileManager.default.fileExists(atPath: bundledModule) ? resourcesDir : projectDir
-
         vflog("backend python=\(python) modules=\(moduleDir)")
 
         let proc = Process()
@@ -1686,129 +1221,65 @@ class BackendBridge {
         var environment = ProcessInfo.processInfo.environment
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         proc.environment = environment
-
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        let errPipe = Pipe()
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-
-        // Log stderr for debugging
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
-            for line in str.components(separatedBy: "\n") where !line.isEmpty {
-                vflog("[backend-err] \(line)")
-            }
+        Self.readLines(from: errPipe) { vflog("[backend-err] \($0)") }
+        Self.readLines(from: outPipe) { [weak self] in self?.handleLine($0) }
+        proc.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.failUnanswered() }
         }
+        try proc.run()
+        process = proc
+        stdin = inPipe.fileHandleForWriting
+        return inPipe.fileHandleForWriting
+    }
 
-        self.stdin = inPipe.fileHandleForWriting
-
-        // Read stdout line by line
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
-            for line in str.components(separatedBy: "\n") where !line.isEmpty {
-                self?.handleLine(line)
+    static func readLines(from pipe: Pipe, handler: @escaping (String) -> Void) {
+        var pending = Data()
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
             }
-        }
-
-        do {
-            try proc.run()
-            self.process = proc
-        } catch {
-            vflog("failed to start backend: \(error)")
+            pending.append(chunk)
+            while let end = pending.firstIndex(of: 0x0A) {
+                let line = String(decoding: pending[pending.startIndex..<end], as: UTF8.self)
+                pending = Data(pending[(end + 1)...])
+                if !line.isEmpty { handler(line) }
+            }
         }
     }
 
-    func transcribe(
-        pcmData: Data,
-        sampleRate: Int,
-        provider: DictationProvider,
-        requestId: String,
-        skipCleanup: Bool = false,
-        openAIAPIKey: String? = nil,
-        vocabulary: [String] = [],
-        wakeWord: String? = nil
-    ) {
-#if VOICE_FLOW_QA
-        if let fixture = ProcessInfo.processInfo.environment["VOICE_FLOW_QA_TRANSCRIPT_FIXTURE"],
-           !fixture.isEmpty {
-            DispatchQueue.main.async { self.onResult?(requestId, fixture, fixture) }
-            return
-        }
-#endif
-        let b64 = pcmData.base64EncodedString()
-        var msg: [String: Any] = [
+    func transcribe(pcmData: Data, sampleRate: Int, requestId: String, skipCleanup: Bool,
+                    vocabulary: [String], wakeWord: String?) {
+        var message: [String: Any] = [
             "cmd": "transcribe",
-            "audio_b64": b64,
+            "audio_b64": pcmData.base64EncodedString(),
             "sample_rate": sampleRate,
-            "provider": provider.rawValue,
             "request_id": requestId,
+            "skip_cleanup": skipCleanup,
+            "vocabulary": vocabulary,
         ]
-        if skipCleanup {
-            msg["skip_cleanup"] = true
+        message["wake_word"] = wakeWord
+        unanswered.insert(requestId)
+        writeQueue.async { [self] in
+            do {
+                let line = try JSONSerialization.data(withJSONObject: message) + Data([0x0A])
+                try startIfNeeded().write(contentsOf: line)
+            } catch {
+                vflog("backend write failed: \(error)")
+                DispatchQueue.main.async { self.failUnanswered() }
+            }
         }
-        if let openAIAPIKey, !openAIAPIKey.isEmpty {
-            msg["openai_api_key"] = openAIAPIKey
-        }
-        if !vocabulary.isEmpty {
-            msg["vocabulary"] = vocabulary
-        }
-        if let wakeWord, !wakeWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            msg["wake_word"] = wakeWord
-        }
-        send(msg)
     }
 
-    func partialTranscribe(
-        pcmData: Data,
-        sampleRate: Int,
-        provider: DictationProvider,
-        runId: String,
-        requestId: Int,
-        openAIAPIKey: String? = nil,
-        vocabulary: [String] = [],
-        wakeWord: String? = nil
-    ) {
-        let b64 = pcmData.base64EncodedString()
-        var msg: [String: Any] = [
-            "cmd": "partial_transcribe",
-            "audio_b64": b64,
-            "sample_rate": sampleRate,
-            "provider": provider.rawValue,
-            "run_id": runId,
-            "request_id": requestId,
-        ]
-        if let openAIAPIKey, !openAIAPIKey.isEmpty {
-            msg["openai_api_key"] = openAIAPIKey
-        }
-        if !vocabulary.isEmpty {
-            msg["vocabulary"] = vocabulary
-        }
-        if let wakeWord, !wakeWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            msg["wake_word"] = wakeWord
-        }
-        send(msg)
-    }
-
-    private func send(_ dict: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
-              let str = String(data: data, encoding: .utf8) else { return }
-        // The legacy write(_:) raises an uncatchable ObjC exception on a
-        // broken pipe — a dead backend must not abort the whole app.
-        guard let stdin, process?.isRunning == true else {
-            vflog("backend not running — dropping \(dict["cmd"] ?? "?") command")
-            onError?(dict["request_id"] as? String, "Dictation backend isn't running — restart Voice Flow")
-            return
-        }
-        do {
-            try stdin.write(contentsOf: Data((str + "\n").utf8))
-        } catch {
-            vflog("backend pipe write failed: \(error)")
-            onError?(dict["request_id"] as? String, "Dictation backend died — restart Voice Flow")
-        }
+    private func failUnanswered() {
+        let requests = unanswered
+        unanswered = []
+        requests.forEach { onError?($0, "On-device transcription stopped working") }
     }
 
     private func handleLine(_ line: String) {
@@ -1817,11 +1288,10 @@ class BackendBridge {
               let event = dict["event"] as? String else { return }
 
         DispatchQueue.main.async { [self] in
+            if event == "result" || event == "error", let requestId = dict["request_id"] as? String {
+                unanswered.remove(requestId)
+            }
             switch event {
-            case "ready":
-                readyReceived = true
-                vflog("backend ready")
-                onReady?()
             case "loaded":
                 onStatus?("Models preloaded")
             case "result":
@@ -1829,11 +1299,6 @@ class BackendBridge {
                 let raw = dict["raw"] as? String ?? ""
                 let cleaned = dict["cleaned"] as? String ?? ""
                 onResult?(requestId, raw, cleaned)
-            case "partial_result":
-                let runId = dict["run_id"] as? String
-                let text = dict["text"] as? String ?? ""
-                let reqId = dict["request_id"] as? Int ?? 0
-                onPartialResult?(runId, text, reqId)
             case "error":
                 let requestId = dict["request_id"] as? String
                 let msg = dict["message"] as? String ?? "unknown"
@@ -1860,240 +1325,3 @@ class BackendBridge {
     }
 }
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Paster (clipboard + simulated Cmd+V)
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-class Paster {
-    private let placeholderSuffixCharacterSet = CharacterSet(charactersIn: ".:…")
-
-    // AX streaming state
-    private var streamElement: AXUIElement?
-    private var streamPrefix: String = ""
-
-    func captureTarget() -> PasteTarget? {
-        if let app = NSWorkspace.shared.frontmostApplication {
-            vflog("captured paste target: \(app.localizedName ?? app.bundleIdentifier ?? "unknown")")
-            return PasteTarget(
-                processIdentifier: app.processIdentifier,
-                name: app.localizedName ?? app.bundleIdentifier ?? "unknown")
-        } else {
-            vflog("captured paste target: none")
-            return nil
-        }
-    }
-
-    /// Capture the focused AX text element for streaming. Returns true if the element supports direct value setting.
-    func captureStreamTarget() -> Bool {
-        streamElement = nil
-        streamPrefix = ""
-
-        let systemWide = AXUIElementCreateSystemWide()
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, "AXFocusedUIElement" as CFString, &focused) == .success else {
-            vflog("stream: no focused element")
-            return false
-        }
-
-        let element = focused as! AXUIElement
-        var settable: DarwinBoolean = false
-        guard AXUIElementIsAttributeSettable(element, "AXValue" as CFString, &settable) == .success,
-              settable.boolValue else {
-            vflog("stream: focused element does not support AXValue setting")
-            return false
-        }
-
-        // Preserve any text already in the field, but ignore placeholder text
-        var value: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, "AXValue" as CFString, &value) == .success {
-            let currentValue = accessibilityString(from: value) ?? ""
-
-            // Some apps (e.g. messaging apps) report placeholder text like "Reply"
-            // as AXValue when the field is empty. Compare against the placeholder
-            // attribute and AX metadata to detect this, including variants like
-            // "Reply..." or "Reply…".
-            var placeholder: CFTypeRef?
-            let hasPlaceholder = AXUIElementCopyAttributeValue(element, "AXPlaceholderValue" as CFString, &placeholder) == .success
-            let placeholderValue = accessibilityString(from: placeholder)
-
-            if hasPlaceholder, isPlaceholderValue(currentValue, placeholder: placeholderValue) {
-                // The "value" is just the placeholder — field is actually empty
-                streamPrefix = ""
-            } else if currentValue.isEmpty {
-                streamPrefix = ""
-            } else {
-                // Check number of characters to catch apps that report placeholder
-                // in AXValue but correctly report 0 characters
-                var charCount: CFTypeRef?
-                if AXUIElementCopyAttributeValue(element, "AXNumberOfCharacters" as CFString, &charCount) == .success,
-                   let count = accessibilityInt(from: charCount), count == 0 {
-                    streamPrefix = ""
-                } else {
-                    streamPrefix = currentValue
-                }
-            }
-        }
-
-        streamElement = element
-        vflog("stream: AX target captured (prefix=\(streamPrefix.count) chars)")
-        return true
-    }
-
-    /// Set the text field value atomically via Accessibility API and move cursor to end.
-    func streamText(_ text: String) {
-        guard let element = streamElement else { return }
-        let fullText = streamPrefix + text
-        AXUIElementSetAttributeValue(element, "AXValue" as CFString, fullText as CFTypeRef)
-
-        // Move cursor to end
-        let pos = (fullText as NSString).length
-        var range = CFRange(location: pos, length: 0)
-        if let rangeValue = AXValueCreate(.cfRange, &range) {
-            AXUIElementSetAttributeValue(element, "AXSelectedTextRange" as CFString, rangeValue)
-        }
-    }
-
-    func clearStreamTarget() {
-        streamElement = nil
-        streamPrefix = ""
-    }
-
-    @discardableResult
-    func paste(_ text: String, to target: PasteTarget) -> Bool {
-        guard let targetApp = NSRunningApplication(processIdentifier: target.processIdentifier),
-              !targetApp.isTerminated else {
-            // Never redirect a completed dictation into whichever app happens
-            // to be frontmost after the capture began. Keep it on the
-            // clipboard so the user can place it deliberately instead.
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            vflog("paste target unavailable; copied instead: \(target.name) [\(target.processIdentifier)]")
-            return false
-        }
-        targetApp.activate(options: [])
-        usleep(120_000)
-
-        let pb = NSPasteboard.general
-        let snapshot = clonePasteboardItems(from: pb)
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        let ourChangeCount = pb.changeCount
-
-        // Let clipboard settle (matches Python's 50ms delay)
-        usleep(50_000)
-
-        pressCommandKey(9) // V
-        // Restore the previous clipboard only after the target app has had
-        // real time to consume the paste. Restoring after a fixed 120ms
-        // raced slow apps: they read the RESTORED old clipboard, so the
-        // dictation neither pasted nor stayed available for a manual ⌘V.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self else { return }
-            // If the user (or anything else) changed the clipboard since,
-            // theirs wins — never clobber newer content with the snapshot.
-            guard pb.changeCount == ourChangeCount else { return }
-            self.restorePasteboard(snapshot, to: pb)
-        }
-        return true
-    }
-
-    func copySelectedText() -> String? {
-        let pb = NSPasteboard.general
-        let originalChangeCount = pb.changeCount
-        let snapshot = clonePasteboardItems(from: pb)
-
-        pressCommandKey(8) // C
-
-        let deadline = Date().addingTimeInterval(0.35)
-        while Date() < deadline {
-            if pb.changeCount != originalChangeCount { break }
-            usleep(10_000)
-        }
-
-        let copied: String? = pb.changeCount != originalChangeCount
-            ? pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            : nil
-        restorePasteboard(snapshot, to: pb)
-
-        guard let copied, !copied.isEmpty else { return nil }
-        return copied
-    }
-
-    private func pressCommandKey(_ keyCode: CGKeyCode) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        let keyDown = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
-        keyDown?.flags = .maskCommand
-        keyUp?.flags = .maskCommand
-        keyDown?.post(tap: .cghidEventTap)
-        keyUp?.post(tap: .cghidEventTap)
-    }
-
-    private func clonePasteboardItems(from pasteboard: NSPasteboard) -> [NSPasteboardItem] {
-        (pasteboard.pasteboardItems ?? []).map { item in
-            let clone = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    clone.setData(data, forType: type)
-                } else if let string = item.string(forType: type) {
-                    clone.setString(string, forType: type)
-                }
-            }
-            return clone
-        }
-    }
-
-    private func restorePasteboard(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        if !items.isEmpty {
-            pasteboard.writeObjects(items)
-        }
-    }
-
-    private func accessibilityString(from value: CFTypeRef?) -> String? {
-        switch value {
-        case let string as String:
-            return string
-        case let attributed as NSAttributedString:
-            return attributed.string
-        default:
-            return nil
-        }
-    }
-
-    private func accessibilityInt(from value: CFTypeRef?) -> Int? {
-        if let number = value as? NSNumber {
-            return number.intValue
-        }
-        return nil
-    }
-
-    private func isPlaceholderValue(_ currentValue: String, placeholder: String?) -> Bool {
-        guard let placeholder else { return false }
-
-        let normalizedCurrent = normalizePlaceholderCandidate(currentValue)
-        let normalizedPlaceholder = normalizePlaceholderCandidate(placeholder)
-
-        guard !normalizedCurrent.isEmpty, !normalizedPlaceholder.isEmpty else { return false }
-
-        if normalizedCurrent.caseInsensitiveCompare(normalizedPlaceholder) == .orderedSame {
-            return true
-        }
-
-        guard normalizedCurrent.count > normalizedPlaceholder.count,
-              normalizedCurrent.lowercased().hasPrefix(normalizedPlaceholder.lowercased()) else {
-            return false
-        }
-
-        let suffix = normalizedCurrent.dropFirst(normalizedPlaceholder.count)
-        return suffix.unicodeScalars.allSatisfy(placeholderSuffixCharacterSet.contains)
-    }
-
-    private func normalizePlaceholderCandidate(_ text: String) -> String {
-        text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "…", with: "...")
-            .trimmingCharacters(in: placeholderSuffixCharacterSet)
-    }
-}

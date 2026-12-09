@@ -1228,7 +1228,7 @@ class FloatingIndicator: NSObject {
         composerActive.toggle()
         relayoutGrown(bottomPicker: currentBottomPicker)
         if composerActive {
-            panel.makeKey()
+            Desktop.focus(panel)
             panel.makeFirstResponder(grownComposer)
         }
     }
@@ -2174,106 +2174,6 @@ struct HistoryEntry: Codable {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Floating Transcript Panel (fallback for non-AX apps)
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-class FloatingTranscriptPanel {
-    private var panel: NSPanel?
-    private var textLabel: NSTextField!
-    private let maxW: CGFloat = 500
-    private let padding: CGFloat = 12
-    private let radius: CGFloat = 10
-
-    func show() {
-        if panel != nil { panel?.orderFront(nil); return }
-
-        let screen = NSScreen.main!.frame
-        let initialW: CGFloat = 200
-        let initialH: CGFloat = 40
-        let x = (screen.width - initialW) / 2
-        let y: CGFloat = 28
-
-        let p = NSPanel(
-            contentRect: NSRect(x: x, y: y, width: initialW, height: initialH),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered, defer: false
-        )
-        p.level = .floating
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.collectionBehavior = [.canJoinAllSpaces, .stationary]
-        p.ignoresMouseEvents = true
-        p.alphaValue = 0
-
-        let bg = NSView(frame: NSRect(x: 0, y: 0, width: initialW, height: initialH))
-        bg.wantsLayer = true
-        bg.layer?.backgroundColor = NSColor(r: 28, g: 26, b: 24, a: 220).cgColor
-        bg.layer?.cornerRadius = radius
-        bg.layer?.borderWidth = 1
-        bg.layer?.borderColor = NSColor(r: 255, g: 220, b: 180, a: 25).cgColor
-
-        textLabel = NSTextField(wrappingLabelWithString: "")
-        textLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        textLabel.textColor = Theme.text
-        textLabel.backgroundColor = .clear
-        textLabel.isBordered = false
-        textLabel.isEditable = false
-        textLabel.isSelectable = false
-        textLabel.maximumNumberOfLines = 6
-        textLabel.lineBreakMode = .byWordWrapping
-        textLabel.preferredMaxLayoutWidth = maxW - padding * 2
-        textLabel.frame = NSRect(x: padding, y: padding / 2, width: initialW - padding * 2, height: initialH - padding)
-
-        bg.addSubview(textLabel)
-        p.contentView = bg
-
-        panel = p
-        p.orderFront(nil)
-
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.15
-            p.animator().alphaValue = 1
-        }
-    }
-
-    func setText(_ text: String) {
-        guard let panel, let textLabel else { return }
-        if text.isEmpty {
-            textLabel.stringValue = "Listening…"
-            textLabel.textColor = Theme.text3
-        } else {
-            textLabel.stringValue = text
-            textLabel.textColor = Theme.text
-        }
-
-        let maxTextW = maxW - padding * 2
-        let size = textLabel.sizeThatFits(NSSize(width: maxTextW, height: CGFloat.greatestFiniteMagnitude))
-        let newW = min(maxW, max(200, size.width + padding * 2))
-        let newH = max(40, size.height + padding)
-
-        textLabel.frame = NSRect(x: padding, y: padding / 2, width: newW - padding * 2, height: size.height)
-        panel.contentView?.frame = NSRect(x: 0, y: 0, width: newW, height: newH)
-
-        let screen = NSScreen.main!.frame
-        let x = (screen.width - newW) / 2
-        panel.setFrame(NSRect(x: x, y: 28, width: newW, height: newH), display: true)
-    }
-
-    func hide() {
-        guard let p = panel else { return }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            p.animator().alphaValue = 0
-        }, completionHandler: {
-            p.orderOut(nil)
-            self.panel = nil
-            self.textLabel = nil
-        })
-    }
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Dictations view — browsable, copyable dictation history
 //  Hosted as a tab inside ChatPanel. Persists to
 //  ~/.config/voice-flow/dictations.json so history survives restarts.
@@ -2314,7 +2214,15 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
 
     /// Kept items not yet revisited — surfaced on the Kept chip and usable
     /// for a future tab badge.
-    var unrevisitedCount: Int { entries.filter { $0.isUnrevisited }.count }
+    var unrevisitedCount: Int { entries.filter { $0.isUnrevisited }.count + undelivered.count }
+    var onRetryRecording: ((UUID) -> Void)?
+    var onDeleteRecording: ((UUID) -> Void)?
+    var undelivered: [PendingRecording] = [] {
+        didSet {
+            styleChips()
+            rebuildContent()
+        }
+    }
     var onUnreadChanged: ((Int) -> Void)?
     /// Hover "Continue" tapped on a row — carries the entry's stable id so
     /// the capture pipeline can freeze the append target (ticket #36).
@@ -2377,7 +2285,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
-            contentStack.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
+            contentStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
         ])
     }
 
@@ -2496,7 +2404,8 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             .filter { filter.matches($0.element) }
             .prefix(renderCap)
 
-        if visible.isEmpty {
+        let waiting = filter == .all || filter == .kept ? undelivered : []
+        if visible.isEmpty && waiting.isEmpty {
             contentStack.addSubview(emptyView)
             NSLayoutConstraint.activate([
                 emptyView.topAnchor.constraint(equalTo: contentStack.topAnchor, constant: 60),
@@ -2506,8 +2415,9 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         }
 
         var topAnchor = contentStack.topAnchor
-        for (index, entry) in visible {
-            let card = makeCard(entry: entry, index: index)
+        let cards = waiting.map(makeUndeliveredCard)
+            + visible.map { makeCard(entry: $0.element, index: $0.offset) }
+        for card in cards {
             card.translatesAutoresizingMaskIntoConstraints = false
             contentStack.addSubview(card)
             NSLayoutConstraint.activate([
@@ -2522,6 +2432,71 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         let bottom = topAnchor.constraint(equalTo: contentStack.bottomAnchor, constant: -12)
         bottom.priority = .defaultLow
         bottom.isActive = true
+    }
+
+    private func makeUndeliveredCard(_ recording: PendingRecording) -> NSView {
+        let card = NSView()
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 8
+        card.layer?.backgroundColor = Theme.card.cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = Theme.accent.cgColor
+
+        let when = recording.recordedAt.formatted(date: .abbreviated, time: .shortened)
+        let title = NSTextField(labelWithString: "Not sent: \(Int(recording.seconds.rounded())) s recording, \(when)")
+        title.font = .systemFont(ofSize: 13, weight: .medium)
+        title.textColor = Theme.text
+        var reason = "Not transcribed yet"
+        if case .failed(let message) = recording.status { reason = message }
+        let detail = NSTextField(wrappingLabelWithString: reason)
+        detail.font = .systemFont(ofSize: 12)
+        detail.textColor = Theme.text2
+        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let words = NSStackView(views: [title, detail])
+        words.orientation = .vertical
+        words.alignment = .leading
+        words.spacing = 2
+
+        let delete = undeliveredButton("Delete", #selector(deleteClicked(_:)), for: recording,
+                                       color: Theme.text2, toolTip: "Delete this recording for good")
+        let retry = undeliveredButton("Send again", #selector(retryClicked(_:)), for: recording,
+                                      color: Theme.accent, toolTip: "Transcribe this recording into your Inbox")
+        let row = NSStackView(views: [words, NSView(), delete, retry])
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+        ])
+        return card
+    }
+
+    private func undeliveredButton(_ title: String, _ action: Selector, for recording: PendingRecording,
+                                   color: NSColor, toolTip: String) -> NSButton {
+        let button = PaddedInlineButton(title: title, target: self, action: action)
+        button.isBordered = false
+        button.font = .systemFont(ofSize: 12, weight: .semibold)
+        button.contentTintColor = color
+        button.identifier = NSUserInterfaceItemIdentifier(recording.id.uuidString)
+        button.toolTip = toolTip
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+
+    @objc private func deleteClicked(_ sender: NSButton) {
+        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
+        onDeleteRecording?(id)
+    }
+
+    @objc private func retryClicked(_ sender: NSButton) {
+        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
+        sender.isEnabled = false
+        sender.title = "Sending…"
+        onRetryRecording?(id)
     }
 
     private func makeCard(entry: HistoryEntry, index: Int) -> NSView {
@@ -2606,7 +2581,8 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
            btn.frame.contains(gesture.location(in: host)) { return }
         let entry = entries[card.entryIndex]
 
-        CaptureClipboard.copy(text: entry.text, attachmentPaths: entry.attachments ?? [])
+        CaptureClipboard.copy(text: entry.text, attachmentPaths: entry.attachments ?? [],
+                              to: Desktop.pasteboard)
 
         card.layer?.backgroundColor = NSColor(r: 120, g: 180, b: 100, a: 15).cgColor
         card.layer?.borderColor = NSColor(r: 120, g: 180, b: 100, a: 30).cgColor
@@ -2885,8 +2861,8 @@ final class MessagesView: NSView {
 
     @objc private func copyClicked(_ sender: NSButton) {
         guard let text = sender.toolTip else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        Desktop.pasteboard.clearContents()
+        Desktop.pasteboard.setString(text, forType: .string)
 
         if let card = sender.superview as? HoverCardView {
             card.layer?.backgroundColor = NSColor(r: 120, g: 180, b: 100, a: 15).cgColor
@@ -3365,6 +3341,7 @@ class KeyRecorderButton: NSButton {
 
     private var isRecording = false
     private var eventMonitor: Any?
+    private var focusObserver: NSObjectProtocol?
     private var recordingPrompt: String?
     private var pendingCommitSpec: HotkeySpec?
     private var pendingCommitKeyCode: UInt16?
@@ -3388,9 +3365,17 @@ class KeyRecorderButton: NSButton {
         title = isRecording ? (recordingPrompt ?? "Hold modifiers, then press key") : (currentSpec?.label ?? "Click to set")
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if isRecording { stopRecording() }
+    }
+
     @objc private func startRecording() {
         stopRecording()
         isRecording = true
+        focusObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+        ) { [weak self] _ in self?.stopRecording() }
         // Park the global hotkeys: they must neither fire nor swallow the
         // keys the user is trying to record.
         HotkeyManager.isCapturingHotkey = true
@@ -3529,6 +3514,8 @@ class KeyRecorderButton: NSButton {
     private func stopRecording() {
         isRecording = false
         HotkeyManager.isCapturingHotkey = false
+        focusObserver.map(NotificationCenter.default.removeObserver)
+        focusObserver = nil
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil

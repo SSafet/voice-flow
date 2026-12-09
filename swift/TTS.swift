@@ -1,14 +1,10 @@
 import Foundation
-import AVFoundation
+import AppKit
 import Darwin
-import CryptoKit
 
-/// The shipped default. The live value is the Speech system agent's model,
-/// resolved per request so a change applies to the next thing spoken — and it
-/// is part of the cache key, so retuning it cannot serve stale audio.
-let OpenAITTSModel = "gpt-4o-mini-tts"
 var CurrentTTSModel: String { SystemAgentStore.shared.model(for: .speech) }
-let OpenAITTSVoices = ["alloy", "ash", "ballad", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer", "verse", "marin", "cedar"]
+let OpenAITTSVoices = ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"]
+let DefaultTTSVoice = "marin"
 let DefaultTTSInstructions = "Speak with bright, alert energy. Conversational and crisp. Keep a steady forward pace, clear emphasis, and short pauses. Avoid sleepy or drawn-out delivery."
 
 struct TTSStylePreset {
@@ -47,7 +43,8 @@ struct TTSRequest: Equatable {
 
     func normalized() -> TTSRequest {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedVoice = OpenAITTSVoices.contains(voice) ? voice : UserSettings.shared.ttsVoice
+        let normalizedVoice = [voice, UserSettings.shared.ttsVoice].first(where: OpenAITTSVoices.contains)
+            ?? DefaultTTSVoice
         let normalizedSpeed = min(max(speed, 0.25), 4.0)
         let normalizedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         return TTSRequest(
@@ -82,14 +79,11 @@ struct TTSStatusSnapshot {
     var currentTime: Double
     var duration: Double
     var hasAudio: Bool
-    var isCached: Bool
 }
 
 enum TTSError: LocalizedError {
     case emptyText
     case missingAPIKey
-    case requestFailed(String)
-    case invalidAudio
 
     var errorDescription: String? {
         switch self {
@@ -97,1110 +91,446 @@ enum TTSError: LocalizedError {
             return "Text is empty."
         case .missingAPIKey:
             return "OpenAI API key is not configured."
-        case .requestFailed(let message):
-            return message
-        case .invalidAudio:
-            return "The TTS response could not be played."
         }
     }
 }
 
-private enum TTSAudioSource {
-    case none
-    case live
-    case cache
-}
-
-private let TTSSampleRate: Double = 24_000
-private let TTSChannels: AVAudioChannelCount = 1
-private let TTSBytesPerFrame = 2
-private let TTSLiveChunkFrames: AVAudioFrameCount = 4_800
-private let TTSLiveStartupFrames: AVAudioFramePosition = 12_000
-private let OpenAITTSInputCharacterLimit = 4_096
-private let OpenAITTSChunkTargetCharacterLimit = 3_900
-
-private final class TTSPCMStreamSession: NSObject, URLSessionDataDelegate {
-    let requestID: UUID
-    
-    var onPCMData: ((UUID, Data) -> Void)?
-    var onFailure: ((UUID, String) -> Void)?
-    var onFinished: ((UUID) -> Void)?
-
-    private let request: URLRequest
-    private let delegateQueue: OperationQueue
-
-    private var urlSession: URLSession?
-    private var task: URLSessionDataTask?
-    private var errorResponseData = Data()
-    private var failedStatusCode: Int?
-
-    init(requestID: UUID, request: URLRequest) {
-        self.requestID = requestID
-        self.request = request
-        self.delegateQueue = OperationQueue()
-        self.delegateQueue.maxConcurrentOperationCount = 1
-        super.init()
+final class TTSController {
+    enum Outcome: Equatable {
+        case finished
+        case stopped
+        case failed(SpeechFailure)
     }
 
-    func start() {
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: delegateQueue)
-        urlSession = session
-        let task = session.dataTask(with: request)
-        self.task = task
-        task.resume()
-    }
+    private final class Run {
+        let voice: String
+        let delivery: String
+        let startedAt = Date()
+        var speed: Double
+        var sentences: [String]
+        var feedOpen: Bool
+        var take = 0
+        var fetchRound = 0
+        var requestedAudio = false
+        var nextChunk: Int
+        var boundaries: [(chunk: Int, frame: Int64)] = []
+        var levels: [Float] = []
+        var frames: Int64 = 0
+        var frame: Int64 = 0
+        var fetching = false
+        var failure: SpeechFailure?
+        var paused = false
+        var sounding = false
+        var heard = false
+        var announcedChunk: Int?
+        var movedAt = Date()
 
-    func cancel() {
-        task?.cancel()
-        urlSession?.invalidateAndCancel()
-        task = nil
-        urlSession = nil
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else {
-            fail("TTS request failed: invalid response.")
-            completionHandler(.cancel)
-            return
+        init(voice: String, delivery: String, speed: Double, sentences: [String],
+             feedOpen: Bool, nextChunk: Int) {
+            self.voice = voice
+            self.delivery = delivery
+            self.speed = speed
+            self.sentences = sentences
+            self.feedOpen = feedOpen
+            self.nextChunk = nextChunk
         }
 
-        if (200...299).contains(http.statusCode) {
-            completionHandler(.allow)
-            return
-        }
-
-        failedStatusCode = http.statusCode
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if failedStatusCode != nil {
-            errorResponseData.append(data)
-            return
-        }
-        DispatchQueue.main.async {
-            self.onPCMData?(self.requestID, data)
+        var fetchedEverything: Bool {
+            !fetching && (failure != nil || (!feedOpen && nextChunk >= sentences.count))
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        defer {
-            urlSession?.finishTasksAndInvalidate()
-            urlSession = nil
-            self.task = nil
-        }
+    private static let lookaheadFrames = Int64(30 * SpeechOutput.sampleRate)
+    private static let levelBytes = 2_400
+    private static var abandonedOutputs: [SpeechOutput] = []
 
-        if let error = error as NSError? {
-            if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
-                return
-            }
-            fail("TTS request failed: \(error.localizedDescription)")
-            return
-        }
-
-        if let statusCode = failedStatusCode {
-            let message = errorMessage(from: errorResponseData)
-                ?? HTTPURLResponse.localizedString(forStatusCode: statusCode)
-            fail("TTS request failed (\(statusCode)): \(message)")
-            return
-        }
-
-        DispatchQueue.main.async {
-            self.onFinished?(self.requestID)
-        }
-    }
-
-    private func fail(_ message: String) {
-        DispatchQueue.main.async {
-            self.onFailure?(self.requestID, message)
-        }
-    }
-
-    private func errorMessage(from data: Data?) -> String? {
-        guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let error = json["error"] as? [String: Any],
-              let message = error["message"] as? String else {
-            return nil
-        }
-        return message
-    }
-}
-
-final class TTSController: NSObject {
     var onStatusChanged: ((TTSStatusSnapshot) -> Void)?
+    var onQueuedChunkChanged: ((Int, Int) -> Void)?
+    var onQueuedSpeechFinished: (() -> Void)?
+    var onFailure: ((String) -> Void)?
+    private(set) var lastOutcome: Outcome?
 
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    private let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: TTSSampleRate, channels: TTSChannels)!
-    private var activeRequestID = UUID()
-    private var currentRequest: TTSRequest?
-    private var currentStreamSession: TTSPCMStreamSession?
-    private var currentCacheURL: URL?
-    private var currentAudioSource: TTSAudioSource = .none
-    private var currentPCMData = Data()
-    private var pendingPCMData = Data()
-    private var speechChunks: [String] = []
-    private var activeSpeechChunkIndex = 0
-    private var speechCacheURL: URL?
-    private var speechAPIKey = ""
-    // Live feed: text arrives incrementally (agent replies) — chunks are
-    // appended while earlier ones fetch/play, and completion waits for
-    // endLiveSpeech() instead of the last queued chunk.
-    private var liveFeedActive = false
-    private var awaitingLiveText = false
-    private var playbackTimer: Timer?
-    private var scheduledBufferCount = 0
-    private var streamCompleted = false
-    private var livePlaybackStarted = false
-    private var isPlaybackPaused = false
-    private var playbackBaseFrameOffset: AVAudioFramePosition = 0
-    private var cachedTotalFrames: AVAudioFramePosition = 0
-    private var engineConfigured = false
+    private let stream: SpeechStream
+    private let makeOutput: () -> SpeechOutput
+    private let outputPatience: TimeInterval
+    private let interruptionGrace: TimeInterval
+    private var output: SpeechOutput
+    private var run: Run?
+    private var interrupted: Run?
+    private var interruptionExpiry: DispatchWorkItem?
+    private var takes = 0
+    private var watchdog: Timer?
+    private var wakeObserver: NSObjectProtocol?
     private(set) var status = TTSStatusSnapshot(
-        phase: .idle,
-        message: "Idle",
-        currentTime: 0,
-        duration: 0,
-        hasAudio: false,
-        isCached: false
-    )
+        phase: .idle, message: "Idle", currentTime: 0, duration: 0, hasAudio: false)
 
-    override init() {
-        super.init()
+    init(stream: SpeechStream = SpeechStream(),
+         makeOutput: @escaping () -> SpeechOutput = { SpeechOutput() },
+         outputPatience: TimeInterval = 5,
+         interruptionGrace: TimeInterval = 2) {
+        self.stream = stream
+        self.makeOutput = makeOutput
+        self.outputPatience = outputPatience
+        self.interruptionGrace = interruptionGrace
+        output = makeOutput()
+        listen(to: output)
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.run == nil else { return }
+            self.stream.disconnect()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.warm() }
+        }
     }
 
     deinit {
-        shutdown()
+        wakeObserver.map(NSWorkspace.shared.notificationCenter.removeObserver)
+        watchdog?.invalidate()
     }
 
     func shutdown() {
         stop()
-        engine.stop()
+        stream.disconnect()
     }
 
-    func speak(request: TTSRequest) throws {
-        let normalized = request.normalized()
-        guard !normalized.text.isEmpty else {
-            throw TTSError.emptyText
-        }
-        guard let apiKey = KeychainStore.shared.loadOpenAIAPIKey(), !apiKey.isEmpty else {
-            throw TTSError.missingAPIKey
-        }
-
-        if normalized == currentRequest,
-           currentStreamSession != nil || !currentPCMData.isEmpty || currentCacheURL != nil {
-            if playerNode.isPlaying || currentStreamSession != nil, !isPlaybackPaused {
-                pause()
-                return
-            }
-            try resumeCurrentAudio()
-            return
-        }
-
-        let requestID = UUID()
-        activeRequestID = requestID
-        discardCurrentAudio()
-        currentRequest = normalized
-        playbackBaseFrameOffset = 0
-
-        let cacheURL = cacheURL(for: normalized)
-        currentCacheURL = nil
-
-        if FileManager.default.fileExists(atPath: cacheURL.path) {
-            currentCacheURL = cacheURL
-            try playCachedAudio(from: cacheURL, startAtFrame: 0, autoPlay: true)
-            return
-        }
-
-        speechChunks = splitSpeechInput(normalized.text)
-        activeSpeechChunkIndex = 0
-        speechCacheURL = cacheURL
-        speechAPIKey = apiKey
-        try startSpeechChunk(at: 0)
+    func warm() {
+        stream.warm(model: CurrentTTSModel)
     }
 
-    private func startSpeechChunk(at index: Int) throws {
-        guard let currentRequest,
-              index >= 0,
-              index < speechChunks.count,
-              !speechAPIKey.isEmpty else {
-            throw TTSError.invalidAudio
-        }
+    var queuedSpeechActive: Bool { run != nil }
+    var queuedSpeed: Double? { run?.speed }
+    var queuedSentences: [String] { run?.sentences ?? [] }
+    var isPaused: Bool { run?.paused == true }
+    var queuedChunkIndex: Int? { run.map(chunkUnderPlayhead) }
 
-        let cacheURL = speechCacheURL  // nil for live-fed speech (not cacheable)
-        activeSpeechChunkIndex = index
-        let chunkRequest = TTSRequest(
-            text: speechChunks[index],
-            voice: currentRequest.voice,
-            speed: currentRequest.speed,
-            instructions: currentRequest.instructions
-        )
-
-        let urlRequest = try makeOpenAIURLRequest(for: chunkRequest, apiKey: speechAPIKey)
-        let session = TTSPCMStreamSession(requestID: activeRequestID, request: urlRequest)
-        session.onPCMData = { [weak self] requestID, data in
-            self?.appendLivePCM(requestID: requestID, data: data)
-        }
-        session.onFailure = { [weak self] requestID, message in
-            DispatchQueue.main.async {
-                self?.fail(requestID: requestID, message: message)
-            }
-        }
-        session.onFinished = { [weak self] requestID in
-            DispatchQueue.main.async {
-                self?.finishLiveStream(requestID: requestID, cacheURL: cacheURL)
-            }
-        }
-
-        currentStreamSession = session
-        currentAudioSource = .live
-        try ensureAudioEngineStarted()
-        refreshPlaybackStatus()
-        session.start()
-        if queuedSpeechActive {
-            // Record where this sentence BEGINS in the PCM stream; the
-            // announcement itself waits for the playhead to get there.
-            queuedChunkFrames.append((chunk: index, frame: Int64(currentPCMFrameCount())))
-            announceQueuedPlaybackChunkIfChanged()
-        }
+    var transportPlayback: TransportPlayback {
+        guard let run else { return .idle }
+        if run.paused { return .paused }
+        return run.heard ? .playing : .starting
     }
-
-    func pause() {
-        guard currentRequest != nil else { return }
-
-        let currentFrame = playbackFramePosition()
-        isPlaybackPaused = true
-        stopPlaybackTimer()
-        playerNode.stop()
-        playerNode.reset()
-        scheduledBufferCount = 0
-        playbackBaseFrameOffset = currentFrame
-
-        if currentStreamSession != nil {
-            let totalFrames = currentPCMFrameCount()
-            let pausedFrame = max(0, min(currentFrame, totalFrames))
-            let byteOffset = Int(pausedFrame) * TTSBytesPerFrame
-            if byteOffset < currentPCMData.count {
-                pendingPCMData = Data(currentPCMData[byteOffset...])
-            } else {
-                pendingPCMData.removeAll()
-            }
-            currentAudioSource = .live
-            setStatus(.ready, "Paused")
-            return
-        }
-
-        if currentCacheURL != nil {
-            currentAudioSource = .cache
-            setStatus(.ready, "Paused")
-            return
-        }
-
-        setStatus(.idle, "Paused")
-    }
-
-    func stop() {
-        if currentStreamSession != nil {
-            activeRequestID = UUID()
-            currentStreamSession?.cancel()
-            currentStreamSession = nil
-            clearSpeechPlan()
-            stopPlaybackTimer()
-            playerNode.stop()
-            playerNode.reset()
-            scheduledBufferCount = 0
-            pendingPCMData.removeAll()
-            streamCompleted = false
-            isPlaybackPaused = false
-            playbackBaseFrameOffset = 0
-
-            if currentCacheURL != nil {
-                currentAudioSource = .cache
-                setStatus(.ready, "Ready")
-            } else {
-                currentRequest = nil
-                currentCacheURL = nil
-                currentAudioSource = .none
-                currentPCMData.removeAll()
-                cachedTotalFrames = 0
-                setStatus(.idle, "Stopped")
-            }
-            return
-        }
-
-        guard playerNode.isPlaying || scheduledBufferCount > 0 || currentCacheURL != nil else {
-            currentRequest = nil
-            currentCacheURL = nil
-            currentAudioSource = .none
-            currentPCMData.removeAll()
-            pendingPCMData.removeAll()
-            clearSpeechPlan()
-            streamCompleted = false
-            cachedTotalFrames = 0
-            isPlaybackPaused = false
-            playbackBaseFrameOffset = 0
-            setStatus(.idle, "Idle")
-            return
-        }
-
-        stopPlaybackTimer()
-        playerNode.stop()
-        playerNode.reset()
-        scheduledBufferCount = 0
-        isPlaybackPaused = false
-        playbackBaseFrameOffset = 0
-
-        if currentCacheURL != nil {
-            currentAudioSource = .cache
-            setStatus(.ready, "Ready")
-        } else {
-            currentRequest = nil
-            currentAudioSource = .none
-            currentPCMData.removeAll()
-            pendingPCMData.removeAll()
-            clearSpeechPlan()
-            streamCompleted = false
-            cachedTotalFrames = 0
-            setStatus(.idle, "Stopped")
-        }
-    }
-
-    func seek(to seconds: Double) {
-        // A queued run has no seekable cache — map the position onto the
-        // sentence it falls in and skip there (VF-48: seek unit = sentence).
-        if queuedSpeechActive {
-            let frame = Int64(max(0, seconds) * TTSSampleRate)
-            if let chunk = QueuedPlayback.chunk(atFrame: frame, boundaries: queuedChunkFrames) {
-                skipQueuedSpeech(to: chunk)
-            }
-            return
-        }
-        guard let currentCacheURL else { return }
-        let targetFrame = AVAudioFramePosition(max(0, min(seconds * TTSSampleRate, Double(cachedTotalFrames))))
-        do {
-            try playCachedAudio(from: currentCacheURL, startAtFrame: targetFrame, autoPlay: false)
-            setStatus(.ready, "Ready")
-        } catch {
-            setStatus(.error, error.localizedDescription)
-        }
-    }
-
-    // ── Queued sentence playback — the session player (ticket VF-48) ──
-    // The player speaks a session stack as a queue of SENTENCES riding the
-    // existing chunk chain, so skips are exact: skip = jump to another
-    // chunk index. No whole-queue cache is written (a skipped-through run
-    // isn't coherent audio).
-
-    /// True while a sentence queue is the thing playing.
-    private(set) var queuedSpeechActive = false
-    /// Fired when the PLAYHEAD crosses into a sentence: (index, count).
-    /// Generation runs ahead of playback — everything user-visible keys off
-    /// this, never off which sentence is currently streaming in.
-    var onQueuedChunkChanged: ((Int, Int) -> Void)?
-    /// Fired once when the queue's last sentence finished playing naturally.
-    var onQueuedSpeechFinished: (() -> Void)?
-    /// (chunk, first frame of that chunk in the accumulated PCM stream).
-    private var queuedChunkFrames: [(chunk: Int, frame: Int64)] = []
-    private var lastAnnouncedQueuedChunk: Int?
 
     func beginQueuedSpeech(sentences: [String], voice: String, speed: Double,
                            instructions: String, startAt index: Int = 0) throws {
-        guard let apiKey = KeychainStore.shared.loadOpenAIAPIKey(), !apiKey.isEmpty else {
-            throw TTSError.missingAPIKey
-        }
-        guard !sentences.isEmpty else { throw TTSError.emptyText }
-        activeRequestID = UUID()
-        discardCurrentAudio()
-        currentRequest = TTSRequest(text: sentences.joined(separator: " "),
-                                    voice: voice, speed: speed,
-                                    instructions: instructions).normalized()
-        playbackBaseFrameOffset = 0
-        speechChunks = sentences
-        speechCacheURL = nil
-        speechAPIKey = apiKey
-        queuedSpeechActive = true
-        queuedChunkFrames = []
-        lastAnnouncedQueuedChunk = nil
-        try startSpeechChunk(at: max(0, min(index, sentences.count - 1)))
+        guard sentences.contains(where: SpeechPrompt.isSpeakable) else { throw TTSError.emptyText }
+        try begin(sentences: sentences, feedOpen: false, voice: voice, speed: speed,
+                  instructions: instructions, startAt: max(0, min(index, sentences.count - 1)))
     }
 
-    /// Jump to another sentence — the transport's skip and the waveform's
-    /// drag both land here. Position is kept by the caller per sentence.
-    func skipQueuedSpeech(to index: Int) {
-        guard queuedSpeechActive, index >= 0, index < speechChunks.count else { return }
-        activeRequestID = UUID()          // orphan the in-flight stream
-        currentStreamSession?.cancel()
-        currentStreamSession = nil
-        stopPlaybackTimer()
-        playerNode.stop()
-        playerNode.reset()
-        scheduledBufferCount = 0
-        pendingPCMData.removeAll()
-        currentPCMData.removeAll()
-        livePlaybackStarted = false
-        isPlaybackPaused = false
-        streamCompleted = false
-        playbackBaseFrameOffset = 0
-        queuedChunkFrames = []
-        lastAnnouncedQueuedChunk = nil
-        awaitingLiveText = false
-        do {
-            try startSpeechChunk(at: index)
-        } catch {
-            setStatus(.error, error.localizedDescription)
-        }
-    }
-
-    /// Speed is baked into generation, so a change applies from the NEXT
-    /// sentence (±0.1 steps from the strip's chip).
-    func setQueuedSpeed(_ speed: Double) {
-        guard queuedSpeechActive, var request = currentRequest else { return }
-        request.speed = max(0.25, min(4.0, speed))
-        currentRequest = request.normalized()
-    }
-
-    var queuedSpeed: Double? { queuedSpeechActive ? currentRequest?.speed : nil }
-    /// The sentence under the PLAYHEAD — what skips and the UI key off.
-    var queuedChunkIndex: Int? {
-        guard queuedSpeechActive else { return nil }
-        return playbackQueuedChunk() ?? activeSpeechChunkIndex
-    }
-    /// The queue's sentences as they exist right now — the single source of
-    /// truth for karaoke on live-fed (still growing) queues.
-    var queuedSentences: [String] { queuedSpeechActive ? speechChunks : [] }
-    var isPaused: Bool { isPlaybackPaused }
-
-    private func playbackQueuedChunk() -> Int? {
-        QueuedPlayback.chunk(atFrame: Int64(playbackFramePosition()),
-                             boundaries: queuedChunkFrames)
-    }
-
-    private func announceQueuedPlaybackChunkIfChanged() {
-        guard queuedSpeechActive, let chunk = playbackQueuedChunk(),
-              chunk != lastAnnouncedQueuedChunk else { return }
-        lastAnnouncedQueuedChunk = chunk
-        onQueuedChunkChanged?(chunk, speechChunks.count)
-    }
-
-    /// One toggle, never two controls (VF-48): pause retains position.
-    func togglePause() {
-        guard currentRequest != nil else { return }
-        if isPlaybackPaused {
-            try? resumeCurrentAudio()
-        } else {
-            pause()
-        }
-    }
-
-    /// RMS envelope (0…1 per bucket) of the audio generated since the last
-    /// skip — the strip waveform's bars.
-    func audioEnvelope(buckets: Int) -> [Float] {
-        guard buckets > 0, !currentPCMData.isEmpty else { return [] }
-        var result = [Float](repeating: 0, count: buckets)
-        currentPCMData.withUnsafeBytes { raw in
-            let samples = raw.bindMemory(to: Int16.self)
-            guard !samples.isEmpty else { return }
-            let per = max(1, samples.count / buckets)
-            for bucket in 0..<buckets {
-                let start = bucket * per
-                guard start < samples.count else { break }
-                let end = min(samples.count, start + per)
-                var accumulated: Float = 0
-                var count = 0
-                var i = start
-                while i < end {          // subsample — the bars are visual
-                    accumulated += abs(Float(samples[i]))
-                    count += 1
-                    i += 64
-                }
-                result[bucket] = min(1, (accumulated / Float(max(1, count))) / 16_384.0)
-            }
-        }
-        return result
-    }
-
-    private func appendLivePCM(requestID: UUID, data: Data) {
-        guard requestID == activeRequestID else { return }
-        currentPCMData.append(data)
-        pendingPCMData.append(data)
-        if isPlaybackPaused {
-            setStatus(.ready, "Paused")
-            return
-        }
-        schedulePendingLiveAudioIfPossible()
-
-        let canStart = livePlaybackStarted || canStartLivePlayback()
-        if !playerNode.isPlaying && scheduledBufferCount > 0 && canStart {
-            livePlaybackStarted = true
-            playerNode.play()
-            startPlaybackTimer()
-            setStatus(.playing, playbackMessage())
-        } else if playerNode.isPlaying {
-            setStatus(.playing, playbackMessage())
-        } else {
-            setStatus(.generating, generationMessage())
-        }
-    }
-
-    private func finishLiveStream(requestID: UUID, cacheURL: URL?) {
-        guard requestID == activeRequestID else { return }
-        currentStreamSession = nil
-        if !isPlaybackPaused {
-            schedulePendingLiveAudioIfPossible(flushAll: true)
-        }
-
-        let nextIndex = activeSpeechChunkIndex + 1
-        if nextIndex < speechChunks.count {
-            do {
-                try startSpeechChunk(at: nextIndex)
-            } catch {
-                fail(requestID: requestID, message: error.localizedDescription)
-            }
-            return
-        }
-
-        // Live feed still open — keep the plan alive and wait for more text.
-        if liveFeedActive {
-            awaitingLiveText = true
-            refreshPlaybackStatus()
-            return
-        }
-
-        guard !currentPCMData.isEmpty else {
-            setStatus(.error, TTSError.invalidAudio.localizedDescription)
-            return
-        }
-
-        streamCompleted = true
-        // A sentence queue may still seek/skip while paused. Keep its key
-        // only until playback finishes or the run is stopped; non-queued
-        // cached speech can release it immediately.
-        if !queuedSpeechActive { speechAPIKey = "" }
-        speechCacheURL = nil
-        if let cacheURL {
-            do {
-                let wavData = makeWAVData(from: currentPCMData)
-                try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try wavData.write(to: cacheURL, options: .atomic)
-                currentCacheURL = cacheURL
-                cachedTotalFrames = AVAudioFramePosition(currentPCMData.count / TTSBytesPerFrame)
-                refreshPlaybackStatus()
-            } catch {
-                vflog("tts cache write failed: \(error)")
-            }
-        }
-
-        if scheduledBufferCount == 0 {
-            stopPlaybackTimer()
-            setStatus(.ready, isPlaybackPaused ? "Paused" : "Ready")
-        }
-    }
-
-    // ── Live-fed speech (speak an agent reply while it streams) ──
-
-    /// Prepare the engine to speak text that will arrive incrementally via
-    /// `feedLiveSpeech`. Playback starts as soon as the first chunk's audio
-    /// arrives; call `endLiveSpeech()` once the text source is done.
     func beginLiveSpeech(voice: String, speed: Double, instructions: String) throws {
-        guard let apiKey = KeychainStore.shared.loadOpenAIAPIKey(), !apiKey.isEmpty else {
-            throw TTSError.missingAPIKey
-        }
-        activeRequestID = UUID()
-        discardCurrentAudio()
-        currentRequest = TTSRequest(text: " ", voice: voice, speed: speed, instructions: instructions).normalized()
-        playbackBaseFrameOffset = 0
-        speechChunks = []
-        activeSpeechChunkIndex = 0
-        speechCacheURL = nil
-        speechAPIKey = apiKey
-        liveFeedActive = true
-        awaitingLiveText = true
-        // A live feed IS a sentence queue that happens to still be growing
-        // (VF-48 unification): boundaries, playhead announcements, skip,
-        // pause and speed all behave exactly like beginQueuedSpeech.
-        queuedSpeechActive = true
-        queuedChunkFrames = []
-        lastAnnouncedQueuedChunk = nil
-        currentAudioSource = .live
-        setStatus(.generating, "Waiting for reply…")
+        try begin(sentences: [], feedOpen: true, voice: voice, speed: speed,
+                  instructions: instructions, startAt: 0)
     }
 
     func feedLiveSpeech(_ text: String) {
-        guard liveFeedActive else { return }
+        guard let run, run.feedOpen else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        speechChunks.append(trimmed)
-        if awaitingLiveText, currentStreamSession == nil {
-            awaitingLiveText = false
-            do {
-                try startSpeechChunk(at: speechChunks.count - 1)
-            } catch {
-                fail(requestID: activeRequestID, message: error.localizedDescription)
-            }
-        }
+        run.sentences.append(trimmed)
+        fetchNext(run)
     }
 
     func endLiveSpeech() {
-        guard liveFeedActive else { return }
-        liveFeedActive = false
-        // If a chunk is still fetching, finishLiveStream finalizes when it ends.
-        guard awaitingLiveText, currentStreamSession == nil else { return }
-        awaitingLiveText = false
-        guard !currentPCMData.isEmpty else {
-            clearSpeechPlan()
-            currentRequest = nil
-            currentAudioSource = .none
-            setStatus(.idle, "Idle")
+        guard let run, run.feedOpen else { return }
+        run.feedOpen = false
+        if run.sentences.isEmpty { return end(.stopped) }
+        settleFetch(run)
+    }
+
+    func pause() {
+        guard let run, !run.paused else { return }
+        run.paused = true
+        run.sounding = false
+        output.setPaused(true, take: run.take)
+        publish()
+    }
+
+    func togglePause() {
+        guard let run else { return }
+        guard run.paused else { return pause() }
+        run.paused = false
+        run.movedAt = Date()
+        output.setPaused(false, take: run.take)
+        publish()
+    }
+
+    func stop() {
+        discardInterrupted()
+        end(.stopped)
+    }
+
+    func interrupt() {
+        guard let run else { return }
+        discardInterrupted()
+        output.setPaused(true, take: run.take)
+        interrupted = run
+        self.run = nil
+        stopWatchdog()
+        publish()
+        let expiry = DispatchWorkItem { [weak self] in self?.discardInterrupted() }
+        interruptionExpiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + interruptionGrace, execute: expiry)
+    }
+
+    func reinstateInterrupted() -> TransportPlayback? {
+        guard run == nil, let returning = interrupted else { return nil }
+        interruptionExpiry?.cancel()
+        interrupted = nil
+        run = returning
+        let before = transportPlayback
+        returning.paused = true
+        returning.sounding = false
+        startWatchdog()
+        publish()
+        return before
+    }
+
+    func seek(to seconds: Double) {
+        guard let run else { return }
+        let frame = Int64(max(0, seconds) * SpeechOutput.sampleRate)
+        if let chunk = QueuedPlayback.chunk(atFrame: frame, boundaries: run.boundaries) {
+            skipQueuedSpeech(to: chunk)
+        }
+    }
+
+    func skipQueuedSpeech(to index: Int) {
+        guard let run, run.sentences.indices.contains(index) else { return }
+        run.paused = false
+        run.movedAt = Date()
+        run.announcedChunk = nil
+        if let boundary = run.boundaries.first(where: { $0.chunk == index }) {
+            run.frame = boundary.frame
+            takes += 1
+            output.seek(to: boundary.frame, take: run.take, newTake: takes)
+            run.take = takes
+            announceChunk(run)
+        } else {
+            startTake(run, at: index)
+        }
+        publish()
+    }
+
+    func setQueuedSpeed(_ speed: Double) {
+        guard let run else { return }
+        run.speed = max(0.25, min(4.0, speed))
+        output.setRate(run.speed)
+    }
+
+    func audioEnvelope(buckets: Int) -> [Float] {
+        guard buckets > 0, let levels = run?.levels, !levels.isEmpty else { return [] }
+        return (0..<buckets).map { bucket in
+            let start = bucket * levels.count / buckets
+            let end = max(start + 1, (bucket + 1) * levels.count / buckets)
+            return levels[start..<end].reduce(0, +) / Float(end - start)
+        }
+    }
+
+    private func begin(sentences: [String], feedOpen: Bool, voice: String, speed: Double,
+                       instructions: String, startAt index: Int) throws {
+        guard stream.hasKey else { throw TTSError.missingAPIKey }
+        stop()
+        let request = TTSRequest(text: "", voice: voice, speed: speed, instructions: instructions).normalized()
+        let next = Run(voice: request.voice, delivery: request.instructions, speed: request.speed,
+                       sentences: sentences, feedOpen: feedOpen, nextChunk: index)
+        run = next
+        lastOutcome = nil
+        startWatchdog()
+        startTake(next, at: index)
+        if run === next { publish() }
+    }
+
+    private func startTake(_ run: Run, at chunk: Int) {
+        stream.cancel()
+        takes += 1
+        run.take = takes
+        run.fetchRound += 1
+        run.requestedAudio = false
+        run.nextChunk = chunk
+        run.boundaries = []
+        run.levels = []
+        run.frames = 0
+        run.frame = 0
+        run.fetching = false
+        run.failure = nil
+        run.sounding = false
+        output.begin(take: run.take, rate: run.speed)
+        fetchNext(run)
+    }
+
+    private func fetchNext(_ run: Run) {
+        guard !run.fetching, run.failure == nil,
+              run.frames - run.frame < Self.lookaheadFrames else { return }
+        while run.nextChunk < run.sentences.count {
+            let chunk = run.nextChunk
+            run.nextChunk += 1
+            run.boundaries.append((chunk: chunk, frame: run.frames))
+            announceChunk(run)
+            guard SpeechPrompt.isSpeakable(run.sentences[chunk]) else { continue }
+            run.fetching = true
+            run.requestedAudio = true
+            let round = run.fetchRound
+            let line = SpeechLine(text: run.sentences[chunk], voice: run.voice,
+                                  delivery: run.delivery, model: CurrentTTSModel)
+            stream.speak(line) { [weak self, weak run] event in
+                guard let self, let run, run.fetchRound == round else { return }
+                self.receive(event, for: run)
+            }
             return
         }
-        streamCompleted = true
-        if scheduledBufferCount == 0 {
-            stopPlaybackTimer()
-            setStatus(.ready, isPlaybackPaused ? "Paused" : "Ready")
+        settleFetch(run)
+    }
+
+    private func receive(_ event: SpeechStream.Event, for run: Run) {
+        switch event {
+        case .audio(let data):
+            if run.frames <= run.frame { run.movedAt = Date() }
+            run.frames += Int64(data.count / SpeechOutput.bytesPerFrame)
+            run.levels += Self.levels(of: data)
+            output.append(data, take: run.take)
+            if run === self.run { publish() }
+        case .finished:
+            run.fetching = false
+            fetchNext(run)
+        case .failed(let failure):
+            vflog("tts: \(failure)")
+            run.fetching = false
+            run.failure = failure
+            settleFetch(run)
+        }
+    }
+
+    private func settleFetch(_ run: Run) {
+        guard run.fetchedEverything else { return }
+        if run.frames == 0, run === self.run {
+            let failure = run.failure ?? (run.requestedAudio ? .nothingSpoken : nil)
+            end(failure.map(Outcome.failed) ?? .finished)
         } else {
-            refreshPlaybackStatus()
+            run.movedAt = Date()
+            output.setComplete(true, take: run.take)
         }
     }
 
-    private func makeOpenAIURLRequest(for request: TTSRequest, apiKey: String) throws -> URLRequest {
-        var body: [String: Any] = [
-            "model": CurrentTTSModel,
-            // gpt-4o-mini-tts reliably swallows the last words of its input
-            // (verified by transcribing its own output: a final short
-            // sentence was missing from the generated audio entirely). The
-            // trailing ellipsis is sacrificial padding — the truncation eats
-            // it instead of the real ending, and it is never voiced.
-            "input": request.text + "\n\n…",
-            "voice": request.voice,
-            "response_format": "pcm",
-            "speed": request.speed,
-        ]
-        if !request.instructions.isEmpty {
-            body["instructions"] = request.instructions
-        }
-
-        let url: URL
-#if VOICE_FLOW_QA
-        if let raw = ProcessInfo.processInfo.environment["VOICE_FLOW_QA_TTS_URL"],
-           let fixtureURL = URL(string: raw) {
-            url = fixtureURL
-        } else {
-            url = URL(string: "https://api.openai.com/v1/audio/speech")!
-        }
-#else
-        url = URL(string: "https://api.openai.com/v1/audio/speech")!
-#endif
-        var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = 120
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return urlRequest
-    }
-
-    private func ensureAudioEngineStarted() throws {
-        guard !engineConfigured else {
-            if !engine.isRunning {
-                try engine.start()
-            }
-            return
-        }
-
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
-        try engine.start()
-        engineConfigured = true
-    }
-
-    private func schedulePendingLiveAudioIfPossible(flushAll: Bool = false) {
-        let chunkBytes = Int(TTSLiveChunkFrames) * TTSBytesPerFrame
-        while pendingPCMData.count >= chunkBytes || (flushAll && !pendingPCMData.isEmpty) {
-            let take = flushAll ? pendingPCMData.count : chunkBytes
-            let chunk = Data(pendingPCMData.prefix(take))
-            pendingPCMData.removeFirst(take)
-            schedulePCMChunk(chunk)
-        }
-    }
-
-    private func schedulePCMChunk(_ data: Data) {
-        let frames = data.count / TTSBytesPerFrame
-        guard frames > 0 else { return }
-
-        let frameCount = AVAudioFrameCount(frames)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: frameCount),
-              let channel = buffer.floatChannelData?[0] else {
-            return
-        }
-
-        buffer.frameLength = frameCount
-        data.withUnsafeBytes { rawBuffer in
-            let samples = rawBuffer.bindMemory(to: Int16.self)
-            guard samples.count >= frames else { return }
-            for i in 0..<frames {
-                channel[i] = Float(samples[i]) / 32768.0
-            }
-        }
-
-        scheduledBufferCount += 1
-        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.handleScheduledBufferPlayed()
+    private func listen(to output: SpeechOutput) {
+        output.onEvent = { [weak self] take, event in
+            guard let self, let run = self.run, run.take == take else { return }
+            switch event {
+            case .progress(let frame, let sounding): self.advance(run, to: frame, sounding: sounding)
+            case .drained: self.end(run.failure.map(Outcome.failed) ?? .finished)
             }
         }
     }
 
-    private func handleScheduledBufferPlayed() {
-        scheduledBufferCount = max(0, scheduledBufferCount - 1)
-        if scheduledBufferCount == 0, streamCompleted || currentAudioSource == .cache {
-            stopPlaybackTimer()
-            let queueFinished = queuedSpeechActive && streamCompleted
-            queuedSpeechActive = queuedSpeechActive && !queueFinished
-            // Finished MUST fire before the .ready status: both handlers hop
-            // to main in order, and the status side settles consumption —
-            // if it runs first the finish handler finds no context and the
-            // last push never marks spoken (kept resurfacing as unread).
-            if queueFinished {
-                speechAPIKey = ""
-                onQueuedSpeechFinished?()
-            }
-            setStatus(.ready, "Ready")
-        } else {
-            refreshPlaybackStatus()
+    private func advance(_ run: Run, to frame: Int64, sounding: Bool) {
+        guard !run.paused else { return }
+        if frame > run.frame { run.movedAt = Date() }
+        run.frame = frame
+        run.sounding = sounding
+        if sounding, !run.heard {
+            run.heard = true
+            vflog("tts: first sound after \(Int(Date().timeIntervalSince(run.startedAt) * 1_000)) ms")
+        }
+        announceChunk(run)
+        fetchNext(run)
+        guard run === self.run else { return }
+        publish()
+    }
+
+    private func chunkUnderPlayhead(_ run: Run) -> Int {
+        QueuedPlayback.chunk(atFrame: run.frame, boundaries: run.boundaries) ?? run.nextChunk
+    }
+
+    private func announceChunk(_ run: Run) {
+        let chunk = chunkUnderPlayhead(run)
+        guard run === self.run, run.sentences.indices.contains(chunk), chunk != run.announcedChunk else { return }
+        run.announcedChunk = chunk
+        onQueuedChunkChanged?(chunk, run.sentences.count)
+    }
+
+    private func end(_ outcome: Outcome) {
+        guard let ended = run else { return }
+        run = nil
+        stopWatchdog()
+        stream.cancel()
+        output.end(take: ended.take)
+        lastOutcome = outcome
+        vflog("tts: \(outcome)")
+        switch outcome {
+        case .finished:
+            onQueuedSpeechFinished?()
+            publish()
+        case .stopped:
+            publish()
+        case .failed(let failure):
+            publish(failure: failure)
+            onFailure?(failure.message)
         }
     }
 
-    private func refreshPlaybackStatus() {
-        announceQueuedPlaybackChunkIfChanged()
-        let duration = currentDuration()
-        let currentTime = currentPlaybackTime()
-        let hasAudio = !currentPCMData.isEmpty || currentCacheURL != nil
+    private func discardInterrupted() {
+        interruptionExpiry?.cancel()
+        guard let discarded = interrupted else { return }
+        interrupted = nil
+        stream.cancel()
+        output.end(take: discarded.take)
+        lastOutcome = .stopped
+        vflog("tts: stopped by a recording")
+    }
 
+    private func startWatchdog() {
+        stopWatchdog()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.checkOutput() }
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
+        run?.movedAt = Date()
+    }
+
+    private func stopWatchdog() {
+        watchdog?.invalidate()
+        watchdog = nil
+    }
+
+    private func checkOutput() {
+        guard let run, !run.paused, run.frame < run.frames || run.fetchedEverything,
+              Date().timeIntervalSince(run.movedAt) > outputPatience else { return }
+        output.onEvent = nil
+        output.end(take: run.take)
+        Self.abandonedOutputs.append(output)
+        output = makeOutput()
+        listen(to: output)
+        end(.failed(.soundOutput))
+    }
+
+    private func publish(failure: SpeechFailure? = nil) {
         let phase: TTSPlaybackPhase
         let message: String
-        if isPlaybackPaused {
-            phase = hasAudio ? .ready : .idle
-            message = hasAudio ? "Paused" : "Idle"
-        } else if playerNode.isPlaying {
-            phase = .playing
-            message = playbackMessage()
-        } else if currentStreamSession != nil {
-            phase = .generating
-            message = generationMessage()
+        if let failure {
+            (phase, message) = (.error, failure.message)
+        } else if let run {
+            if run.paused {
+                (phase, message) = (.ready, "Paused")
+            } else if run.sounding {
+                (phase, message) = (.playing, "Speaking \(chunkUnderPlayhead(run) + 1)/\(run.sentences.count)")
+            } else {
+                (phase, message) = (.generating, run.sentences.isEmpty ? "Waiting for reply…" : "Preparing speech…")
+            }
         } else {
-            phase = hasAudio ? .ready : .idle
-            message = hasAudio ? "Ready" : "Idle"
+            (phase, message) = (.idle, "Idle")
         }
-
         status = TTSStatusSnapshot(
             phase: phase,
             message: message,
-            currentTime: currentTime,
-            duration: duration,
-            hasAudio: hasAudio,
-            isCached: currentCacheURL != nil
-        )
+            currentTime: Double(run?.frame ?? 0) / SpeechOutput.sampleRate,
+            duration: Double(run?.frames ?? 0) / SpeechOutput.sampleRate,
+            hasAudio: (run?.frames ?? 0) > 0)
         onStatusChanged?(status)
     }
 
-    private func fail(requestID: UUID, message: String) {
-        guard requestID == activeRequestID else { return }
-        currentStreamSession?.cancel()
-        currentStreamSession = nil
-        clearSpeechPlan()
-        stopPlaybackTimer()
-        playerNode.stop()
-        playerNode.reset()
-        scheduledBufferCount = 0
-        streamCompleted = false
-        isPlaybackPaused = false
-        setStatus(.error, message)
-    }
-
-    private func setStatus(_ phase: TTSPlaybackPhase, _ message: String) {
-        status = TTSStatusSnapshot(
-            phase: phase,
-            message: message,
-            currentTime: currentPlaybackTime(),
-            duration: currentDuration(),
-            hasAudio: !currentPCMData.isEmpty || currentCacheURL != nil,
-            isCached: currentCacheURL != nil
-        )
-        onStatusChanged?(status)
-    }
-
-    private func resumeCurrentAudio() throws {
-        isPlaybackPaused = false
-        if currentCacheURL != nil && (scheduledBufferCount == 0 || currentAudioSource == .cache) {
-            try playCachedAudio(from: currentCacheURL!, startAtFrame: playbackFramePosition() >= cachedTotalFrames - 1 ? 0 : playbackFramePosition(), autoPlay: true)
-            return
+    private static func levels(of data: Data) -> [Float] {
+        stride(from: 0, to: data.count, by: levelBytes).map { start in
+            let slice = data.dropFirst(start).prefix(levelBytes)
+            let samples = slice.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+            let total = samples.reduce(Float(0)) { $0 + abs(Float($1)) }
+            return min(1, total / Float(max(1, samples.count)) / 16_384)
         }
-
-        if scheduledBufferCount == 0 && !pendingPCMData.isEmpty {
-            schedulePendingLiveAudioIfPossible(flushAll: streamCompleted)
-        }
-
-        guard scheduledBufferCount > 0 || currentStreamSession != nil else {
-            throw TTSError.invalidAudio
-        }
-
-        if scheduledBufferCount > 0 && (livePlaybackStarted || canStartLivePlayback()) {
-            livePlaybackStarted = true
-            playerNode.play()
-            startPlaybackTimer()
-        }
-        refreshPlaybackStatus()
-    }
-
-    private func playbackMessage() -> String {
-        switch currentAudioSource {
-        case .live:
-            if speechChunks.count > 1 {
-                return "Speaking \(activeSpeechChunkIndex + 1)/\(speechChunks.count)"
-            }
-            return "Speaking live stream"
-        case .cache:
-            return "Speaking cached audio"
-        case .none:
-            return "Speaking"
-        }
-    }
-
-    private func generationMessage() -> String {
-        if speechChunks.count > 1 {
-            return "Streaming speech \(activeSpeechChunkIndex + 1)/\(speechChunks.count)…"
-        }
-        return "Streaming speech…"
-    }
-
-    private func splitSpeechInput(_ text: String) -> [String] {
-        var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard remaining.count > OpenAITTSInputCharacterLimit else {
-            return remaining.isEmpty ? [] : [remaining]
-        }
-
-        var chunks: [String] = []
-        while remaining.count > OpenAITTSInputCharacterLimit {
-            let targetOffset = min(OpenAITTSChunkTargetCharacterLimit, remaining.count)
-            let targetIndex = remaining.index(remaining.startIndex, offsetBy: targetOffset)
-            let splitIndex = bestSpeechSplitIndex(in: remaining, before: targetIndex)
-            let chunk = String(remaining[..<splitIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !chunk.isEmpty {
-                chunks.append(chunk)
-            }
-            remaining = String(remaining[splitIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        if !remaining.isEmpty {
-            chunks.append(remaining)
-        }
-        return chunks
-    }
-
-    private func bestSpeechSplitIndex(in text: String, before targetIndex: String.Index) -> String.Index {
-        let minimumOffset = min(OpenAITTSChunkTargetCharacterLimit / 2, max(text.count - 1, 0))
-        let minimumIndex = text.index(text.startIndex, offsetBy: minimumOffset)
-        let preferredRange = minimumIndex..<targetIndex
-        let separators = ["\n\n", "\n", ". ", "! ", "? ", "; ", ": ", ", "]
-
-        for separator in separators {
-            if let range = text.range(of: separator, options: .backwards, range: preferredRange) {
-                return range.upperBound
-            }
-        }
-
-        if let range = text.range(of: " ", options: .backwards, range: text.startIndex..<targetIndex) {
-            return range.upperBound
-        }
-        return targetIndex
-    }
-
-    private func canStartLivePlayback() -> Bool {
-        if streamCompleted || currentStreamSession == nil {
-            return true
-        }
-
-        let receivedFrames = AVAudioFramePosition(currentPCMData.count / TTSBytesPerFrame)
-        let playedFrames = min(playbackFramePosition(), receivedFrames)
-        let bufferedFrames = max(0, receivedFrames - playedFrames)
-        return bufferedFrames >= TTSLiveStartupFrames
-    }
-
-    private func playCachedAudio(from url: URL, startAtFrame: AVAudioFramePosition, autoPlay: Bool) throws {
-        try ensureAudioEngineStarted()
-
-        let file = try AVAudioFile(forReading: url)
-        cachedTotalFrames = file.length
-        let clampedStartFrame = min(max(startAtFrame, 0), max(file.length - 1, 0))
-        let remainingFrames = max(file.length - clampedStartFrame, 0)
-        let frameCount = AVAudioFrameCount(remainingFrames)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: frameCount) else {
-            throw TTSError.invalidAudio
-        }
-
-        file.framePosition = clampedStartFrame
-        try file.read(into: buffer, frameCount: frameCount)
-
-        playerNode.stop()
-        playerNode.reset()
-        stopPlaybackTimer()
-        scheduledBufferCount = 0
-        playbackBaseFrameOffset = clampedStartFrame
-        currentAudioSource = .cache
-        currentCacheURL = url
-        isPlaybackPaused = false
-
-        if currentPCMData.isEmpty {
-            currentPCMData = Data(count: Int(file.length) * TTSBytesPerFrame)
-        }
-
-        if buffer.frameLength == 0 {
-            setStatus(.ready, "Ready")
-            return
-        }
-
-        scheduledBufferCount = 1
-        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.handleScheduledBufferPlayed()
-            }
-        }
-
-        if autoPlay {
-            playerNode.play()
-            startPlaybackTimer()
-            setStatus(.playing, playbackMessage())
-        } else {
-            setStatus(.ready, "Ready")
-        }
-    }
-
-    private func discardCurrentAudio() {
-        currentStreamSession?.cancel()
-        currentStreamSession = nil
-        clearSpeechPlan()
-        stopPlaybackTimer()
-        playerNode.stop()
-        playerNode.reset()
-        scheduledBufferCount = 0
-        currentCacheURL = nil
-        currentAudioSource = .none
-        currentPCMData.removeAll()
-        pendingPCMData.removeAll()
-        streamCompleted = false
-        livePlaybackStarted = false
-        isPlaybackPaused = false
-        playbackBaseFrameOffset = 0
-        cachedTotalFrames = 0
-    }
-
-    private func clearSpeechPlan() {
-        queuedSpeechActive = false
-        queuedChunkFrames.removeAll()
-        lastAnnouncedQueuedChunk = nil
-        speechChunks.removeAll()
-        activeSpeechChunkIndex = 0
-        speechCacheURL = nil
-        speechAPIKey = ""
-        liveFeedActive = false
-        awaitingLiveText = false
-    }
-
-    private func currentPCMFrameCount() -> AVAudioFramePosition {
-        AVAudioFramePosition(currentPCMData.count / TTSBytesPerFrame)
-    }
-
-    private func playbackFramePosition() -> AVAudioFramePosition {
-        guard engineConfigured, playerNode.engine != nil else {
-            return playbackBaseFrameOffset
-        }
-        guard let renderTime = playerNode.lastRenderTime,
-              let playerTime = playerNode.playerTime(forNodeTime: renderTime) else {
-            return playbackBaseFrameOffset
-        }
-        // playerTime ticks at ITS reported rate (often the device's 44.1/48k),
-        // while every boundary and byte offset here is in 24k PCM frames —
-        // normalize, or positions run ~2x ahead of the audio (VF-48 QA:
-        // the karaoke outran the voice).
-        let rate = playerTime.sampleRate > 0 ? playerTime.sampleRate : TTSSampleRate
-        let frames = Double(playerTime.sampleTime) * TTSSampleRate / rate
-        return playbackBaseFrameOffset + AVAudioFramePosition(frames.rounded(.down))
-    }
-
-    private func currentPlaybackTime() -> Double {
-        Double(playbackFramePosition()) / TTSSampleRate
-    }
-
-    private func currentDuration() -> Double {
-        let frameCount = currentCacheURL != nil ? cachedTotalFrames : AVAudioFramePosition(currentPCMData.count / TTSBytesPerFrame)
-        return Double(frameCount) / TTSSampleRate
-    }
-
-    private func startPlaybackTimer() {
-        stopPlaybackTimer()
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            self?.refreshPlaybackStatus()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        playbackTimer = timer
-    }
-
-    private func stopPlaybackTimer() {
-        playbackTimer?.invalidate()
-        playbackTimer = nil
-    }
-
-    private func makeWAVData(from pcm: Data) -> Data {
-        let dataSize = UInt32(pcm.count)
-        let byteRate = UInt32(TTSSampleRate) * UInt32(TTSChannels) * UInt32(TTSBytesPerFrame)
-        let blockAlign = UInt16(TTSChannels) * UInt16(TTSBytesPerFrame)
-        let chunkSize = 36 + dataSize
-
-        var wav = Data()
-        wav.append(contentsOf: Array("RIFF".utf8))
-        wav.append(littleEndianBytes(chunkSize))
-        wav.append(contentsOf: Array("WAVE".utf8))
-        wav.append(contentsOf: Array("fmt ".utf8))
-        wav.append(littleEndianBytes(UInt32(16)))
-        wav.append(littleEndianBytes(UInt16(1)))
-        wav.append(littleEndianBytes(UInt16(TTSChannels)))
-        wav.append(littleEndianBytes(UInt32(TTSSampleRate)))
-        wav.append(littleEndianBytes(byteRate))
-        wav.append(littleEndianBytes(blockAlign))
-        wav.append(littleEndianBytes(UInt16(16)))
-        wav.append(contentsOf: Array("data".utf8))
-        wav.append(littleEndianBytes(dataSize))
-        wav.append(pcm)
-        return wav
-    }
-
-    private func littleEndianBytes<T: FixedWidthInteger>(_ value: T) -> Data {
-        var le = value.littleEndian
-        return withUnsafeBytes(of: &le) { Data($0) }
-    }
-
-    private func cacheURL(for request: TTSRequest) -> URL {
-        let payload = [
-            CurrentTTSModel,
-            request.voice,
-            String(format: "%.3f", request.speed),
-            request.instructions,
-            request.text,
-        ].joined(separator: "\n")
-        let digest = SHA256.hash(data: Data(payload.utf8))
-        let filename = digest.map { String(format: "%02x", $0) }.joined() + ".wav"
-        return cacheDirectory().appendingPathComponent(filename)
-    }
-
-    private func cacheDirectory() -> URL {
-        let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
-        let dir = baseDir
-            .appendingPathComponent("com.voiceflow.app", isDirectory: true)
-            .appendingPathComponent("tts", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
     }
 }
 

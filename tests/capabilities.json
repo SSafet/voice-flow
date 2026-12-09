@@ -1554,6 +1554,17 @@
       ]
     },
     {
+      "id": "TTS-11",
+      "area": "tts",
+      "name": "Every read-aloud ends finished, stopped or failed with a visible message, and one press silences it",
+      "kind": "new",
+      "risk": "high",
+      "tests": [
+        "tests/speech_playback/main.swift",
+        "tests/player/main.swift"
+      ]
+    },
+    {
       "id": "RUN-13",
       "area": "runtime",
       "name": "Stage an app-side OpenCode update only from a publisher-checksummed asset, never a downgrade",
@@ -1653,6 +1664,16 @@
       "risk": "high",
       "tests": [
         "tests/workspace_ui/main.swift"
+      ]
+    },
+    {
+      "id": "QA-06",
+      "area": "quality",
+      "name": "A test build cannot send keys, clipboard writes, sound or focus to the user's apps",
+      "kind": "new",
+      "risk": "critical",
+      "tests": [
+        "tests/desktop_isolation/main.swift"
       ]
     },
     {

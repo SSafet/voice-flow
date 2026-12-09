@@ -28,6 +28,9 @@ paragraph for the busiest backgrounds. Switch with the header's Aa button,
 renderer share the layout manager and the same inset, so a note does not
 shift on commit. Annotation text editors own
 isolated undo managers that are cleared before detaching; canvas Undo/Redo
-routes to live text while typing and to completed marks otherwise. Marks,
-in-flight strokes, and text drafts save atomically to `annotations.json` on
-change and restore as click-through marks on launch. Clear discards drafts too.
+routes to live text while typing and to completed marks otherwise. Finished
+marks and text drafts save atomically to `annotations.json` on
+change and restore as click-through marks on launch. Each display has its own
+panel, canvas and undo history. A dictation takes the marks of the display drawn
+on last, and they come back if nothing was sent. Shift does not constrain a
+shape while Control is held, because those are the Dictate keys. Clear discards drafts too.

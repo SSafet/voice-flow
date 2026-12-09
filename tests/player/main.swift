@@ -108,3 +108,39 @@ expect(PushSpeechSelection.selection(for: []).indices.isEmpty,
        "empty stack selects nothing")
 
 print("push selection tests passed")
+
+func transport(_ playback: TransportPlayback, presses: Int) -> [TransportGesture.Action] {
+    var gesture = TransportGesture()
+    var state = playback
+    var actions: [TransportGesture.Action] = []
+    func perform(_ action: TransportGesture.Action?) {
+        guard let action else { return }
+        actions.append(action)
+        switch action {
+        case .read: state = .starting
+        case .pause: state = .paused
+        case .resume, .skip: state = .playing
+        case .stop: state = .idle
+        }
+    }
+    for _ in 0..<presses {
+        perform(gesture.pressed(state))
+        perform(gesture.released())
+    }
+    perform(gesture.settled())
+    return actions
+}
+
+var firstPress = TransportGesture()
+expect(firstPress.pressed(.playing) == .pause, "one press silences on key down")
+expect(firstPress.heldDown(.paused) == .stop && firstPress.released() == nil, "holding stops")
+expect(transport(.idle, presses: 1) == [.read], "one press reads without waiting")
+expect(transport(.idle, presses: 2) == [.read], "a double press while idle reads once")
+expect(transport(.starting, presses: 1) == [.stop], "a press before any sound cancels")
+expect(transport(.playing, presses: 1) == [.pause], "one press pauses")
+expect(transport(.playing, presses: 2) == [.pause, .skip(1)], "two presses go to the next sentence")
+expect(transport(.playing, presses: 3) == [.pause, .skip(-1)], "three presses go back")
+expect(transport(.paused, presses: 1) == [.resume], "one press resumes")
+expect(transport(.paused, presses: 2) == [.resume, .pause, .skip(1)], "two presses from pause go to the next sentence")
+
+print("transport gesture tests passed")

@@ -2,8 +2,10 @@
 
 A native macOS menu-bar app for **voice dictation**, **text-to-speech**, and an
 **on-device screen agent**. The UI is hand-built AppKit (with a couple of SwiftUI
-windows); dictation transcription runs in a bundled Python backend driven over a
-subprocess pipe.
+windows). Dictation goes to OpenAI from Swift; the optional on-device models run
+in a bundled Python backend driven over a subprocess pipe. How a dictation is
+recorded, sent, pasted and recovered: docs/architecture/dictation.md (read before
+changing capture, transcription or paste).
 
 ## Conventions
 
@@ -218,8 +220,9 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
 - **Toggle Dictate to Inbox** (double-press): the same Dictate pipeline with
   external delivery disabled, so the result is kept in Dictations/Inbox.
 - **Dictate + snapshot** (hold): Dictate plus one screenshot frozen at hotkey
-  release. Outside a conversation it pastes a prompt containing the saved
-  local image path.
+  release. Outside a conversation it pastes the words, then the image.
+- **Draw while dictating**: the Annotate keys join a running dictation, and the
+  words arrive with the marked-up screenshot.
 - **Continuous dictate + snapshots** (toggle): records the mic continuously
   and buffers deduped screenshots (`CaptureScheduler`, plus a forced shot
   whenever annotate mode ends); on stop, everything becomes a **capture
@@ -227,8 +230,8 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
   route.
 - Overlapping bindings use longest-match precedence: if a modifier-only
   capture hotkey is held and a configured chord extends it (for example
-  `Control+Shift` → `Control+Shift+1`), the prefix run is discarded and only
-  the longer capability starts (`HotkeyPrecedence` / `HotkeyManager.onCancel`).
+  `Control+Shift` → `Control+Shift+1`), a prefix run held for
+  less than 0.6 s is discarded and only the longer capability starts (`HotkeyPrecedence` / `HotkeyManager.onCancel`).
 - Routing is capability-first: `CaptureRun` (`swift/CaptureRouting.swift`)
   freezes a UUID, visible conversation, pending interaction, and explicit
   paste target when capture begins. Screenshot/transcription callbacks join by
@@ -278,7 +281,7 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
 - With voice replies on (speaker toggle), `AgentReplySpeaker` (`swift/TTS.swift`)
   cuts the streaming reply at sentence boundaries into
   `TTSController.beginLiveSpeech/feedLiveSpeech/endLiveSpeech`, so speech starts
-  before the reply finishes. The read-aloud hotkey doubles as *stop speech*;
+  before the reply finishes. A press of the read-aloud hotkey pauses speech, a hold stops it;
   starting any recording barges in and silences playback.
 - Escape commits a pending annotation text note, then exits annotate mode; it
   stays the panic button while the agent is acting.
@@ -430,7 +433,8 @@ The deterministic checks are `--unit --only cloud_sync` and
 synthetic integration check documented in that proof file.
 
 - `settings.json` — `UserSettings` (hotkeys, TTS voice/speed/instructions, agent model, …).
-- `annotations.json` — versioned annotation marks and in-flight work for crash recovery.
+- `annotations.json` — versioned annotation marks and text drafts for crash recovery.
+- `pending-audio/` — every recording until its words are delivered (`PendingAudioStore`).
 - `dictations.json` — dictation history (`[HistoryEntry]`, JSON), written by
   `DictationsView` on each new dictation (render cap 60, store cap 200). Survives restarts.
 - `messages.json` — every agent push (`[AgentMessageEntry]`: time, session,

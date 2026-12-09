@@ -64,6 +64,32 @@ enum AnnotationItem {
     case number(value: Int, center: CGPoint, color: NSColor, diameter: CGFloat)
     case text(string: String, origin: CGPoint, color: NSColor, fontSize: CGFloat, width: CGFloat,
               style: AnnotationTextStyle)
+
+    var anchor: CGPoint {
+        switch self {
+        case let .stroke(points, _, _), let .highlight(points, _, _): return points.last ?? .zero
+        case let .shape(_, from, to, _, _): return CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
+        case let .number(_, center, _, _): return center
+        case let .text(_, origin, _, _, _, _): return origin
+        }
+    }
+
+    func moved(by offset: CGPoint) -> AnnotationItem {
+        func move(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x + offset.x, y: point.y + offset.y) }
+        switch self {
+        case let .stroke(points, color, width):
+            return .stroke(points: points.map(move), color: color, width: width)
+        case let .highlight(points, color, width):
+            return .highlight(points: points.map(move), color: color, width: width)
+        case let .shape(kind, from, to, color, width):
+            return .shape(kind: kind, from: move(from), to: move(to), color: color, width: width)
+        case let .number(value, center, color, diameter):
+            return .number(value: value, center: move(center), color: color, diameter: diameter)
+        case let .text(string, origin, color, fontSize, width, style):
+            return .text(string: string, origin: move(origin), color: color, fontSize: fontSize,
+                         width: width, style: style)
+        }
+    }
 }
 
 /// Plain, versioned data: never archive AppKit views or their undo targets.
@@ -132,13 +158,25 @@ final class AnnotationStore {
     }
 }
 
+struct AnnotationDrawing {
+    let display: DisplayContext
+    let marks: CGImage
+    fileprivate let items: [AnnotationItem]
+}
+
 final class AnnotationOverlay {
     var onEditingChanged: ((Bool) -> Void)?
     var onSaveError: (() -> Void)?
 
+    private struct Surface {
+        let display: DisplayContext
+        let panel: OverlayPanel
+        let canvas: AnnotationCanvas
+    }
+
     private(set) var isEditing = false
-    private var panel: OverlayPanel?
-    private var canvas: AnnotationCanvas?
+    private var surfaces: [Surface] = []
+    private weak var lastUsedCanvas: AnnotationCanvas?
     private var toolbar: AnnotationToolbar?
     private let store: AnnotationStore
     private var reportedSaveFailure = false
@@ -148,9 +186,13 @@ final class AnnotationOverlay {
         do {
             let restored = try store.load()
             if !restored.isEmpty {
-                ensurePanel()
-                canvas?.items = restored
-                canvas?.needsDisplay = true
+                prepareSurfaces()
+                for item in restored {
+                    let home = surfaces.first { $0.canvas.bounds.contains(item.moved(by: offset(of: $0, by: -1)).anchor) }
+                        ?? surfaces.first
+                    if let home { home.canvas.items.append(item.moved(by: offset(of: home, by: -1))) }
+                }
+                showMarks()
                 vflog("annotate: restored \(restored.count) marks")
             }
         } catch {
@@ -162,10 +204,17 @@ final class AnnotationOverlay {
         }
     }
 
+    private func offset(of surface: Surface, by sign: CGFloat) -> CGPoint {
+        let desktop = DisplayTopology.virtualFrame(for: surfaces.map(\.display.frame))
+        return CGPoint(x: sign * (surface.display.frame.minX - desktop.minX),
+                       y: sign * (desktop.maxY - surface.display.frame.maxY))
+    }
+
     private func save() {
-        guard let canvas else { return }
         do {
-            try store.save(canvas.recoverableItems)
+            try store.save(surfaces.flatMap { surface in
+                surface.canvas.recoverableItems.map { $0.moved(by: offset(of: surface, by: 1)) }
+            })
             reportedSaveFailure = false
         } catch {
             if !reportedSaveFailure {
@@ -176,7 +225,7 @@ final class AnnotationOverlay {
         }
     }
 
-    var hasContent: Bool { !(canvas?.items.isEmpty ?? true) }
+    var hasContent: Bool { surfaces.contains { !$0.canvas.items.isEmpty } }
 
     func toggleEditing() {
         if isEditing { endEditing() } else { beginEditing() }
@@ -185,91 +234,150 @@ final class AnnotationOverlay {
     func beginEditing() {
         guard !isEditing else { return }
         vflog("annotate: beginEditing")
-        ensurePanel()
+        prepareSurfaces()
         isEditing = true
-        panel?.ignoresMouseEvents = false
-        canvas?.isEditing = true
+        for surface in surfaces {
+            surface.panel.ignoresMouseEvents = false
+            surface.canvas.isEditing = true
+            surface.panel.orderFrontRegardless()
+        }
         showToolbar()
-        panel?.makeKeyAndOrderFront(nil)
-        if let canvas { panel?.makeFirstResponder(canvas) }
-        vflog("annotate: overlay visible=\(panel?.isVisible ?? false) frame=\(panel?.frame ?? .zero)")
+        let pointed = DisplayTopology.underMouse?.id
+        Desktop.focus((surfaces.first { $0.display.id == pointed } ?? surfaces.first)?.panel)
         onEditingChanged?(true)
     }
 
     func endEditing() {
         guard isEditing else { return }
         isEditing = false
-        canvas?.commitPendingText()
-        canvas?.isEditing = false
-        panel?.ignoresMouseEvents = true
         toolbar?.hide()
-        if !hasContent {
-            panel?.orderOut(nil)
+        for surface in surfaces {
+            surface.canvas.completeMark()
+            surface.canvas.isEditing = false
+            surface.panel.ignoresMouseEvents = true
+            surface.panel.orderOut(nil)
         }
+        showMarks()
         onEditingChanged?(false)
     }
 
+    private func showMarks() {
+        for surface in surfaces {
+            surface.canvas.needsDisplay = true
+            if surface.canvas.items.isEmpty {
+                surface.panel.orderOut(nil)
+            } else {
+                surface.panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    var windowNumbers: Set<Int> {
+        Set((surfaces.map(\.panel) + [toolbar?.panel].compactMap { $0 }).map(\.windowNumber))
+    }
+
+    func takeDrawing() -> AnnotationDrawing? {
+        surfaces.forEach { $0.canvas.completeMark() }
+        let drawn = surfaces.filter { !$0.canvas.items.isEmpty }
+        guard let surface = drawn.first(where: { $0.canvas === lastUsedCanvas }) ?? drawn.first,
+              let marks = surface.canvas.image(scale: surface.display.backingScaleFactor) else { return nil }
+        let drawing = AnnotationDrawing(display: surface.display, marks: marks, items: surface.canvas.items)
+        surface.canvas.replaceItems([])
+        if !isEditing { showMarks() }
+        return drawing
+    }
+
+    func putBack(_ drawing: AnnotationDrawing) {
+        guard let surface = surfaces.first(where: { $0.display.id == drawing.display.id }) else { return }
+        surface.canvas.replaceItems(drawing.items + surface.canvas.items)
+        if !isEditing { showMarks() }
+    }
+
     func clear() {
-        canvas?.clear()
-        if !isEditing {
-            panel?.orderOut(nil)
-        }
+        surfaces.forEach { $0.canvas.clear() }
+        if !isEditing { showMarks() }
     }
 
-    private func ensurePanel() {
-        // One canvas across the virtual desktop keeps a single undo stack and
-        // allows drawing on any attached display without changing context.
-        let frame = DisplayTopology.virtualFrame
-
-        if let panel {
-            panel.setFrame(frame, display: true)
-            panel.orderFront(nil)
-            return
+    private func prepareSurfaces() {
+        let displays = DisplayTopology.displays
+        guard displays != surfaces.map(\.display) else { return }
+        let previous = surfaces
+        surfaces = displays.map { display in
+            let known = previous.first { $0.display.id == display.id }
+            let panel = known?.panel ?? makePanel()
+            let canvas = known?.canvas ?? makeCanvas()
+            panel.contentView = canvas
+            panel.setFrame(display.frame, display: false)
+            panel.makeFirstResponder(canvas)
+            return Surface(display: display, panel: panel, canvas: canvas)
         }
-
-        let newPanel = OverlayPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered, defer: false
-        )
-        newPanel.onEscape = { [weak self] in self?.endEditing() }
-        newPanel.level = .floating
-        newPanel.isOpaque = false
-        newPanel.backgroundColor = .clear
-        newPanel.hasShadow = false
-        newPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-        newPanel.ignoresMouseEvents = true
-        newPanel.isReleasedWhenClosed = false
-
-        let newCanvas = AnnotationCanvas(frame: NSRect(origin: .zero, size: frame.size))
-        newCanvas.onRequestEndEditing = { [weak self] in self?.endEditing() }
-        newCanvas.onContentChanged = { [weak self] in self?.save() }
-        newCanvas.onSelectionChanged = { [weak self] in self?.syncToolbar() }
-        newPanel.contentView = newCanvas
-
-        panel = newPanel
-        canvas = newCanvas
-        newPanel.orderFront(nil)
+        previous.filter { old in !displays.contains { $0.id == old.display.id } }.forEach { $0.panel.close() }
     }
+
+    private func makePanel() -> OverlayPanel {
+        let panel = OverlayPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
+        panel.onEscape = { [weak self] in self?.endEditing() }
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        panel.ignoresMouseEvents = true
+        panel.isReleasedWhenClosed = false
+        return panel
+    }
+
+    private func makeCanvas() -> AnnotationCanvas {
+        let canvas = AnnotationCanvas(frame: .zero)
+        canvas.onRequestEndEditing = { [weak self] in self?.endEditing() }
+        canvas.onContentChanged = { [weak self] in self?.save() }
+        canvas.onSelectionChanged = { [weak self, weak canvas] in canvas.map { self?.shareSelection(of: $0) } }
+        canvas.onMouseDown = { [weak self, weak canvas] in
+            guard let self, let canvas else { return }
+            self.lastUsedCanvas = canvas
+            self.surfaces.forEach { if $0.canvas !== canvas { $0.canvas.commitPendingText() } }
+        }
+        return canvas
+    }
+
+#if VOICE_FLOW_QA
+    func qaDrag(from start: NSPoint, to end: NSPoint, tool: AnnotationTool) {
+        guard let surface = surfaces.first else { return }
+        surface.canvas.tool = tool
+        for (type, point) in [(NSEvent.EventType.leftMouseDown, start), (.leftMouseDragged, end), (.leftMouseUp, end)] {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [.control, .shift], timestamp: 0,
+                               windowNumber: surface.panel.windowNumber, context: nil, eventNumber: 1,
+                               clickCount: 1, pressure: 1).map(surface.panel.sendEvent)
+        }
+    }
+#endif
+
+    private func shareSelection(of source: AnnotationCanvas) {
+        for canvas in surfaces.map(\.canvas) where canvas !== source {
+            if canvas.tool != source.tool { canvas.tool = source.tool }
+            if canvas.color != source.color { canvas.color = source.color }
+            if canvas.size != source.size { canvas.size = source.size }
+            if canvas.textStyle != source.textStyle { canvas.textStyle = source.textStyle }
+        }
+        toolbar?.sync(tool: source.tool, color: source.color, size: source.size)
+    }
+
+    private var activeCanvas: AnnotationCanvas? { lastUsedCanvas ?? surfaces.first?.canvas }
 
     private func showToolbar() {
         if toolbar == nil {
             toolbar = AnnotationToolbar()
-            toolbar?.onToolChanged = { [weak self] tool in self?.canvas?.tool = tool }
-            toolbar?.onColorChanged = { [weak self] color in self?.canvas?.color = color }
-            toolbar?.onSizeChanged = { [weak self] size in self?.canvas?.size = size }
-            toolbar?.onUndo = { [weak self] in self?.canvas?.undo() }
-            toolbar?.onRedo = { [weak self] in self?.canvas?.redo(nil) }
+            toolbar?.onToolChanged = { [weak self] tool in self?.activeCanvas?.tool = tool }
+            toolbar?.onColorChanged = { [weak self] color in self?.activeCanvas?.color = color }
+            toolbar?.onSizeChanged = { [weak self] size in self?.activeCanvas?.size = size }
+            toolbar?.onUndo = { [weak self] in self?.activeCanvas?.undo() }
+            toolbar?.onRedo = { [weak self] in self?.activeCanvas?.redo(nil) }
             toolbar?.onClear = { [weak self] in self?.clear() }
             toolbar?.onDone = { [weak self] in self?.endEditing() }
         }
         toolbar?.show()
-        syncToolbar()
-    }
-
-    private func syncToolbar() {
-        guard let canvas else { return }
-        toolbar?.sync(tool: canvas.tool, color: canvas.color, size: canvas.size)
+        activeCanvas.map(shareSelection)
     }
 }
 
@@ -416,6 +524,7 @@ final class AnnotationCanvas: NSView, NSUserInterfaceValidations {
         }
     }
     var onRequestEndEditing: (() -> Void)?
+    var onMouseDown: (() -> Void)?
     var onContentChanged: (() -> Void)?
     /// Tool, colour, or size changed (from a key or programmatically).
     var onSelectionChanged: (() -> Void)?
@@ -440,14 +549,8 @@ final class AnnotationCanvas: NSView, NSUserInterfaceValidations {
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
-    // Include in-flight work in every atomic checkpoint. After relaunch a draft
-    // is restored as a normal note, without resurrecting an NSTextView.
     var recoverableItems: [AnnotationItem] {
         var result = items
-        if activeStroke.count > 1 { result.append(makeFreehandItem(activeStroke)) }
-        if let shape = activeShape, let item = makeShapeItem(from: shape.from, to: shape.to) {
-            result.append(item)
-        }
         if let editor = textEditor, !editor.string.isEmpty {
             result.append(.text(string: editor.string, origin: textEditorOrigin,
                                 color: editor.textColor ?? color,
@@ -535,6 +638,7 @@ final class AnnotationCanvas: NSView, NSUserInterfaceValidations {
 
     override func mouseDown(with event: NSEvent) {
         guard isEditing else { return }
+        onMouseDown?()
         commitPendingText()
         let point = convert(event.locationInWindow, from: nil)
         switch tool {
@@ -560,41 +664,37 @@ final class AnnotationCanvas: NSView, NSUserInterfaceValidations {
         let point = convert(event.locationInWindow, from: nil)
         moveCursor(to: point)
         if let shape = activeShape {
-            let constrained = event.modifierFlags.contains(.shift)
+            let constrained = Self.constrains(event)
             activeShape = (shape.from, constrained ? Self.constrain(from: shape.from, to: point, kind: tool.shapeKind) : point)
             needsDisplay = true
-            onContentChanged?()
             return
         }
         guard !activeStroke.isEmpty else { return }
         activeStroke.append(point)
         needsDisplay = true
-        onContentChanged?()
     }
 
     override func mouseUp(with event: NSEvent) {
         guard isEditing else { return }
         let point = convert(event.locationInWindow, from: nil)
         if let shape = activeShape {
-            let end = event.modifierFlags.contains(.shift)
+            let end = Self.constrains(event)
                 ? Self.constrain(from: shape.from, to: point, kind: tool.shapeKind) : point
             activeShape = nil
             if hypot(end.x - shape.from.x, end.y - shape.from.y) >= 3, let item = makeShapeItem(from: shape.from, to: end) {
                 append(item)
             } else {
                 needsDisplay = true
-                onContentChanged?()
             }
             return
         }
         guard !activeStroke.isEmpty else { return }
-        activeStroke.append(point)
-        if activeStroke.count > 1 {
-            append(makeFreehandItem(activeStroke))
-        }
+        append(makeFreehandItem(activeStroke + [point]))
         activeStroke = []
-        needsDisplay = true
-        onContentChanged?()
+    }
+
+    private static func constrains(_ event: NSEvent) -> Bool {
+        event.modifierFlags.contains(.shift) && !event.modifierFlags.contains(.control)
     }
 
     private func makeFreehandItem(_ points: [CGPoint]) -> AnnotationItem {
@@ -706,6 +806,28 @@ final class AnnotationCanvas: NSView, NSUserInterfaceValidations {
         redoStack.removeAll()
         needsDisplay = true
         onContentChanged?()
+    }
+
+    func replaceItems(_ replacement: [AnnotationItem]) {
+        items = replacement
+        undoStack.removeAll()
+        redoStack.removeAll()
+        needsDisplay = true
+        onContentChanged?()
+    }
+
+    func image(scale: CGFloat) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: Int(bounds.width * scale), height: Int(bounds.height * scale),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.translateBy(x: 0, y: bounds.height * scale)
+        context.scaleBy(x: scale, y: -scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        items.forEach(render)
+        NSGraphicsContext.restoreGraphicsState()
+        return context.makeImage()
     }
 
     // ── Text entry ──────────────────────────────────────
@@ -855,6 +977,15 @@ final class AnnotationCanvas: NSView, NSUserInterfaceValidations {
         editor.sizeToFit()
         layoutTextChrome()
         onContentChanged?()
+    }
+
+    func completeMark() {
+        if activeStroke.count > 1 { append(makeFreehandItem(activeStroke)) }
+        if let shape = activeShape, hypot(shape.to.x - shape.from.x, shape.to.y - shape.from.y) >= 3,
+           let item = makeShapeItem(from: shape.from, to: shape.to) { append(item) }
+        activeStroke = []
+        activeShape = nil
+        commitPendingText()
     }
 
     func commitPendingText() {
@@ -1492,7 +1623,7 @@ final class AnnotationToolbar {
     private static let accent = NSColor(r: 255, g: 194, b: 75)
     private static let height: CGFloat = 54
 
-    private var panel: NSPanel?
+    private(set) var panel: NSPanel?
     private var toolButtons: [AnnotationTool: NSButton] = [:]
     private var colorButtons: [NSButton] = []
     private var sizeButtons: [NSButton] = []

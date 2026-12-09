@@ -11,7 +11,6 @@ import numpy as np
 from voice_flow.transcriber import Transcriber
 from voice_flow.cleaner import Cleaner
 from voice_flow.config import SAMPLE_RATE
-from voice_flow.openai_transcriber import OpenAITranscriber
 
 
 def _read_wav(path: str) -> tuple[np.ndarray, int]:
@@ -47,7 +46,6 @@ def main():
 
     transcriber = Transcriber()
     cleaner = Cleaner()
-    openai_transcriber = OpenAITranscriber()
 
     _send({"event": "ready"})
 
@@ -79,8 +77,6 @@ def main():
             audio_path = cmd.get("audio_path", "")
             audio_b64 = cmd.get("audio_b64", "")
             skip_cleanup = cmd.get("skip_cleanup", False)
-            provider = cmd.get("provider", "openai")
-            openai_api_key = cmd.get("openai_api_key", "")
             vocabulary = cmd.get("vocabulary") or []
             wake_word = str(cmd.get("wake_word") or "").strip() or None
             consumed_path = None
@@ -102,31 +98,15 @@ def main():
                     _send({"event": "result", "request_id": request_id, "raw": "", "cleaned": ""})
                     continue
 
-                if provider == "openai":
-                    _send({"event": "status", "message": "Transcribing with OpenAI..."})
-                    raw = openai_transcriber.transcribe(
-                        audio,
-                        api_key=openai_api_key,
-                        sample_rate=sample_rate,
-                        vocabulary=vocabulary or None,
-                        wake_word=wake_word,
-                        on_retry=lambda attempt, total: _send({
-                            "event": "status", "request_id": request_id,
-                            "message": f"Transcription interrupted — retrying ({attempt}/{total})...",
-                        }),
-                    )
-                else:
-                    if not transcriber.is_loaded:
-                        _send({"event": "status", "message": "Loading STT model..."})
-                    raw = transcriber.transcribe(audio, sample_rate=sample_rate)
+                if not transcriber.is_loaded:
+                    _send({"event": "status", "message": "Loading STT model..."})
+                raw = transcriber.transcribe(audio, sample_rate=sample_rate)
 
                 if not raw:
                     _send({"event": "result", "request_id": request_id, "raw": "", "cleaned": ""})
                     continue
 
-                if provider == "openai":
-                    cleaned = raw
-                elif skip_cleanup:
+                if skip_cleanup:
                     # Basic capitalization only — no LLM round-trip
                     cleaned = raw.strip()
                     if cleaned:
@@ -147,45 +127,6 @@ def main():
                         os.unlink(consumed_path)
                     except (OSError, ValueError):
                         pass
-
-        elif action == "partial_transcribe":
-            run_id = cmd.get("run_id")
-            audio_b64 = cmd.get("audio_b64", "")
-            provider = cmd.get("provider", "openai")
-            openai_api_key = cmd.get("openai_api_key", "")
-            request_id = cmd.get("request_id", 0)
-            vocabulary = cmd.get("vocabulary") or []
-            wake_word = str(cmd.get("wake_word") or "").strip() or None
-            try:
-                sample_rate = _sample_rate(cmd)
-                if not audio_b64:
-                    _send({"event": "partial_result", "run_id": run_id, "text": "", "request_id": request_id})
-                    continue
-
-                audio = _decode_b64_pcm(audio_b64)
-                if len(audio) * 20 < sample_rate:  # < 50ms
-                    _send({"event": "partial_result", "run_id": run_id, "text": "", "request_id": request_id})
-                    continue
-
-                if provider == "openai":
-                    raw = openai_transcriber.transcribe(
-                        audio,
-                        api_key=openai_api_key,
-                        sample_rate=sample_rate,
-                        vocabulary=vocabulary or None,
-                        wake_word=wake_word,
-                        # A newer preview supersedes this one; do not hold up
-                        # the final dictation by retrying stale partial audio.
-                        max_attempts=1,
-                    )
-                else:
-                    if not transcriber.is_loaded:
-                        _send({"event": "status", "message": "Loading STT model..."})
-                    raw = transcriber.transcribe(audio, sample_rate=sample_rate)
-
-                _send({"event": "partial_result", "run_id": run_id, "text": raw or "", "request_id": request_id})
-            except Exception:
-                _send({"event": "partial_result", "run_id": run_id, "text": "", "request_id": request_id})
 
         elif action == "ping":
             _send({"event": "pong"})

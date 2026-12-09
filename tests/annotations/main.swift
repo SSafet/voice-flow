@@ -167,7 +167,6 @@ expect(selectionChanges == 5, "toolbar sync fired \(selectionChanges) times, exp
 key("r")
 canvas.mouseDown(with: mouse(.leftMouseDown, 100, 100))
 canvas.mouseDragged(with: shiftMouse(.leftMouseDragged, 200, 150))
-expect(try! store.load().count == 1, "in-flight shape missing from disk")
 canvas.mouseUp(with: shiftMouse(.leftMouseUp, 200, 150))
 if case let .shape(kind, from, to, _, width) = canvas.items[0] {
     let side = to.x - from.x  // the canvas is flipped: window y runs the other way
@@ -347,11 +346,13 @@ canvas.clear()
 canvas.onSelectionChanged = nil
 canvas.tool = .pen; canvas.size = .medium
 
-// The checkpoint includes a stroke before mouse-up, and one copy after it.
 canvas.tool = .pen
+var saves = 0
+let saveCanvas = canvas.onContentChanged
+canvas.onContentChanged = { saves += 1; saveCanvas?() }
 canvas.mouseDown(with: mouse(.leftMouseDown))
 canvas.mouseDragged(with: mouse(.leftMouseDragged, 120, 220))
-expect(try! store.load().count == 1, "in-flight stroke missing from disk")
+expect(saves == 0, "drawing must not write to disk on every mouse move")
 canvas.mouseUp(with: mouse(.leftMouseUp, 150, 250))
 expect(try! store.load().count == 1, "completed stroke was duplicated")
 if case let .stroke(points, _, _) = try store.load()[0] {
@@ -384,4 +385,58 @@ expect(recovered.count == 2, "hard-killed process lost drawings or draft")
 if case let .text(text, _, _, _, _, _) = recovered[1] {
     expect(text == "draft survived SIGKILL", "hard-killed process lost draft text")
 } else { fatalError("hard-killed draft changed kind") }
+do {
+    let dictating = AnnotationCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 400))
+    let host = NSPanel(contentRect: NSRect(x: -10000, y: -10000, width: 400, height: 400),
+                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    host.contentView = dictating
+    host.orderFrontRegardless()
+    dictating.isEditing = true
+    dictating.tool = .rect
+    dictating.color = .red
+    func drag(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat, _ flags: NSEvent.ModifierFlags) {
+        host.sendEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: flags,
+                                          timestamp: 0, windowNumber: host.windowNumber, context: nil,
+                                          eventNumber: 1, clickCount: 1, pressure: 1)!)
+    }
+    func box(_ flags: NSEvent.ModifierFlags) -> (from: CGPoint, to: CGPoint)? {
+        drag(.leftMouseDown, 50, 350, flags)
+        drag(.leftMouseDragged, 250, 300, flags)
+        drag(.leftMouseUp, 250, 300, flags)
+        guard case let .shape(_, from, to, _, _)? = dictating.items.last else { return nil }
+        return (from, to)
+    }
+    expect(box([.control, .shift])?.to == CGPoint(x: 250, y: 100),
+           "drawing with the dictation keys held must follow the pointer")
+    expect(box([.shift])?.to == CGPoint(x: 250, y: 250), "Shift alone still makes a square")
+
+    let marks = NSBitmapImageRep(cgImage: dictating.image(scale: 2)!)
+    expect(marks.pixelsWide == 800 && marks.pixelsHigh == 800, "marks are drawn at the display's scale")
+    expect(marks.colorAt(x: 300, y: 100)!.redComponent > 0.9, "a mark lands where it was drawn")
+    expect(marks.colorAt(x: 300, y: 4)!.alphaComponent == 0, "the editing frame and cursor ring are left out")
+
+    dictating.tool = .pen
+    drag(.leftMouseDown, 50, 50, [.control, .shift])
+    drag(.leftMouseDragged, 90, 90, [.control, .shift])
+    dictating.completeMark()
+    expect(dictating.items.count == 3, "a stroke still being drawn when the keys come up is in the picture")
+    drag(.leftMouseUp, 90, 90, [])
+    expect(dictating.items.count == 3, "that stroke is not added twice")
+}
+do {
+    let store = AnnotationStore(url: root.appendingPathComponent("sent.json"))
+    let lowest = DisplayTopology.displays.map(\.frame.height).min()!
+    let mark = AnnotationItem.stroke(points: [CGPoint(x: 20, y: lowest / 2), CGPoint(x: 60, y: lowest / 2)],
+                                     color: .red, width: 5)
+    try store.save([mark])
+    let overlay = AnnotationOverlay(store: store)
+    let drawing = overlay.takeDrawing()
+    expect(drawing != nil && !overlay.hasContent && (try! store.load()).isEmpty, "marks leave the screen with the dictation")
+    expect(overlay.takeDrawing() == nil, "marks are sent once")
+    overlay.putBack(drawing!)
+    expect(overlay.hasContent && (try! store.load()).first?.anchor == mark.anchor,
+           "marks come back in place when nothing was sent")
+    overlay.clear()
+}
+
 print("annotation regression tests passed (including native menu routing and SIGKILL recovery)")

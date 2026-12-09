@@ -12,8 +12,14 @@
 | `CaptureRouting.swift` | `CaptureRun`, `CaptureRouter`, `CaptureCorrelation` | Immutable per-run capability/route state and UUID-based async callback correlation. |
 | `CaptureClipboard.swift` | `CaptureClipboard` | One-item plain/HTML/RTFD serialization for copying capture text with embedded image evidence. |
 | `WindowPlacement.swift` | `PanelAnchor`, `AnchoredPanelPlacement` | Same-display pill→ChatPanel geometry with visible-frame clamping. |
-| `Core.swift` | `UserSettings`, `KeychainStore`, `HotkeyManager`, `AudioRecorder`, `BackendBridge`, `Paster`, `HotkeySpec` | Audio capture, Python STT bridge (subprocess), paste/stream into the frontmost app, settings, global hotkeys. |
-| `UI.swift` | `Theme`, `MenuBarManager`, `FloatingIndicator`, `FloatingTranscriptPanel`, `MessagesView`, `DictationsView`, `TTSView`, `HoverCardView`, `KeyRecorderButton` | Menu bar, pill, live transcript overlay, the Inbox (dictations) and Speech surfaces, and the store-only `MessagesView`. |
+| `Core.swift` | `UserSettings`, `KeychainStore`, `HotkeyManager`, `BackendBridge`, `HotkeySpec` | Settings, Keychain, global hotkeys, on-device transcription bridge (Python subprocess). |
+| `AudioRecorder.swift` | `AudioRecorder`, `RecordedAudio` | One object per recording, written to disk while it runs. |
+| `OpenAITranscriber.swift` | `OpenAITranscriber`, `TranscriptionFailure` | Sends a recording to `gpt-transcribe` and names each failure in plain words. |
+| `OpenAIBilling.swift` | `OpenAIBilling` | The error codes that mean the account is out of credits. |
+| `PendingAudio.swift` | `PendingAudioStore`, `PendingRecording` | Recordings that were not delivered yet, with their status and screenshot. |
+| `Paster.swift` | `Paster`, `PasteImage` | Pastes words and a picture into an app, and reads the selected text. |
+| `Desktop.swift` | `Desktop` | The only route to the clipboard, posted keys, focus and system sounds. Test builds are cut off from all four. |
+| `UI.swift` | `Theme`, `MenuBarManager`, `FloatingIndicator`, `MessagesView`, `DictationsView`, `TTSView`, `HoverCardView`, `KeyRecorderButton` | Menu bar, pill, the Inbox (dictations) and Speech surfaces, and the store-only `MessagesView`. |
 | `Panel.swift` | `ChatPanel`, `KeyablePanel`, `ChatTab` | The primary floating panel, its tabs, and the header; routes assistant state into `AgentsView` rather than rendering a chat itself. |
 | `ReplyBubble.swift` | `ReplyBubble` | Facade over the pill's grown surface (no window of its own) — forwards messages/asks/streaming to `FloatingIndicator`. |
 | `Capture.swift` | `CaptureStore`, `CaptureSummary`, `CaptureBundleMeta` | Capture bundles on disk (session frames + transcript) and ad-hoc screenshot saving. |
@@ -41,7 +47,9 @@
 | `Codex.swift` | `CodexExecBackend` | `codex exec --json` per-turn backend: the continuity router's one-shot classifier and the fallback when the app-server cannot start. |
 | `CodexAppServer.swift` | `CodexAppServerBackend`, `CodexAppServerProtocol`, `ProcessTree` | The default Codex backend: one long-lived `codex app-server` JSON-RPC process — thread/start + thread/resume, turn/start, streamed `item/agentMessage/delta`, request-based interrupt. A dead thread starts fresh with the canonical handoff. |
 | `ClaudeCode.swift` | `ClaudeCodeAgentRuntime`, `ClaudeCodeProtocol` | Claude-subscription turns via `claude -p` with stream-json in/out (session id per conversation, `--resume`, base64 images on stdin, `--permission-mode` from the trust profile, `--effort` from the shared ladder). |
-| `Annotation.swift` | `AnnotationOverlay` | Draw-on-screen overlay (pen + multiline text notes with size presets). |
+| `Annotation.swift` | `AnnotationOverlay` | Draw-on-screen overlay, one panel and canvas per display. `takeDrawing` hands the marks to a dictation. |
 | `Settings.swift` | `SettingsStore`, `SettingsWindowController`, `PermissionsWindowController`, `KeyRecorderView` | SwiftUI settings & permissions windows. |
 | `ScreenCapture.swift` | `ScreenCapture`, `CaptureScheduler`, `ImageUtils` | ScreenCaptureKit screenshots for the agent. |
-| `TTS.swift` | `TTSController`, `TTSRequest`, `TTSStatusSnapshot`, `AgentReplySpeaker`, `LocalAPIServer`, `OpenAITTSVoices` | Text-to-speech engine (incl. live-fed streaming speech) + a localhost HTTP control API. |
+| `TTS.swift` | `TTSController`, `TTSRequest`, `TTSStatusSnapshot`, `AgentReplySpeaker`, `LocalAPIServer`, `OpenAITTSVoices` | Text-to-speech engine: one run at a time (incl. live-fed streaming speech), ended as finished, stopped or failed + a localhost HTTP control API. |
+| `SpeechStream.swift` | `SpeechStream`, `SpeechPrompt`, `SpeechLine`, `SpeechFailure` | Verbatim reading through `gpt-realtime-2.1-mini` on one warm WebSocket, one response per sentence. |
+| `SpeechOutput.swift` | `SpeechOutput` | Plays the received samples: pause, seek, local speed change, sound-device changes. Never opens the device in a test build (`VOICE_FLOW_QA`, `VOICE_FLOW_SILENT_OUTPUT`). |
