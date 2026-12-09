@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 
 final class OpenRouterTranscriptionCatalog: ObservableObject {
     static let shared = OpenRouterTranscriptionCatalog()
@@ -27,7 +28,9 @@ final class OpenRouterTranscriptionCatalog: ObservableObject {
               keyterms: true),
     ]
 
-    @Published private(set) var models: [SpeechModel]
+    private let current: OSAllocatedUnfairLock<[SpeechModel]>
+
+    var models: [SpeechModel] { current.withLock { $0 } }
 
     private let cacheURL: URL
     private let baseURL: URL
@@ -44,7 +47,7 @@ final class OpenRouterTranscriptionCatalog: ObservableObject {
         self.session = session
         let cache = (try? Data(contentsOf: cacheURL)).flatMap { try? Self.decoder.decode(Cache.self, from: $0) }
         fetchedAt = cache?.fetchedAt
-        models = Self.models(cache?.entries ?? [])
+        current = OSAllocatedUnfairLock(initialState: Self.models(cache?.entries ?? []))
     }
 
     func refreshIfStale(now: Date = Date()) async {
@@ -57,9 +60,10 @@ final class OpenRouterTranscriptionCatalog: ObservableObject {
         let entries = await fetch()
         await MainActor.run {
             refreshing = false
-            guard let entries else { return }
+            guard let entries, !Task.isCancelled else { return }
             fetchedAt = now
-            models = Self.models(entries)
+            objectWillChange.send()
+            current.withLock { $0 = Self.models(entries) }
             if let data = try? Self.encoder.encode(Cache(fetchedAt: now, entries: entries)) {
                 try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(),
                                                          withIntermediateDirectories: true)
@@ -72,8 +76,8 @@ final class OpenRouterTranscriptionCatalog: ObservableObject {
         async let catalog = get("audio/transcriptions/models", query: nil)
         async let priced = get("models", query: [URLQueryItem(name: "output_modalities", value: "transcription")])
         let (transcription, general) = await (catalog, priced)
-        guard transcription != nil || general != nil else {
-            vflog("transcription models: OpenRouter's catalog is unreachable, keeping the known models")
+        guard let transcription, let general else {
+            vflog("transcription models: OpenRouter's catalog is not complete, keeping the known models")
             return nil
         }
         let entries = Self.entries(transcriptionCatalog: transcription, modelList: general)

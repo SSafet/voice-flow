@@ -560,7 +560,8 @@ do {
     let models = OpenRouterTranscriptionCatalog.models(entries)
     expect(models.first?.id == "openai/gpt-transcribe" && models.allSatisfy(\.streams),
            "GPT Transcribe stays first and every OpenRouter model is sent while speaking")
-    expect(models.map(\.priceLabel).contains("0.05¢ a minute") && models.map(\.priceLabel).contains("price not published"),
+    expect(models.map(\.priceLabel).contains("0.05¢ a minute") && models.map(\.priceLabel).contains("price not published")
+           && models.map(\.priceLabel).contains("free"),
            "prices read as cents a minute: \(models.map(\.priceLabel))")
 }
 
@@ -588,6 +589,20 @@ do {
     let offline = catalog()
     _ = outcome { await offline.refreshIfStale(now: Date().addingTimeInterval(2 * 24 * 3600)); return "" }
     expect(offline.models.map(\.id) == fresh.models.map(\.id), "offline, the cached catalog stays in use")
+    for missing in ["/audio/transcriptions/models", "/models"] {
+        StubHTTP.reset { call in
+            switch call.path {
+            case missing: return (503, "{}")
+            case "/audio/transcriptions/models": return (200, transcriptionCatalogJSON)
+            default: return (200, transcriptionPricesJSON)
+            }
+        }
+        let partial = catalog()
+        _ = outcome { await partial.refreshIfStale(now: Date().addingTimeInterval(2 * 24 * 3600)); return "" }
+        expect(partial.models.map(\.id) == fresh.models.map(\.id)
+               && partial.models.first?.takesSpecialWords == true,
+               "a refresh missing \(missing) keeps the cached catalog, special words included")
+    }
     try? FileManager.default.removeItem(at: cache)
     let neverFetched = catalog()
     _ = outcome { await neverFetched.refreshIfStale(); return "" }

@@ -47,7 +47,7 @@ class OpenRouterTranscriptionCatalog(
     fun model(id: String): TranscriptionModel = models.firstOrNull { it.id == id } ?: custom(id)
 
     fun choices(including: String): List<TranscriptionModel> =
-        if (models.any { it.id == including }) models else models + custom(including)
+        if ('/' !in including || models.any { it.id == including }) models else models + custom(including)
 
     fun refreshIfStale(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (fetchedAt?.let { nowMs - it < MAX_AGE_MS } == true) return false
@@ -56,6 +56,7 @@ class OpenRouterTranscriptionCatalog(
             val base = baseUrl.trimEnd('/')
             val transcription = get("$base/audio/transcriptions/models")
             val listed = get("$base/models?output_modalities=transcription")
+            if (transcription == null || listed == null) return false
             val found = entries(transcription, listed)
             if (found.isEmpty()) return false
             writeCache(Cache(nowMs, found))

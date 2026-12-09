@@ -74,6 +74,33 @@ struct TranscriptionFailure: Error, Equatable {
 }
 
 extension DictationProvider {
+    var models: [SpeechModel] {
+        switch self {
+        case .soniox:
+            return [SpeechModel(id: "stt-rt-v6", label: "Real-time v6", streams: true, dollarsPerMinute: 0.002)]
+        case .openai:
+            return [
+                SpeechModel(id: "gpt-transcribe", label: "GPT Transcribe", streams: false, dollarsPerMinute: 0.0045),
+                SpeechModel(id: "gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe", streams: false,
+                            dollarsPerMinute: 0.003),
+            ]
+        case .openRouter:
+            return OpenRouterTranscriptionCatalog.shared.models
+        case .local:
+            return [SpeechModel(id: "on-device", label: "On-device", streams: false, dollarsPerMinute: 0)]
+        }
+    }
+
+    func model(_ id: String?) -> SpeechModel {
+        if let known = models.first(where: { $0.id == id }) { return known }
+        if self == .openRouter, let id, id.contains("/") { return OpenRouterTranscriptionCatalog.custom(id) }
+        return models[0]
+    }
+
+    func choices(including chosen: SpeechModel) -> [SpeechModel] {
+        models.contains(chosen) ? models : models + [chosen]
+    }
+
     var service: String {
         switch self {
         case .soniox: return "Soniox"

@@ -485,7 +485,10 @@ private struct DictationSettingsView: View {
                                            ? "" : ". Special words are not used with this model"))
                     }
                     .pickerStyle(.menu)
-                    .task { await transcriptionModels.refreshIfStale() }
+                    .task(id: store.provider) {
+                        guard store.liveProbes, store.provider == .openRouter else { return }
+                        await transcriptionModels.refreshIfStale()
+                    }
                 }
 
                 if let account = store.provider.keyAccount {
@@ -1411,7 +1414,10 @@ struct PanelSettingsView: View {
                     }
                     .labelsHidden()
                     .frame(maxWidth: 220)
-                    .task { await transcriptionModels.refreshIfStale() }
+                    .task(id: store.provider) {
+                        guard store.liveProbes, store.provider == .openRouter else { return }
+                        await transcriptionModels.refreshIfStale()
+                    }
                 }
             }
             PanelSettingsRow(title: "Vocabulary") {

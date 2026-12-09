@@ -128,6 +128,12 @@ class OpenRouterTranscriptionCatalogTest {
         val empty = OpenRouterTranscriptionCatalog(file, base) { """{"data":[]}""" }
         assertFalse(empty.refreshIfStale(stale))
         assertEquals(expected, empty.models)
+
+        for (missing in listOf("$base/audio/transcriptions/models", "$base/models?output_modalities=transcription")) {
+            val partial = OpenRouterTranscriptionCatalog(file, base) { url -> if (url == missing) null else online()(url) }
+            assertFalse(partial.refreshIfStale(stale))
+            assertEquals(expected, partial.models)
+        }
         assertEquals(expected, OpenRouterTranscriptionCatalog(file, base, offline).models)
     }
 
@@ -149,6 +155,8 @@ class OpenRouterTranscriptionCatalogTest {
         assertEquals(TranscriptionModel("acme/custom-stt", "acme/custom-stt", null, keyterms = false), custom)
         assertEquals(catalog.models + custom, catalog.choices("acme/custom-stt"))
         assertEquals(catalog.models, catalog.choices("openai/gpt-transcribe"))
+        assertEquals(catalog.models, catalog.choices("gpt-transcribe"))
+        assertEquals(catalog.models, catalog.choices(""))
         assertEquals("acme/custom-stt", Transcriber.sanitizeModel(DictationProvider.OPENROUTER, "acme/custom-stt"))
         val config = Transcriber.resolveConfig(
             preferredProvider = DictationProvider.OPENROUTER,
