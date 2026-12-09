@@ -357,6 +357,8 @@ final class Rig {
     }
 }
 
+func near(_ value: Double, _ target: Double, _ tolerance: Double) -> Bool { abs(value - target) <= tolerance }
+
 func audibleSeconds(_ samples: [Float]) -> Double {
     Double(stride(from: 0, to: samples.count, by: 240).filter { start in
         samples[start..<min(start + 240, samples.count)].contains { abs($0) > 0.02 }
