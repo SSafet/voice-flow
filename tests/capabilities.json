@@ -1597,6 +1597,17 @@
       ]
     },
     {
+      "id": "TTS-12",
+      "area": "tts",
+      "name": "One scrollable reader shows the text being read, follows the spoken sentence until a manual scroll, offers Current to return, and skips to a clicked sentence",
+      "kind": "new",
+      "risk": "high",
+      "tests": [
+        "tests/reader/main.swift",
+        "tests/speech_playback/main.swift"
+      ]
+    },
+    {
       "id": "RUN-13",
       "area": "runtime",
       "name": "Stage an app-side OpenCode update only from a publisher-checksummed asset, never a downgrade",

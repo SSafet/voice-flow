@@ -48,6 +48,7 @@
         "player",
         "qa_control",
         "queue_editor",
+        "reader",
         "sandbox_containment",
         "source_review",
         "source_review_transport",
@@ -1297,6 +1298,13 @@
       "runner": "unit",
       "suites": [
         "agent_tool_mcp"
+      ]
+    },
+    {
+      "id": "tests/reader/main.swift",
+      "runner": "unit",
+      "suites": [
+        "reader"
       ]
     },
     {
