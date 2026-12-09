@@ -106,7 +106,7 @@ for (reply, failure) in [
     rig.server.replies["Fails."] = reply
     rig.read(["Fails."])
     waitFor("\(failure)") { !rig.tts.queuedSpeechActive }
-    expect(rig.failures == [failure.message], "\(failure) shows one message, got \(rig.failures)")
+    expect(rig.failures == [failure.message(.openai)], "\(failure) shows one message, got \(rig.failures)")
     expect(rig.server.requested.count == 1, "\(failure) is not asked again")
     expect(rig.tts.status.phase == .error && rig.tts.lastOutcome == .failed(failure), "\(failure) is the final state")
     expect(logged.contains { $0.contains("failed") }, "\(failure) is logged")
@@ -119,7 +119,7 @@ for (url, failure) in [("ws://voice-flow.invalid/", SpeechFailure.offline), ("ws
     let rig = Rig(url: URL(string: url)!)
     rig.read(["Offline."])
     waitFor("\(failure)", timeout: 10) { !rig.tts.queuedSpeechActive }
-    expect(rig.failures == [failure.message], "no network shows \(failure), got \(rig.failures)")
+    expect(rig.failures == [failure.message(.openai)], "no network shows \(failure), got \(rig.failures)")
 }
 
 do {
@@ -127,7 +127,7 @@ do {
     rig.server.replies["Ignored."] = .ignored
     rig.read(["Ignored."])
     waitFor("no answer") { !rig.tts.queuedSpeechActive }
-    expect(rig.failures == [SpeechFailure.noAnswer.message], "a silent server ends the reading, got \(rig.failures)")
+    expect(rig.failures == [SpeechFailure.noAnswer.message(.openai)], "a silent server ends the reading, got \(rig.failures)")
     rig.server.replies["Stalls."] = .createdOnly
     rig.read(["Stalls."])
     waitFor("stall") { !rig.tts.queuedSpeechActive }
@@ -140,7 +140,7 @@ do {
     rig.read(["Dropped.", "Never read."])
     let heard = rig.listenToEnd()
     expect(near(audibleSeconds(heard), 0.8, 0.15), "audio that arrived before the drop is heard, got \(audibleSeconds(heard))")
-    expect(rig.failures == [SpeechFailure.connectionLost.message] && rig.finishes == 0, "a drop midway is a visible failure")
+    expect(rig.failures == [SpeechFailure.connectionLost.message(.openai)] && rig.finishes == 0, "a drop midway is a visible failure")
 }
 
 do {
@@ -213,7 +213,7 @@ do {
     let rig = Rig(outputPatience: 0.5)
     rig.read(["Wedged."])
     waitFor("wedged device") { !rig.tts.queuedSpeechActive }
-    expect(rig.failures == [SpeechFailure.soundOutput.message], "a stuck sound device is a visible failure")
+    expect(rig.failures == [SpeechFailure.soundOutput.message(.openai)], "a stuck sound device is a visible failure")
     rig.read(["Works."])
     expect(audibleSeconds(rig.listenToEnd()) > 0.8, "the next reading gets a fresh sound output")
 }
@@ -281,6 +281,202 @@ do {
     expect((try? rig.tts.beginQueuedSpeech(sentences: ["---"], voice: "marin", speed: 1, instructions: "")) == nil,
            "text without words is refused")
 }
+
+let settings = UserSettings.shared
+let flash = "google/gemini-3.8-flash-tts"
+let lite = "google/gemini-3.8-flash-lite-tts"
+
+func useGemini(voice: String = SpeechProvider.gemini.defaultVoice, model: String = flash) {
+    settings.speechProvider = .gemini
+    settings.geminiSpeechVoice = voice
+    settings.geminiSpeechModel = model
+}
+
+do {
+    useGemini(voice: "Puck", model: lite)
+    let rig = Rig(routed: true)
+    logged = []
+    try! rig.tts.beginQueuedSpeech(sentences: ["Hello there.", "Как си днес?"], voice: "marin", speed: 1,
+                                   instructions: "Calm and warm.")
+    let heard = rig.listenToEnd()
+    expect(near(audibleSeconds(heard), 2, 0.2), "Gemini reads both sentences, got \(audibleSeconds(heard))")
+    expect(rig.finishes == 1 && rig.failures.isEmpty, "a Gemini reading finishes once")
+    expect(rig.server.requested.isEmpty, "with Gemini chosen, OpenAI is never asked")
+    let spoken = rig.openRouter.spoken
+    expect(spoken.map(\.text) == ["Hello there.", "Как си днес?"], "Gemini gets each sentence word for word, got \(spoken.map(\.text))")
+    expect(spoken.allSatisfy { $0.voice == "Puck" }, "an OpenAI voice falls back to the chosen Gemini voice")
+    expect(spoken.allSatisfy { $0.style == "Calm and warm." }, "the style travels as instructions, apart from the text")
+    expect(spoken.allSatisfy { $0.model == lite && $0.path == "/api/v1/audio/speech" },
+           "the chosen Gemini model goes to the OpenRouter speech endpoint")
+    expect(spoken.allSatisfy { $0.body["response_format"] as? String == "pcm" && $0.body["stream_format"] as? String == "audio" },
+           "Gemini streams raw PCM")
+    expect(spoken.allSatisfy { $0.authorization == "Bearer fixture" }, "the OpenRouter key goes in the Authorization header")
+    expect(logged.contains { $0.contains("first sound") }, "the start of Gemini sound is logged")
+
+    settings.speechProvider = .openai
+    rig.read(["Back to OpenAI."])
+    _ = rig.listenToEnd()
+    expect(rig.server.requested == ["Back to OpenAI."] && rig.server.voices == ["marin"],
+           "switching back sends the next reading to OpenAI with its own voice")
+    expect(rig.openRouter.spoken.count == 2, "Gemini is not asked after switching away")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    rig.openRouter.replies["Long."] = .paced(first: 0.05, every: 0.15, pieces: 6, ms: 900, hertz: 500)
+    rig.read(["Long."])
+    waitFor("Gemini audio") { rig.tts.status.duration > 0 }
+    settings.speechProvider = .openai
+    rig.tts.warm()
+    _ = rig.listenToEnd()
+    expect(rig.finishes == 1 && rig.failures.isEmpty, "switching provider in Settings mid-reading lets the reading finish")
+    expect(rig.server.requested.isEmpty, "the running reading stays on Gemini")
+}
+
+do {
+    useGemini(voice: "Nobody", model: "no-such-model")
+    expect(TTSRequest(text: "", voice: "nova", speed: 9, instructions: "").normalized().voice == "Kore",
+           "an unknown voice becomes the Gemini default voice")
+    expect(TTSRequest(text: "", voice: "Sulafat", speed: 1, instructions: "").normalized().voice == "Sulafat",
+           "a real Gemini voice is kept")
+    expect(TTSRequest(text: "", voice: "x", speed: 9, instructions: "").normalized().speed == 4,
+           "speed is clamped to the slider range")
+    let rig = Rig(routed: true)
+    rig.read(["Default model."])
+    _ = rig.listenToEnd()
+    expect(rig.openRouter.spoken.first?.model == flash, "an unknown Gemini model falls back to the first catalog model")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    rig.openRouterKey = nil
+    do {
+        try rig.tts.beginQueuedSpeech(sentences: ["No key."], voice: "Kore", speed: 1, instructions: "")
+        expect(false, "reading without an OpenRouter key must be refused")
+    } catch {
+        expect(error.localizedDescription == "OpenRouter API key is not configured.",
+               "a missing key names OpenRouter, got \(error.localizedDescription)")
+    }
+    var events: [SpeechEvent] = []
+    OpenRouterSpeech(base: rig.openRouter.url, apiKey: { nil }).speak(
+        SpeechLine(text: "No key.", provider: .gemini, model: flash, voice: "Kore", delivery: "")) {
+        events.append($0)
+    }
+    var failure: SpeechFailure?
+    if case .failed(let reason)? = events.first { failure = reason }
+    expect(failure?.message(.gemini) == "No OpenRouter key: add one in Settings", "a keyless line fails at once, naming OpenRouter")
+    spin(0.2)
+    expect(rig.openRouter.requests.isEmpty, "nothing is sent without a key")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    rig.tts.warm()
+    waitFor("warm OpenRouter connection") { rig.openRouter.requests.count == 1 }
+    let warm = rig.openRouter.requests[0]
+    expect(warm.method == "GET" && warm.path == "/api/v1/key" && warm.authorization == "Bearer fixture",
+           "warming is one free authenticated GET")
+    rig.openRouter.replies["Low."] = .paced(first: 0.05, every: 0.15, pieces: 4, ms: 500, hertz: 300)
+    rig.openRouter.replies["High."] = .paced(first: 0.05, every: 0.15, pieces: 4, ms: 500, hertz: 1_200)
+    rig.read(["Low.", "High."])
+    let heard = rig.listenToEnd(realTime: true)
+    let first = heard.firstIndex { abs($0) > 0.2 } ?? 0
+    let last = heard.lastIndex { abs($0) > 0.2 } ?? heard.count
+    let opening = hertz(Array(heard[first..<min(first + 24_000, heard.count)]))
+    let closing = hertz(Array(heard[max(0, last - 24_000)..<last]))
+    expect(near(audibleSeconds(heard), 4, 0.3), "streamed Gemini audio is heard whole, got \(audibleSeconds(heard))")
+    expect(near(opening, 300, 60) && near(closing, 1_200, 150),
+           "streamed Gemini audio plays in order, got \(opening) then \(closing) Hz")
+    expect(rig.chunks == [0, 1] && rig.finishes == 1, "Gemini sentences are announced in order")
+    expect(rig.openRouter.connections.count == 1,
+           "the warm connection carries every sentence, got \(rig.openRouter.connections.count)")
+}
+
+let overloaded = #"{"error":{"code":529,"message":"Provider is overloaded."}}"#
+for (reply, message) in [
+    (FakeOpenRouterServer.Reply.status(401, body: #"{"error":{"code":401,"message":"No auth"}}"#),
+     "OpenRouter key rejected: check Settings"),
+    (.status(402, body: #"{"error":{"code":402,"message":"Insufficient credits"}}"#),
+     "OpenRouter credits used up: can't read aloud"),
+    (.status(429, body: #"{"error":{"code":429,"message":"Rate limited"}}"#), "Gemini (OpenRouter) limit reached: try again shortly"),
+    (.status(529, body: overloaded), "Gemini (OpenRouter) error: Provider is overloaded."),
+    (.status(500, body: "oops"), "Gemini (OpenRouter) error: HTTP 500"),
+    (.status(400, body: #"{"error":{"code":400,"message":"voice is not supported"}}"#),
+     "Gemini (OpenRouter) error: voice is not supported"),
+    (.notAudio, "Gemini (OpenRouter) error: unreadable reply"),
+    (.tone(ms: 0, hertz: 440), "Gemini (OpenRouter) sent no sound: try again"),
+] {
+    useGemini()
+    let rig = Rig(routed: true)
+    logged = []
+    rig.openRouter.replies["Fails."] = reply
+    rig.read(["Fails."])
+    waitFor(message) { !rig.tts.queuedSpeechActive }
+    expect(rig.failures == [message], "\(reply) shows \(message), got \(rig.failures)")
+    expect(rig.openRouter.spoken.count == 1, "\(reply) is not asked again")
+    expect(rig.tts.status.phase == .error && rig.tts.status.message == message, "\(reply) is the final state")
+    expect(logged.contains { $0.contains("failed") }, "\(reply) is logged")
+    rig.openRouter.replies["Fails."] = nil
+    rig.read(["Fails."])
+    expect(audibleSeconds(rig.listenToEnd()) > 0.8, "Gemini reads again after \(reply)")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    rig.openRouter.replies["Dropped."] = .partialThenDrop(ms: 800)
+    rig.read(["Dropped.", "Never read."])
+    let heard = rig.listenToEnd()
+    expect(near(audibleSeconds(heard), 0.8, 0.15), "Gemini audio before a drop is heard, got \(audibleSeconds(heard))")
+    expect(rig.failures == ["Connection lost: reading stopped"] && rig.finishes == 0,
+           "a dropped Gemini stream is a visible failure, got \(rig.failures)")
+    expect(rig.openRouter.spoken.map(\.text) == ["Dropped."], "the reading stops at the drop")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true, openRouterPatience: .init(firstByte: 0.4, betweenEvents: 0.4))
+    rig.openRouter.replies["Ignored."] = .silent
+    rig.read(["Ignored."])
+    waitFor("no answer") { !rig.tts.queuedSpeechActive }
+    expect(rig.failures == ["Gemini (OpenRouter) isn't answering: try again"], "a silent server ends the reading, got \(rig.failures)")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true, openRouterURL: URL(string: "http://voice-flow.invalid/api/v1")!)
+    rig.read(["Offline."])
+    waitFor("offline", timeout: 10) { !rig.tts.queuedSpeechActive }
+    expect(rig.failures == ["No internet: can't read aloud"], "no network shows offline for Gemini, got \(rig.failures)")
+}
+
+do {
+    useGemini()
+    let rig = Rig(routed: true)
+    rig.openRouter.replies["Long."] = .paced(first: 0.05, every: 0.3, pieces: 10, ms: 500, hertz: 300)
+    rig.read(["Long."])
+    waitFor("first Gemini audio") { rig.tts.status.duration >= 0.5 }
+    let before = audibleSeconds(rig.listen(0.3))
+    rig.tts.stop()
+    spin(1.5)
+    expect(before > 0.2 && rig.tts.lastOutcome == .stopped, "stop ends a Gemini line midway")
+    expect(audibleSeconds(rig.listen(1)) == 0 && rig.failures.isEmpty, "no Gemini audio is heard after a stop")
+    waitFor("client closes the cancelled stream") { rig.openRouter.closedByClient >= 1 }
+
+    rig.openRouter.replies["Again."] = .paced(first: 0.05, every: 0.3, pieces: 10, ms: 500, hertz: 1_200)
+    rig.read(["Again."])
+    waitFor("Gemini audio again") { rig.tts.status.duration >= 1 }
+    expect(near(hertz(rig.listen(0.8)), 1_200, 150), "only the new Gemini reading is heard after a stop")
+    rig.tts.pause()
+    expect(audibleSeconds(rig.listen(0.5)) == 0 && rig.tts.isPaused, "pause silences Gemini at once")
+    rig.tts.interrupt()
+    expect(!rig.tts.queuedSpeechActive && audibleSeconds(rig.listen(0.3)) == 0, "a recording silences Gemini")
+}
+
+settings.speechProvider = .openai
 
 print("speech playback tests passed")
 exit(0)

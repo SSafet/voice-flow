@@ -46,7 +46,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var annotateHotkeyManager: HotkeyManager!
     var recorder: AudioRecorder?
     private var armedRecorder: (recorder: AudioRecorder, startedAt: Date, withChord: Bool)?
-    private let transcriber = OpenAITranscriber()
+    private var liveTranscriptions: [ObjectIdentifier: Transcription] = [:]
     private var recordingsBeingRecovered: Set<UUID> = []
     var backend: BackendBridge!
     var paster: Paster!
@@ -728,6 +728,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.syncWorkflowWatcher()
             self?.nextQueue?.applySettings()
             self?.chatPanel?.setControlAllowed(UserSettings.shared.assistantComputerUse)
+            self?.ttsController?.warm()
+            self?.chatPanel?.reloadTTSControls()
+        }
+        settingsWindow.onPreviewVoice = { [weak self] sample in
+            let settings = UserSettings.shared
+            self?.speakTextThroughPlayer(
+                sample, source: .text(title: "Voice preview"),
+                request: TTSRequest(text: sample, voice: settings.speechProvider.chosenVoice,
+                                    speed: settings.ttsSpeed, instructions: settings.ttsInstructions),
+                showSettingsOnMissingKey: false)
         }
         settingsWindow.onHotkeyChanged = { [weak self] spec in
             self?.hotkeyManager.updateSpec(spec)
@@ -916,7 +926,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let initialTTSRequest = TTSRequest(
             text: "",
-            voice: UserSettings.shared.ttsVoice,
+            voice: UserSettings.shared.speechProvider.chosenVoice,
             speed: UserSettings.shared.ttsSpeed,
             instructions: UserSettings.shared.ttsInstructions
         )
@@ -2581,6 +2591,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         started.onUnavailable = { [weak self, weak started] in
             guard let self, let started else { return }
             if self.armedRecorder?.recorder === started { self.armedRecorder = nil }
+            self.endLiveTranscription(of: started)
             if self.recorder === started { self.microphoneUnavailable() }
         }
         started.onDisconnected = { [weak self, weak started] in
@@ -2590,12 +2601,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                            seconds: 8, isError: true)
         }
         started.start()
-        if UserSettings.shared.dictationProvider == .openai { transcriber.openConnection() }
+        if let request = try? TranscriptionRequest.current() {
+            let transcription = Transcription(request, live: true)
+            if transcription.isLive {
+                liveTranscriptions[ObjectIdentifier(started)] = transcription
+                started.tap(transcription.append)
+            }
+        }
         return started
     }
 
+    private func endLiveTranscription(of recorder: AudioRecorder) {
+        liveTranscriptions.removeValue(forKey: ObjectIdentifier(recorder))?.cancel()
+    }
+
     private func disarmCapture() {
-        armedRecorder?.recorder.cancel()
+        if let armed = armedRecorder?.recorder {
+            armed.cancel()
+            endLiveTranscription(of: armed)
+        }
         armedRecorder = nil
     }
 
@@ -2610,7 +2634,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if handsFree, run.trigger == .hold {
                 discardCapture(id)
             } else {
-                armed?.recorder.cancel()
+                if let armed = armed?.recorder {
+                    armed.cancel()
+                    endLiveTranscription(of: armed)
+                }
                 guard trigger == .hold, run.trigger == .toggle, run.capability != .continuous else { return }
                 stopCapture()
                 if case .historyOnly = run.route {
@@ -2700,6 +2727,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func discardCapture(_ id: UUID) {
         recorder?.cancel { PendingAudioStore.remove(runId: id) }
+        if let recorder { endLiveTranscription(of: recorder) }
         recorder = nil
         if captureRuns[id]?.appendEntryId != nil { chatPanel.setContinuationActive(entryId: nil) }
         captureRuns.removeValue(forKey: id)
@@ -2735,7 +2763,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         captureRuns[id] = run
         annotationOverlay.endEditing()
-        recorder.stop { [weak self] audio in self?.recordingFinished(id, audio: audio) }
+        let transcription = liveTranscriptions.removeValue(forKey: ObjectIdentifier(recorder))
+        recorder.stop { [weak self] audio in
+            guard let self else { transcription?.cancel(); return }
+            self.recordingFinished(id, audio: audio, transcription: transcription)
+        }
     }
 
     @MainActor private func takeScreenshot(for id: UUID, display: DisplayContext?, drawing: AnnotationDrawing?) async {
@@ -2756,10 +2788,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         maybeDeliverCapture(id)
     }
 
-    private func recordingFinished(_ id: UUID, audio: RecordedAudio) {
-        guard let run = captureRuns[id] else { return }
+    private func recordingFinished(_ id: UUID, audio: RecordedAudio, transcription: Transcription?) {
+        guard let run = captureRuns[id] else { transcription?.cancel(); return }
         captureRuns[id]?.phase = .awaitingTranscription
         guard case .speech(let pcm) = audio else {
+            transcription?.cancel()
             PendingAudioStore.remove(runId: id)
             handleTranscriptionResult(requestId: id.uuidString, raw: "", cleaned: "")
             if audio == .noInput {
@@ -2771,12 +2804,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if case .captured(_, let png) = run.snapshot { PendingAudioStore.attach(screenshot: png, runId: id) }
 #if VOICE_FLOW_QA
         if let fixture = ProcessInfo.processInfo.environment["VOICE_FLOW_QA_TRANSCRIPT_FIXTURE"], !fixture.isEmpty {
+            transcription?.cancel()
             handleTranscriptionResult(requestId: id.uuidString, raw: fixture, cleaned: fixture)
             return
         }
 #endif
         let settings = UserSettings.shared
-        guard settings.dictationProvider == .openai else {
+        guard transcription != nil || settings.dictationProvider != .local else {
             backend.transcribe(
                 pcmData: pcm, sampleRate: AudioRecorder.sampleRate, requestId: id.uuidString,
                 skipCleanup: !settings.llmCleanupEnabled, vocabulary: settings.customVocabulary,
@@ -2785,20 +2819,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             do {
-                let text = try await transcribeWithOpenAI(pcm)
+                let attempt = try transcription ?? Transcription(TranscriptionRequest.current(), live: false)
+                let text = try await attempt.text(of: pcm)
                 handleTranscriptionResult(requestId: id.uuidString, raw: text, cleaned: text)
             } catch {
                 handleTranscriptionError(requestId: id.uuidString, message: Self.transcriptionMessage(error))
             }
         }
-    }
-
-    @MainActor private func transcribeWithOpenAI(_ pcm: Data) async throws -> String {
-        let settings = UserSettings.shared
-        let wakeWord = settings.assistantWakeEnabled ? [settings.assistantWakeWord] : []
-        return try await transcriber.transcribe(
-            pcm: pcm, apiKey: KeychainStore.shared.loadOpenAIAPIKey(),
-            keywords: settings.customVocabulary + wakeWord)
     }
 
     private static func transcriptionMessage(_ error: Error) -> String {
@@ -2820,10 +2847,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         defer { recordingsBeingRecovered.remove(recording.id) }
         guard let pcm = PendingAudioStore.pcm(runId: recording.id) else { return }
         do {
-            guard UserSettings.shared.dictationProvider == .openai else {
-                throw TranscriptionFailure.needsOpenAI
-            }
-            let text = try await transcribeWithOpenAI(pcm)
+            let text = try await Transcription(TranscriptionRequest.current(), live: false).text(of: pcm)
             if text.isEmpty {
                 PendingAudioStore.mark(.empty, runId: recording.id)
             } else {

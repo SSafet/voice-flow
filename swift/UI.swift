@@ -2966,17 +2966,14 @@ final class TTSView: NSView {
         ttsHeader.addArrangedSubview(ttsStatusLabel)
 
         ttsVoicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for voice in OpenAITTSVoices {
-            ttsVoicePopup.addItem(withTitle: voice)
-        }
-        ttsVoicePopup.selectItem(withTitle: UserSettings.shared.ttsVoice)
+        reloadTTSVoices()
         ttsVoicePopup.target = self
         ttsVoicePopup.action = #selector(ttsControlsChanged)
         ttsVoicePopup.setAccessibilityLabel("Speech voice")
 
         ttsStylePresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         ttsStylePresetPopup.addItem(withTitle: "Quick styles…")
-        for preset in OpenAITTSStylePresets {
+        for preset in TTSStylePresets {
             ttsStylePresetPopup.addItem(withTitle: preset.title)
         }
         ttsStylePresetPopup.selectItem(at: 0)
@@ -3110,14 +3107,29 @@ final class TTSView: NSView {
     func currentTTSRequest() -> TTSRequest {
         TTSRequest(
             text: ttsTextView?.string ?? "",
-            voice: ttsVoicePopup?.selectedItem?.title ?? UserSettings.shared.ttsVoice,
+            voice: ttsVoicePopup?.selectedItem?.title ?? UserSettings.shared.speechProvider.chosenVoice,
             speed: ttsSpeedSlider?.doubleValue ?? UserSettings.shared.ttsSpeed,
             instructions: ttsInstructionsField?.stringValue ?? UserSettings.shared.ttsInstructions
         ).normalized()
     }
 
+    func reloadTTSVoices() {
+        let provider = UserSettings.shared.speechProvider
+        ttsVoicePopup?.removeAllItems()
+        ttsVoicePopup?.addItems(withTitles: provider.voices.map(\.id))
+        ttsVoicePopup?.selectItem(withTitle: provider.chosenVoice)
+    }
+
+    func reloadTTSControls() {
+        reloadTTSVoices()
+        ttsSpeedSlider?.doubleValue = UserSettings.shared.ttsSpeed
+        ttsInstructionsField?.stringValue = UserSettings.shared.ttsInstructions
+        updateTTSSpeedLabel()
+    }
+
     func applyTTSRequest(_ request: TTSRequest) {
         let normalized = request.normalized()
+        reloadTTSVoices()
         ttsTextView?.string = normalized.text
         ttsVoicePopup?.selectItem(withTitle: normalized.voice)
         ttsSpeedSlider?.doubleValue = normalized.speed
@@ -3178,7 +3190,9 @@ final class TTSView: NSView {
 
     private func persistTTSControls() {
         let settings = UserSettings.shared
-        settings.ttsVoice = ttsVoicePopup?.selectedItem?.title ?? settings.ttsVoice
+        if let voice = ttsVoicePopup?.selectedItem?.title {
+            if settings.speechProvider == .gemini { settings.geminiSpeechVoice = voice } else { settings.ttsVoice = voice }
+        }
         settings.ttsSpeed = ttsSpeedSlider?.doubleValue ?? settings.ttsSpeed
         settings.ttsInstructions = ttsInstructionsField?.stringValue ?? settings.ttsInstructions
         settings.save()
@@ -3191,8 +3205,8 @@ final class TTSView: NSView {
 
     @objc private func ttsStylePresetChanged() {
         let index = ttsStylePresetPopup?.indexOfSelectedItem ?? 0
-        guard index > 0, index - 1 < OpenAITTSStylePresets.count else { return }
-        let preset = OpenAITTSStylePresets[index - 1]
+        guard index > 0, index - 1 < TTSStylePresets.count else { return }
+        let preset = TTSStylePresets[index - 1]
         ttsInstructionsField?.stringValue = preset.instructions
         ttsStylePresetPopup?.selectItem(at: 0)
         persistTTSControls()

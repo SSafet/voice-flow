@@ -53,6 +53,7 @@
         "speech_playback",
         "speech_sanitizer",
         "speech_speed",
+        "speech_to_text",
         "system_agents",
         "voice_flow_paths",
         "watcher_bus",
@@ -958,6 +959,13 @@
       "runner": "unit",
       "suites": [
         "audio_recorder"
+      ]
+    },
+    {
+      "id": "tests/speech_to_text/main.swift",
+      "runner": "unit",
+      "suites": [
+        "speech_to_text"
       ]
     },
     {

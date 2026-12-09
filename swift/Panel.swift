@@ -658,6 +658,7 @@ final class ChatPanel {
 
     func currentTTSRequest() -> TTSRequest { ttsView.currentTTSRequest() }
     func applyTTSRequest(_ request: TTSRequest) { ttsView.applyTTSRequest(request) }
+    func reloadTTSControls() { ttsView.reloadTTSControls() }
     func setTTSStatus(_ snapshot: TTSStatusSnapshot) { ttsView.setTTSStatus(snapshot) }
     func setTTSServerLabel(_ text: String) { ttsView.setTTSServerLabel(text) }
 

@@ -1,0 +1,308 @@
+import Foundation
+
+let configRoot = FileManager.default.temporaryDirectory.appendingPathComponent("vf-stt-\(UUID().uuidString)")
+try! FileManager.default.createDirectory(at: configRoot, withIntermediateDirectories: true)
+setenv(VoiceFlowPaths.configRootEnvironmentKey, configRoot.path, 1)
+setenv("VOICE_FLOW_QA_AUDIO_FIXTURE", "1", 1)
+defer { try? FileManager.default.removeItem(at: configRoot) }
+
+let server = FakeSocketServer()
+for name in ["VOICE_FLOW_QA_SONIOX_URL", "VOICE_FLOW_QA_OPENROUTER_URL"] {
+    setenv(name, server.base.absoluteString, 1)
+}
+setenv("VOICE_FLOW_QA_OPENAI_URL", server.base.appendingPathComponent("v1").absoluteString, 1)
+StubHTTP.install()
+
+let settings = UserSettings.shared
+let keys = KeychainStore.shared
+settings.dictationLanguages = ["en", "bg"]
+settings.customVocabulary = ["Pantrella"]
+settings.assistantWakeEnabled = true
+settings.assistantWakeWord = "Flora"
+settings.dictationDropFillers = true
+for account in APIKeyAccount.allCases { keys.save("\(account.rawValue)-secret", for: account) }
+
+func use(_ provider: DictationProvider, model: String? = nil, dropFillers: Bool = true) -> TranscriptionRequest {
+    settings.dictationProvider = provider
+    settings.dictationModels = model.map { [provider.rawValue: $0] } ?? [:]
+    settings.dictationDropFillers = dropFillers
+    server.reset()
+    StubHTTP.reset { _ in (500, "") }
+    return try! TranscriptionRequest.current()
+}
+
+func requestFailure(_ provider: DictationProvider) -> String? {
+    settings.dictationProvider = provider
+    do {
+        _ = try TranscriptionRequest.current()
+        return nil
+    } catch {
+        return (error as? TranscriptionFailure)?.message
+    }
+}
+
+do {
+    func saved(_ json: String) -> UserSettings {
+        try! Data(json.utf8).write(to: configRoot.appendingPathComponent("settings.json"))
+        let loaded = UserSettings()
+        loaded.load()
+        return loaded
+    }
+    expect(UserSettings().dictationProvider == .soniox, "a new install dictates with Soniox")
+    expect(UserSettings().dictationDropFillers, "fillers are dropped unless turned off")
+    expect(saved(#"{"dictation_provider":"openai"}"#).dictationProvider == .openai,
+           "someone who chose OpenAI keeps OpenAI after the update")
+    expect(saved(#"{"dictation_provider":"local"}"#).dictationProvider == .local,
+           "someone who chose on-device keeps it after the update")
+    expect(saved(#"{"dictation_provider":"gemini"}"#).dictationProvider == .soniox,
+           "a provider that no longer exists falls back to Soniox")
+    let unknown = saved(#"{"dictation_provider":"openrouter","dictation_models":{"openrouter":"retired-model"}}"#)
+    expect(unknown.dictationProvider == .openRouter
+           && unknown.dictationModel(for: .openRouter).id == "google/gemini-3.5-transcribe",
+           "an unknown saved model falls back to the provider's first model")
+    let chosen = saved(#"{"dictation_models":{"openrouter":"openai/gpt-transcribe"},"dictation_drop_fillers":false}"#)
+    expect(chosen.dictationModel(for: .openRouter).id == "openai/gpt-transcribe" && !chosen.dictationDropFillers,
+           "a saved model and filler choice load back")
+    try? FileManager.default.removeItem(at: configRoot.appendingPathComponent("settings.json"))
+}
+
+do {
+    let soniox = use(.soniox)
+    expect(soniox.key == "soniox_api_key-secret" && soniox.model.id == "stt-rt-v6" && soniox.model.streams,
+           "Soniox reads its own key and streams")
+    expect(soniox.vocabulary == ["Pantrella", "Flora"], "the wake word joins the special words")
+    expect(use(.openRouter).key == keys.loadAgentAPIKey(), "OpenRouter uses the Assistant's key")
+    expect(use(.openai).key == "openai_api_key-secret", "OpenAI reads its own key account")
+    settings.dictationLanguages = []
+    expect(use(.soniox).languages == SpokenLanguages.codes(Locale.preferredLanguages),
+           "no languages set means the Mac's languages")
+    settings.dictationLanguages = ["en", "bg"]
+
+    keys.remove(.soniox)
+    server.reset()
+    expect(requestFailure(.soniox) == "Add your Soniox key in Settings", "a missing key is named with its service")
+    keys.remove(.openRouter)
+    expect(requestFailure(.openRouter) == "Add your OpenRouter key in Settings", "a missing OpenRouter key is named")
+    settle(0.2)
+    expect(server.peers.isEmpty && StubHTTP.calls.isEmpty, "a missing key sends nothing")
+    expect(requestFailure(.local) == "Choose a cloud transcription service in Settings to send this again",
+           "an on-device dictation cannot be sent again from the Inbox")
+    keys.save("soniox_api_key-secret", for: .soniox)
+    keys.save("agent_api_key-secret", for: .openRouter)
+}
+
+do {
+    let tests: [(String, String)] = [
+        ("which is, um, actually", "which is actually"),
+        ("Um, so we start.", "So we start."),
+        ("I went, uh. Then we left.", "I went. Then we left."),
+        ("Hmm. What now?", "What now?"),
+        ("see, Uh, what exists", "see what exists"),
+        ("The umbrella and hummus stay, erm", "The umbrella and hummus stay,"),
+        ("Um.", ""),
+        ("Аз, ъъ, мисля, че мм работи.", "Аз мисля, че работи."),
+        ("Ъъ, добре. Ммм, да.", "Добре. Да."),
+        ("Казах ъ така", "Казах така"),
+    ]
+    for (spoken, written) in tests {
+        let cleaned = FillerWords.removed(from: spoken)
+        expect(cleaned == written, "fillers: \(spoken) gave \(cleaned), expected \(written)")
+    }
+}
+
+let tokens: [[String: Any]] = [
+    ["text": "Hello", "is_final": true], ["text": ", um,", "is_final": true],
+    ["text": " Pantrella", "is_final": true], ["text": ".", "is_final": true],
+]
+
+func sonioxAnswers(_ peer: FakePeer, _ text: String) {
+    guard json(text)["type"] as? String == "finalize" else { return }
+    peer.send(["tokens": [["text": "Hel", "is_final": false]]])
+    peer.send(["tokens": tokens])
+    peer.send(["tokens": [["text": "<fin>", "is_final": true]]])
+}
+
+do {
+    let request = use(.soniox)
+    server.onAudio = { peer in
+        if peer.audio.count == 3_200 { peer.send(["tokens": [["text": "Hello", "is_final": false]]]) }
+    }
+    server.onText = sonioxAnswers
+    let transcription = Transcription(request, live: true)
+    expect(transcription.isLive, "Soniox streams while the user speaks")
+    let pcm = speech(seconds: 0.3)
+    for start in stride(from: 0, to: pcm.count, by: 3_200) { transcription.append(pcm[start..<start + 3_200]) }
+    waitFor("audio to reach Soniox") { server.peers.first?.audio.count == pcm.count }
+    let released = Date()
+    let text = outcome { try await transcription.text(of: pcm) }
+    let ready = Date().timeIntervalSince(released)
+    expect(text == .success("Hello Pantrella."), "Soniox text is assembled from final tokens without fillers: \(text)")
+    expect(ready < 0.5, "the text is ready right after release (\(ready) s)")
+    let peer = server.peers[0]
+    let config = json(peer.texts[0])
+    expect(peer.headers["authorization"] == "Bearer soniox_api_key-secret", "Soniox gets the key as a bearer header \(peer.headers)")
+    expect(config["api_key"] == nil, "the key is never sent in the deprecated config field")
+    expect(config["model"] as? String == "stt-rt-v6" && config["audio_format"] as? String == "pcm_s16le"
+           && config["sample_rate"] as? Int == 16_000 && config["num_channels"] as? Int == 1,
+           "Soniox is told the model and the raw audio format")
+    expect(config["language_hints"] as? [String] == ["en", "bg"], "Soniox gets the languages")
+    expect((config["context"] as? [String: Any])?["terms"] as? [String] == ["Pantrella", "Flora"],
+           "Soniox gets the special words")
+    waitFor("the stream to be ended") { peer.texts.last == "" }
+    expect(server.peers.count == 1, "one connection per dictation")
+}
+
+do {
+    let request = use(.soniox)
+    server.onText = { peer, _ in peer.send(["error_code": 401, "error_message": "Invalid API key."]) }
+    let transcription = Transcription(request, live: true)
+    transcription.append(speech(seconds: 0.2))
+    waitFor("Soniox to refuse") { server.peers.first?.closed == true || server.peers.first?.texts.isEmpty == false }
+    let result = outcome { try await transcription.text(of: speech(seconds: 0.2)) }
+    expect(result == .failure("Soniox rejected the API key"), "a refused key is named: \(result)")
+    settle(0.2)
+    expect(server.peers.count == 1 && StubHTTP.calls.isEmpty, "a refused key is not tried again")
+}
+
+func sonioxREST(_ text: String, status: String = "completed") -> (StubHTTP.Call) -> (Int, String) {
+    { call in
+        switch (call.method, call.path) {
+        case ("POST", "/v1/files"): return (201, #"{"id":"file-1"}"#)
+        case ("POST", "/v1/transcriptions"): return (201, #"{"id":"tr-1","status":"queued"}"#)
+        case ("GET", "/v1/transcriptions/tr-1"):
+            let polls = StubHTTP.calls.filter { $0.path == "/v1/transcriptions/tr-1" }.count
+            return (200, polls < 2 ? #"{"status":"processing"}"# : #"{"status":"\#(status)","error_message":"bad audio"}"#)
+        case ("GET", "/v1/transcriptions/tr-1/transcript"): return (200, #"{"text":"\#(text)"}"#)
+        case ("DELETE", _): return (204, "")
+        default: return (404, "{}")
+        }
+    }
+}
+
+do {
+    let request = use(.soniox)
+    StubHTTP.reset(sonioxREST("Um, the whole recording."))
+    server.onText = { peer, text in if json(text)["type"] as? String == "finalize" { peer.drop() } }
+    let transcription = Transcription(request, live: true)
+    let pcm = speech(seconds: 0.5)
+    transcription.append(pcm)
+    let result = outcome { try await transcription.text(of: pcm) }
+    expect(result == .success("The whole recording."), "a dropped socket is answered by the whole recording: \(result)")
+    expect(server.peers.count == 1, "the live socket is not reopened")
+    let upload = StubHTTP.calls.first { $0.path == "/v1/files" }!
+    expect(upload.headers["Authorization"] == "Bearer soniox_api_key-secret", "the upload carries the key")
+    expect(upload.body.count > pcm.count + 44 && String(decoding: upload.body.prefix(200), as: UTF8.self)
+        .contains("filename=\"dictation.wav\""), "the whole recording is uploaded as a WAV file")
+    let job = json(String(decoding: StubHTTP.calls.first { $0.method == "POST" && $0.path == "/v1/transcriptions" }!.body,
+                          as: UTF8.self))
+    expect(job["model"] as? String == "stt-async-v6" && job["file_id"] as? String == "file-1"
+           && job["language_hints"] as? [String] == ["en", "bg"], "the job names the async model, file and languages")
+    waitFor("the uploaded audio to be deleted") {
+        StubHTTP.calls.filter { $0.method == "DELETE" }.map(\.path) == ["/v1/transcriptions/tr-1", "/v1/files/file-1"]
+    }
+}
+
+do {
+    let request = use(.soniox)
+    StubHTTP.reset { _ in (503, "{}") }
+    server.onText = { peer, text in if json(text)["type"] as? String == "finalize" { peer.drop() } }
+    let transcription = Transcription(request, live: true)
+    transcription.append(speech(seconds: 0.3))
+    let result = outcome { try await transcription.text(of: speech(seconds: 0.3)) }
+    expect(result == .failure("Soniox is not available right now"),
+           "when the retry fails too, the failure names the service and the recording stays: \(result)")
+    expect(StubHTTP.calls.count == 2, "the whole recording is tried once, plus one retry for a busy server")
+}
+
+do {
+    let request = use(.soniox)
+    StubHTTP.reset(sonioxREST("", status: "error"))
+    let result = outcome { try await request.transcriber.transcribe(pcm: speech(seconds: 0.3), request) }
+    expect(result == .failure("Soniox refused the recording: bad audio"), "a failed job shows Soniox's reason")
+    waitFor("the failed job's audio to be deleted") { StubHTTP.calls.filter { $0.method == "DELETE" }.count == 2 }
+}
+
+do {
+    let request = use(.soniox)
+    let transcription = Transcription(request, live: true)
+    transcription.append(speech(seconds: 0.2))
+    waitFor("audio before the discard") { server.peers.first?.audio.isEmpty == false }
+    transcription.cancel()
+    waitFor("the discarded stream to close") { server.peers.first?.closed == true }
+    expect(!server.peers[0].texts.contains { $0.contains("finalize") }, "a discarded dictation is never finalized")
+}
+
+do {
+    let request = use(.openRouter)
+    StubHTTP.reset { _ in (200, #"{"text":"Um, so we ship it, uh, today.","usage":{}}"#) }
+    let result = outcome { try await request.transcriber.transcribe(pcm: speech(seconds: 0.3), request) }
+    expect(result.map(request.finished) == .success("So we ship it today."), "OpenRouter text loses its fillers")
+    let call = StubHTTP.calls[0]
+    let body = json(String(decoding: call.body, as: UTF8.self))
+    let audio = body["input_audio"] as! [String: Any]
+    expect(call.path == "/audio/transcriptions" && call.headers["Authorization"] == "Bearer agent_api_key-secret",
+           "OpenRouter is called with the shared Assistant key")
+    expect(body["model"] as? String == "google/gemini-3.5-transcribe" && audio["format"] as? String == "wav"
+           && Data(base64Encoded: audio["data"] as! String)?.count == 9_644
+           && body["keyterms"] as? [String] == ["Pantrella", "Flora"] && body["response_format"] as? String == "json",
+           "OpenRouter gets the default Gemini model, the WAV audio and the special words")
+    let gpt = use(.openRouter, model: "openai/gpt-4o-mini-transcribe")
+    StubHTTP.reset { _ in (200, #"{"text":"Да."}"#) }
+    expect(outcome { try await gpt.transcriber.transcribe(pcm: speech(seconds: 0.3), gpt) } == .success("Да.")
+           && json(String(decoding: StubHTTP.calls[0].body, as: UTF8.self))["model"] as? String
+               == "openai/gpt-4o-mini-transcribe", "the chosen OpenRouter model is the one asked for")
+    for (status, message) in [(402, "The OpenRouter account is out of credits"), (401, "OpenRouter rejected the API key")] {
+        let request = use(.openRouter)
+        StubHTTP.reset { _ in (status, #"{"error":{"message":"nope"}}"#) }
+        let failed = outcome { try await request.transcriber.transcribe(pcm: speech(seconds: 0.3), request) }
+        expect(failed == .failure(message) && StubHTTP.calls.count == 1, "OpenRouter \(status) is named at once")
+    }
+}
+
+do {
+    let request = use(.openai)
+    let ok = (200, #"{"text":" Здравей, Pantrella. "}"#)
+    func openAI(_ replies: [(Int, String)], failure: URLError? = nil, seconds: Double = 1)
+        -> (result: Result<String, String>, requests: Int) {
+        var queue = replies
+        StubHTTP.reset { _ in queue.removeFirst() }
+        StubHTTP.failure = failure
+        let result = outcome { try await request.transcriber.transcribe(pcm: speech(seconds: seconds), request) }
+        return (result, StubHTTP.calls.count)
+    }
+    expect(openAI([ok]).result == .success("Здравей, Pantrella."), "the OpenAI transcript is returned trimmed")
+    let form = String(decoding: StubHTTP.calls[0].body.prefix(2_000), as: UTF8.self)
+    expect(form.contains("name=\"model\"\r\n\r\ngpt-transcribe\r\n") && form.contains("name=\"languages[]\"\r\n\r\nbg\r\n")
+           && form.contains("name=\"keywords[]\"\r\n\r\nFlora\r\n"), "OpenAI gets the model, languages and words")
+    expect(StubHTTP.calls[0].headers["Authorization"] == "Bearer openai_api_key-secret", "OpenAI gets its own key")
+    for body in [#"{"error":{"code":"credit_balance_exhausted","type":"billing"}}"#,
+                 #"{"error":{"code":null,"type":"insufficient_quota"}}"#] {
+        let broke = openAI([(429, body)])
+        expect(broke.result == .failure("The OpenAI account is out of credits") && broke.requests == 1,
+               "running out of credits fails at once without a retry")
+    }
+    let recovered = openAI([(429, #"{"error":{"code":"rate_limit_exceeded"}}"#), ok])
+    expect(recovered.result == .success("Здравей, Pantrella.") && recovered.requests == 2, "a busy server gets one retry")
+    expect(openAI([(503, ""), (503, "")]).result == .failure("OpenAI is not available right now"),
+           "a down server fails after one retry")
+    expect(openAI([(401, "{}")]).result == .failure("OpenAI rejected the API key"), "a bad key is named")
+    let offline = openAI([], failure: URLError(.notConnectedToInternet))
+    expect(offline.result == .failure("No connection to OpenAI") && offline.requests == 1, "no network fails at once")
+    let twoPieces = openAI([(200, #"{"text":"one"}"#), (200, #"{"text":"one"}"#)],
+                           seconds: Double(OpenAITranscriber.longestPiece + 16_000) / 16_000)
+    expect(twoPieces.result == .success("one one") && twoPieces.requests == 2,
+           "a long recording is transcribed in pieces and joined")
+    let nothing = openAI([], seconds: 0)
+    expect(nothing.result == .success("") && nothing.requests == 0, "an empty recording is not sent")
+}
+
+do {
+    let recorder = AudioRecorder()
+    recorder.start()
+    var tapped = Data()
+    recorder.tap { samples in DispatchQueue.main.async { tapped.append(samples) } }
+    waitFor("audio captured before the tap") { tapped.count == 6_400 }
+    recorder.cancel()
+}
+
+print("speech to text tests passed")

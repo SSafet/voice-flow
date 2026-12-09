@@ -88,68 +88,7 @@ do {
            "a delivered recording leaves no files, and a screenshot without a recording is not kept")
 }
 
-private final class StubServer: URLProtocol {
-    static var replies: [(Int, String)] = []
-    static var failure: URLError?
-    static var requests = 0
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
-    override func startLoading() {
-        Self.requests += 1
-        if let failure = Self.failure { client?.urlProtocol(self, didFailWithError: failure); return }
-        let (status, body) = Self.replies.removeFirst()
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
-                                                              headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-}
-
 do {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [StubServer.self]
-    let transcriber = OpenAITranscriber(baseURL: URL(string: "http://stub.invalid/v1")!,
-                                        session: URLSession(configuration: configuration), languages: ["en", "bg"])
-    func outcome(_ replies: [(Int, String)], failure: URLError? = nil, key: String? = "key", samples: Int = 16_000)
-        -> (result: Result<String, TranscriptionFailure>, requests: Int, seconds: Double) {
-        StubServer.replies = replies
-        StubServer.failure = failure
-        StubServer.requests = 0
-        let started = Date()
-        var result: Result<String, TranscriptionFailure>?
-        Task { @MainActor in
-            do {
-                result = .success(try await transcriber.transcribe(
-                    pcm: pcm([Int16](repeating: 900, count: samples)), apiKey: key, keywords: ["Pantrella"]))
-            } catch { result = .failure(error as? TranscriptionFailure ?? .rejected("\(error)")) }
-        }
-        wait("transcription must finish") { result != nil }
-        return (result!, StubServer.requests, Date().timeIntervalSince(started))
-    }
-    let ok = (200, #"{"text":" Здравей, Pantrella. "}"#)
-    expect(outcome([ok]).result == .success("Здравей, Pantrella."), "the transcript is returned trimmed")
-    for body in [#"{"error":{"code":"credit_balance_exhausted","type":"billing"}}"#,
-                 #"{"error":{"code":null,"type":"insufficient_quota"}}"#] {
-        let broke = outcome([(429, body)])
-        expect(broke.result == .failure(.outOfCredits) && broke.requests == 1 && broke.seconds < 0.3,
-               "running out of credits must fail at once without a retry")
-    }
-    let recovered = outcome([(429, #"{"error":{"code":"rate_limit_exceeded"}}"#), ok])
-    expect(recovered.result == .success("Здравей, Pantrella.") && recovered.requests == 2, "a busy server gets one retry")
-    expect(outcome([(503, ""), (503, "")]).result == .failure(.busy), "a down server fails after one retry")
-    expect(outcome([(401, "{}")]).result == .failure(.rejectedKey), "a bad key is named")
-    let offline = outcome([], failure: URLError(.notConnectedToInternet))
-    expect(offline.result == .failure(.offline) && offline.requests == 1, "no network fails at once")
-    expect(outcome([], failure: URLError(.timedOut)).requests == 1, "a timeout is not repeated")
-    let twoPieces = outcome([(200, #"{"text":"one"}"#), (200, #"{"text":"one"}"#)],
-                            samples: OpenAITranscriber.longestPiece + 16_000)
-    expect(twoPieces.result == .success("one one") && twoPieces.requests == 2,
-           "a long recording is transcribed in pieces and joined")
-    let nothing = outcome([], samples: 0)
-    expect(nothing.result == .success("") && nothing.requests == 0, "an empty recording is not sent")
-    expect(outcome([], key: nil).result == .failure(.missingKey), "a missing key is named")
-
     var long = [Int16](repeating: 900, count: 2 * OpenAITranscriber.longestPiece)
     let pause = OpenAITranscriber.longestPiece - 160_000
     for index in pause..<pause + 8_000 { long[index] = 0 }
@@ -158,12 +97,12 @@ do {
     expect((pause..<pause + 8_000).contains(pieces[0].count / 2), "a long recording is split at a pause")
     expect(pieces.allSatisfy { $0.count / 2 <= OpenAITranscriber.longestPiece }, "every piece stays within the limit")
 
-    let form = String(decoding: OpenAITranscriber.form(flac: Data("fLaC".utf8), keywords: ["Atika", "a<b>\r\nc", " "],
+    let form = String(decoding: OpenAITranscriber.form(flac: Data("fLaC".utf8), model: "gpt-transcribe", keywords: ["Atika", "a<b>\r\nc", " "],
                                                        languages: ["en", "bg"], boundary: "B"), as: UTF8.self)
     expect(form.components(separatedBy: "name=\"keywords[]\"").count == 3 && form.contains("\r\n\r\na b   c\r\n"),
            "keywords are sent one per field without characters the API refuses")
     expect(form.contains("filename=\"dictation.flac\"\r\nContent-Type: audio/flac"), "the file type must match the audio")
-    expect(OpenAITranscriber.spokenLanguages(["en-US", "bg-BG", "en-GB"]) == ["en", "bg"],
+    expect(SpokenLanguages.codes(["en-US", "bg-BG", "en-GB"]) == ["en", "bg"],
            "the Mac's languages are sent once each")
 }
 

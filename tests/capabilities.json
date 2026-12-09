@@ -1534,6 +1534,16 @@
       ]
     },
     {
+      "id": "DIC-11",
+      "area": "dictation",
+      "name": "Dictation streams to the chosen provider while the user speaks; a failed stream gets one whole-recording try with the same provider, then the recording is kept with a message that names the provider",
+      "kind": "new",
+      "risk": "critical",
+      "tests": [
+        "tests/speech_to_text/main.swift"
+      ]
+    },
+    {
       "id": "TTS-09",
       "area": "tts",
       "name": "Agent output is sanitized into speakable text before read-aloud (VF-43)",
