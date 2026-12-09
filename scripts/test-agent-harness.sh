@@ -205,6 +205,9 @@ compile_and_run player swift/Player.swift tests/player/main.swift
 compile_and_run wave_dots "${APP_SUPPORT_SOURCES[@]}" tests/wave_dots/main.swift \
     -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework ApplicationServices \
     -framework Accelerate -framework Security -framework ScreenCaptureKit -lsqlite3
+compile_and_run reader "${APP_SUPPORT_SOURCES[@]}" tests/reader/main.swift \
+    -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework ApplicationServices \
+    -framework Accelerate -framework Security -framework ScreenCaptureKit -lsqlite3
 compile_and_run speech_playback -D VOICE_FLOW_SILENT_OUTPUT swift/VoiceFlowPaths.swift swift/AgentRuntimeTypes.swift \
     swift/SystemAgents.swift swift/SpeechSanitizer.swift swift/Player.swift swift/SpeechProviders.swift \
     swift/SpeechStream.swift swift/OpenRouterSpeech.swift \

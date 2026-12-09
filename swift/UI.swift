@@ -244,7 +244,7 @@ class FloatingIndicator: NSObject {
     private var expandedSize: NSSize?
     private var clickMonitor: Any?
 
-    private enum SurfaceMode { case pill, flash, grown, player }
+    private enum SurfaceMode { case pill, flash, grown, reader }
     private var mode: SurfaceMode = .pill
     private var transitionGeneration = 0
 
@@ -262,7 +262,7 @@ class FloatingIndicator: NSObject {
         case .pill: modeName = "pill"
         case .flash: modeName = "flash"
         case .grown: modeName = "grown"
-        case .player: modeName = "player"
+        case .reader: modeName = "reader"
         }
         return [
             "mode": modeName,
@@ -370,7 +370,7 @@ class FloatingIndicator: NSObject {
     private var panelSize: NSSize { expandedSize ?? NSSize(width: W, height: H) }
 
     func flashMessage(_ text: String, seconds: TimeInterval = 2.0, isError: Bool = false) {
-        guard panel != nil else { return }
+        guard panel != nil, mode != .reader else { return }
         expandTimer?.invalidate()
 
         let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
@@ -460,7 +460,6 @@ class FloatingIndicator: NSObject {
         let wasExpanded = expandedSize
         mode = .pill
         grownRoutesToAssistant = false
-        grownPlayerActive = false
         grownContentKey = nil
         expandTimer?.invalidate()
         expandTimer = nil
@@ -510,194 +509,86 @@ class FloatingIndicator: NSObject {
         iconType?.isHidden = true
         grownComposer?.isHidden = true
         composerActive = false
-        playerBand?.isHidden = true
     }
 
-    // ── Session player surfaces (ticket VF-48) ──────────
-
-    /// What the player band shows — same row at every size.
-    struct PlayerState {
-        let title: String
-        let playing: Bool
-        let envelope: [Float]
-        let fraction: Double
-        let speed: Double
-    }
-
+    var onReaderSkip: ((_ reading: Int, _ sentence: Int) -> Void)?
     var onPlayerToggle: (() -> Void)?
-    var onPlayerSeek: ((Double) -> Void)?
     var onPlayerSpeed: ((Double) -> Void)?
     var onPlayerStop: (() -> Void)?
-    private var playerBand: PlayerBandView?
-    /// True while the band owns the grown bottom band — mid-stream
-    /// relayouts (reply deltas) must not restore the dots under it.
-    private var grownPlayerActive = false
-    /// Viewport height while karaoke plays — a few lines instead of the
-    /// full text (nil = normal height). The text keeps its full layout
-    /// and slides behind this window.
-    private var karaokeTextCap: CGFloat?
+    var readerLevel: (() -> Float)?
+    private var readerView: ReaderView?
+    var isReaderVisible: Bool { mode == .reader }
+#if VOICE_FLOW_QA
+    var qaReader: ReaderView? { mode == .reader ? readerView : nil }
+#endif
 
-    private func ensurePlayerBand() -> PlayerBandView {
-        if let playerBand { return playerBand }
-        let band = PlayerBandView(frame: .zero)
-        band.onToggle = { [weak self] in self?.onPlayerToggle?() }
-        band.onSeek = { [weak self] fraction in self?.onPlayerSeek?(fraction) }
-        band.onSpeed = { [weak self] delta in self?.onPlayerSpeed?(delta) }
-        band.onStop = { [weak self] in self?.onPlayerStop?() }
-        panel?.contentView?.addSubview(band)
-        playerBand = band
-        return band
-    }
-
-    var isPlayerStripVisible: Bool { mode == .player }
-
-    /// The one-line player strip — the pill while you listen with the
-    /// content collapsed (Telegram's pinned bar). Persists until playback
-    /// ends or the user acts; never auto-hides.
-    func showPlayerStrip(_ state: PlayerState) {
-        // Transient surfaces (flash receipts, the picker) finish their few
-        // seconds; their collapse fires onCollapsed and the strip returns
-        // (interaction audit: the 10 Hz ticks were fighting the flash).
-        guard panel != nil, mode != .grown, mode != .flash else { return }
-        let shellW: CGFloat = 340
-        let shellH = H + 8
-        if mode != .player {
+    func showReader(_ state: ReaderState) {
+        guard let content = panel?.contentView else { return }
+        let reader = readerView ?? makeReader(in: content)
+        reader.apply(state)
+        if mode != .reader {
+            let tookCard = mode == .grown
+            transitionGeneration += 1
             expandTimer?.invalidate()
             expandTimer = nil
-            expandTitleLayer.isHidden = true
-            expandShell(width: shellW, height: shellH, as: .player)
+            if let clickMonitor {
+                NSEvent.removeMonitor(clickMonitor)
+                self.clickMonitor = nil
+            }
+            mode = .reader
+            grownStreaming = false
+            grownRoutesToAssistant = false
+            grownContentKey = nil
+            withoutAnimation {
+                hideGrownChrome()
+                grownBackdropLayer.isHidden = true
+                expandTitleLayer.isHidden = true
+                capsuleLayer.isHidden = true
+            }
+            expandedSize = reader.preferredSize
+            recenter()
+            reader.setFrameOrigin(.zero)
+            reader.isHidden = false
+            reader.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                reader.animator().alphaValue = 1
+            }
+            if tookCard { onGrownClose?() }
         }
-        // The idle pill is deliberately see-through; a strip carrying text
-        // is NOT (Safet QA: the window behind — a mic button — bled right
-        // through and read as our UI). Same backdrop as the grown panel.
-        withoutAnimation {
-            pillLayer.backgroundColor = NSColor(r: 33, g: 30, b: 27, a: 245).cgColor
-            pillLayer.borderColor = NSColor(r: 255, g: 170, b: 60, a: 140).cgColor
-        }
-        let band = ensurePlayerBand()
-        band.frame = CGRect(x: 12, y: 1, width: shellW - 24, height: shellH - 2)
-        band.isHidden = false
-        band.configure(title: state.title, playing: state.playing, speed: state.speed,
-                       envelope: state.envelope, fraction: state.fraction)
     }
 
-    func hidePlayerStrip() {
-        guard mode == .player else { return }
-        playerBand?.isHidden = true
+    func hideReader() {
+        guard mode == .reader else { return }
+        readerView?.isHidden = true
+        withoutAnimation {
+            capsuleLayer.frame = CGRect(x: (panelSize.width - W) / 2, y: 0, width: W, height: H)
+            capsuleLayer.isHidden = false
+        }
         collapseToPill()
     }
 
-    /// In grown mode the SAME band replaces the dots in the bottom band
-    /// while this session's stack is playing; nil brings the dots back.
-    func setGrownPlayer(_ state: PlayerState?) {
-        guard mode == .grown else {
-            grownPlayerActive = false
-            if state == nil, mode != .player { playerBand?.isHidden = true }
-            return
+    private func makeReader(in content: NSView) -> ReaderView {
+        let reader = ReaderView(frame: .zero)
+        reader.onSkip = { [weak self] reading, sentence in self?.onReaderSkip?(reading, sentence) }
+        reader.onToggle = { [weak self] in self?.onPlayerToggle?() }
+        reader.onSpeed = { [weak self] delta in self?.onPlayerSpeed?(delta) }
+        reader.onStop = { [weak self] in self?.onPlayerStop?() }
+        reader.levelProvider = { [weak self] in self?.readerLevel?() ?? 0 }
+        reader.onResize = { [weak self] size in
+            guard let self, self.mode == .reader else { return }
+            self.expandedSize = size
+            self.recenter()
+            self.readerView?.setFrameOrigin(.zero)
         }
-        if let state {
-            grownPlayerActive = true
-            let band = ensurePlayerBand()
-            // The capsule morphs; its MODEL width mid-transition can be the
-            // collapsed pill's — size the band off the grown width instead.
-            band.frame = CGRect(x: 14, y: 3, width: grownWidth - 28, height: 22)
-            band.isHidden = false
-            band.configure(title: state.title, playing: state.playing, speed: state.speed,
-                           envelope: state.envelope, fraction: state.fraction)
-            // The band OWNS the bottom band: dots AND the grown picker row
-            // both yield (VF-48 QA: they were overlapping the waveform).
-            waveView.isHidden = true
-        } else {
-            grownPlayerActive = false
-            playerBand?.isHidden = true
-            // Restore whichever bottom band the stack had (dots or picker).
-            relayoutGrown()
-        }
-    }
-
-    /// While the voice is inside the queue the viewport shrinks to a few
-    /// lines, but the text underneath NEVER swaps (Safet QA: replacing the
-    /// window every sentence was abrupt): the whole text keeps its layout
-    /// and SLIDES so the bright sentence stays centered — the lyrics-view
-    /// pattern every music app trained users on. Pass currentItem -1 once
-    /// playback ended: the full height returns, everything dimmed heard.
-    func renderGrownKaraoke(items: [[String]], currentItem: Int, currentSentence: Int) {
-        guard mode == .grown else { return }
-        let font = NSFont.systemFont(ofSize: 12.5)
-        let spokenColor = NSColor(r: 111, g: 103, b: 92)
-        let body = NSMutableAttributedString()
-        var currentRange: NSRange?
-        for (itemIndex, sentences) in items.enumerated() {
-            if body.length > 0 {
-                body.append(NSAttributedString(string: "\n\n", attributes: [.font: font]))
-            }
-            for (sentenceIndex, sentence) in sentences.enumerated() {
-                let isSpoken = itemIndex < currentItem
-                    || (itemIndex == currentItem && sentenceIndex < currentSentence)
-                let isCurrent = itemIndex == currentItem && sentenceIndex == currentSentence
-                let color = isCurrent ? Theme.text : (isSpoken ? spokenColor : Theme.text2)
-                if sentenceIndex > 0 {
-                    body.append(NSAttributedString(string: " ", attributes: [.font: font]))
-                }
-                let start = body.length
-                body.append(NSAttributedString(
-                    string: sentence,
-                    attributes: [.font: font, .foregroundColor: color]))
-                if isCurrent { currentRange = NSRange(location: start, length: body.length - start) }
-            }
-        }
-        let wasCompact = karaokeTextCap != nil
-        grownTextView.textStorage?.setAttributedString(body)
-        // The viewport is a few lines — but NEVER smaller than the
-        // sentence being spoken (Safet QA: a long sentence was clipped
-        // mid-read). It grows to fit the bright sentence plus a peek of
-        // context, and sits at the compact minimum otherwise.
-        if let currentRange, let layoutManager = grownTextView.layoutManager,
-           let container = grownTextView.textContainer {
-            layoutManager.ensureLayout(for: container)
-            let glyphs = layoutManager.glyphRange(forCharacterRange: currentRange, actualCharacterRange: nil)
-            let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
-            karaokeTextCap = max(68, rect.height + 30)
-        } else {
-            karaokeTextCap = nil
-        }
-        // The karaoke text's height differs from the plain render — resize
-        // the container to it (callers re-apply the band AFTER this, since
-        // relayout restores the dots).
-        relayoutGrown()
-        if let currentRange {
-            // First frame lands in place; every later boundary glides.
-            centerKaraoke(on: currentRange, animated: wasCompact)
-        }
-    }
-
-    /// Keep the sentence being spoken vertically centered in the compact
-    /// viewport, sliding to it instead of jumping.
-    private func centerKaraoke(on range: NSRange, animated: Bool) {
-        guard let layoutManager = grownTextView.layoutManager,
-              let container = grownTextView.textContainer else { return }
-        let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-        let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
-        let clip = grownScroll.contentView
-        let visible = clip.bounds.height
-        let docHeight = grownTextView.frame.height
-        let targetY = max(0, min(rect.midY + grownTextView.textContainerInset.height - visible / 2,
-                                 max(0, docHeight - visible)))
-        let target = NSPoint(x: 0, y: targetY)
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.3
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                clip.animator().setBoundsOrigin(target)
-            }
-        } else {
-            clip.setBoundsOrigin(target)
-        }
-        grownScroll.reflectScrolledClipView(clip)
+        reader.isHidden = true
+        content.addSubview(reader)
+        readerView = reader
+        return reader
     }
 
     func showGrown(_ spec: GrownSpec) {
-        guard panel != nil else { return }
+        guard panel != nil, mode != .reader else { return }
         expandTimer?.invalidate()
         expandTimer = nil
         expandTitleLayer.isHidden = true
@@ -707,9 +598,6 @@ class FloatingIndicator: NSObject {
         let previousWindowW = panelSize.width
         let previousCapsule = capsuleLayer.frame
         mode = .grown
-        grownPlayerActive = false
-        playerBand?.isHidden = true
-        karaokeTextCap = nil
         let key = spec.contentKey ?? (spec.routesToAssistant ? "assistant" : nil)
         if key == nil || key != grownContentKey {
             composerActive = false
@@ -785,7 +673,7 @@ class FloatingIndicator: NSObject {
         }
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container).height
-        let textHeight = min(max(used + 6, 22), karaokeTextCap ?? grownMaxTextHeight)
+        let textHeight = min(max(used + 6, 22), grownMaxTextHeight)
 
         let titleSpace: CGFloat = hasTitle ? 34 : 12
         let hintSpace: CGFloat = hasHint ? 22 : 0
@@ -820,7 +708,7 @@ class FloatingIndicator: NSObject {
             withoutAnimation(layout)
         }
         waveView.frame = band
-        waveView.isHidden = grownPlayerActive
+        waveView.isHidden = false
 
         grownScroll.isHidden = false
         grownScroll.frame = NSRect(x: inset, y: bottomBand + composerSpace + hintSpace,
@@ -1219,198 +1107,6 @@ class IndicatorView: NSView {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Session player band (ticket VF-48)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// The waveform IS the progress bar and the scrubber (WhatsApp voice
-/// notes): lit bars are what's played, click or drag anywhere to seek.
-/// Bars come from the audio's RMS envelope; the two at the playhead
-/// breathe while playing.
-final class WaveformView: NSView {
-    var onSeek: ((Double) -> Void)?
-    private var envelope: [Float] = []
-    private var fraction: Double = 0
-    private var playing = false
-    private var phase: Double = 0
-    private var pulseTimer: Timer?
-    /// Slim fixed-pitch bars — the count follows the width so the bars
-    /// never fatten into capsules (VF-48 QA).
-    private var barCount: Int { max(8, Int(bounds.width / 4.5)) }
-
-    override var acceptsFirstResponder: Bool { false }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    func update(envelope: [Float], fraction: Double, playing: Bool) {
-        self.envelope = envelope
-        self.fraction = max(0, min(1, fraction))
-        if playing != self.playing {
-            self.playing = playing
-            pulseTimer?.invalidate()
-            pulseTimer = nil
-            if playing {
-                pulseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 12.0, repeats: true) { [weak self] _ in
-                    self?.phase += 0.55
-                    self?.needsDisplay = true
-                }
-            }
-        }
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let width = bounds.width, height = bounds.height
-        guard width > 10, height > 4 else { return }
-        let barCount = self.barCount
-        let gap: CGFloat = 2
-        let barWidth = max(1.5, min(3, (width - gap * CGFloat(barCount - 1)) / CGFloat(barCount)))
-        let litColor = NSColor(r: 255, g: 194, b: 75)
-        let dimColor = NSColor(r: 69, g: 63, b: 56)
-        let litBars = fraction * Double(barCount)
-        for bar in 0..<barCount {
-            var level: CGFloat = 0.45
-            if !envelope.isEmpty {
-                let bucket = min(envelope.count - 1, bar * envelope.count / barCount)
-                level = CGFloat(max(0.18, min(1, envelope[bucket] * 2.2)))
-            }
-            // The pair at the playhead breathes while the voice speaks.
-            let isHot = playing && abs(Double(bar) + 0.5 - litBars) < 1.2
-            if isHot { level = min(1, level * (0.75 + 0.45 * CGFloat(abs(sin(phase + Double(bar)))))) }
-            let barHeight = max(3, height * level)
-            let rect = NSRect(x: CGFloat(bar) * (barWidth + gap),
-                              y: (height - barHeight) / 2,
-                              width: barWidth, height: barHeight)
-            let lit = Double(bar) + 0.5 <= litBars || isHot
-            (lit ? litColor : dimColor).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: barWidth / 2, yRadius: barWidth / 2).fill()
-        }
-    }
-
-    private func seek(with event: NSEvent) {
-        let x = convert(event.locationInWindow, from: nil).x
-        onSeek?(max(0, min(1, Double(x / max(1, bounds.width)))))
-    }
-
-    override func mouseDown(with event: NSEvent) { seek(with: event) }
-    override func mouseDragged(with event: NSEvent) { seek(with: event) }
-}
-
-/// One row, used at every size (Safet's rule — one action, one
-/// visualization): title on the left, the waveform-scrubber in the middle,
-/// play/pause and the ±0.1× speed chip on the right. No ✕, no stop.
-final class PlayerBandView: NSView {
-    var onToggle: (() -> Void)?
-    var onSpeed: ((Double) -> Void)?
-    var onStop: (() -> Void)?
-    var onSeek: ((Double) -> Void)? {
-        didSet { wave.onSeek = onSeek }
-    }
-
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let wave = WaveformView()
-    private let playButton = NSButton()
-    private let speedChip = NSButton()
-    private let stopButton = NSButton()
-    private var playing = false
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        titleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        titleLabel.textColor = Theme.text
-        titleLabel.lineBreakMode = .byTruncatingTail
-        addSubview(titleLabel)
-        addSubview(wave)
-        playButton.isBordered = false
-        playButton.bezelStyle = .regularSquare
-        playButton.imagePosition = .imageOnly
-        playButton.target = self
-        playButton.action = #selector(togglePressed)
-        addSubview(playButton)
-        speedChip.isBordered = false
-        speedChip.bezelStyle = .regularSquare
-        speedChip.wantsLayer = true
-        speedChip.layer?.backgroundColor = NSColor(r: 255, g: 194, b: 75, a: 30).cgColor
-        speedChip.layer?.cornerRadius = 7
-        speedChip.target = self
-        speedChip.action = #selector(speedPressed)
-        addSubview(speedChip)
-        // A real STOP, distinct from pause (Safet QA: "right now it's
-        // sitting at paused" with no way out).
-        stopButton.isBordered = false
-        stopButton.bezelStyle = .regularSquare
-        stopButton.imagePosition = .imageOnly
-        stopButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "stop")?
-            .withSymbolConfiguration(.init(pointSize: 8, weight: .bold))
-        stopButton.contentTintColor = Theme.text2
-        stopButton.target = self
-        stopButton.action = #selector(stopPressed)
-        addSubview(stopButton)
-    }
-
-    required init?(coder: NSCoder) { fatalError("unused") }
-
-    func configure(title: String, playing: Bool, speed: Double,
-                   envelope: [Float], fraction: Double) {
-        self.playing = playing
-        titleLabel.stringValue = title
-        let symbol = playing ? "pause.fill" : "play.fill"
-        playButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: playing ? "pause" : "play")?
-            .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))
-        playButton.contentTintColor = NSColor(r: 255, g: 194, b: 75)
-        let label = String(format: speed.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f×" : "%.1f×", speed)
-        // Two-way chip (Safet QA: "no way to slow down"): the chevrons ARE
-        // the buttons — left half −0.1, right half +0.1.
-        let title = NSMutableAttributedString(
-            string: "‹ ",
-            attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .bold),
-                         .foregroundColor: NSColor(r: 255, g: 194, b: 75, a: 140)])
-        title.append(NSAttributedString(
-            string: label,
-            attributes: [.font: NSFont.systemFont(ofSize: 9.5, weight: .bold),
-                         .foregroundColor: NSColor(r: 255, g: 194, b: 75)]))
-        title.append(NSAttributedString(
-            string: " ›",
-            attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .bold),
-                         .foregroundColor: NSColor(r: 255, g: 194, b: 75, a: 140)]))
-        speedChip.attributedTitle = title
-        wave.update(envelope: envelope, fraction: fraction, playing: playing)
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        let height = bounds.height
-        titleLabel.sizeToFit()
-        let titleWidth = min(titleLabel.frame.width, bounds.width * 0.42)
-        titleLabel.frame = NSRect(x: 2, y: (height - titleLabel.frame.height) / 2,
-                                  width: titleWidth, height: titleLabel.frame.height)
-        stopButton.frame = NSRect(x: bounds.width - 16, y: (height - 16) / 2,
-                                  width: 16, height: 16)
-        let chipWidth: CGFloat = 52
-        speedChip.frame = NSRect(x: stopButton.frame.minX - 8 - chipWidth, y: (height - 14) / 2,
-                                 width: chipWidth, height: 14)
-        playButton.frame = NSRect(x: speedChip.frame.minX - 24, y: (height - 18) / 2,
-                                  width: 18, height: 18)
-        // The waveform stays compact and centered in the gap — never a
-        // full-width run of fat bars (VF-48 QA).
-        let waveX = titleLabel.frame.maxX + 10
-        let available = max(30, playButton.frame.minX - 10 - waveX)
-        let waveWidth = min(150, available)
-        wave.frame = NSRect(x: waveX + (available - waveWidth) / 2, y: 3,
-                            width: waveWidth, height: height - 6)
-    }
-
-    @objc private func togglePressed() { onToggle?() }
-
-    @objc private func stopPressed() { onStop?() }
-
-    @objc private func speedPressed() {
-        guard let event = NSApp.currentEvent else {
-            onSpeed?(0.1)
-            return
-        }
-        let point = speedChip.convert(event.locationInWindow, from: nil)
-        let slower = event.modifierFlags.contains(.shift) || point.x < speedChip.bounds.midX
-        onSpeed?(slower ? -0.1 : 0.1)
-    }
-}
 
 /// A normal selectable reply body: a simple click opens the Assistant, while
 /// dragging to select text remains available and does not trigger navigation.
