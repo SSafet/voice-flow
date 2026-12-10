@@ -125,8 +125,11 @@ private func runSettingsScrollTest() {
             (0..<40).map { _ in
                 if displayAsleep {
                     // No display refresh while the display sleeps: move the clip
-                    // view by the same step, which still checks the bounds.
-                    clip.scroll(to: NSPoint(x: 0, y: clip.bounds.origin.y - CGFloat(lines) * 10))
+                    // view by the same step through its own bounds clamp, which
+                    // the wheel path uses too.
+                    var target = clip.bounds
+                    target.origin.y -= CGFloat(lines) * 10
+                    clip.scroll(to: clip.constrainBoundsRect(target).origin)
                     scroll.reflectScrolledClipView(clip)
                 } else {
                     scroll.scrollWheel(with: wheel(lines))

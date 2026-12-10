@@ -410,9 +410,13 @@ class FloatingIndicator: NSObject {
             glassView.frame = frame
             return
         }
+        // Already easing to this frame: a second group would not restart it,
+        // but its completion would fire at once and clear the flag early.
+        if animate, glassView.runningAnimation != nil, glassView.animationTarget == frame { return }
         glassView.animationGeneration += 1
         let generation = glassView.animationGeneration
         glassView.runningAnimation = animate ? generation : nil
+        glassView.animationTarget = frame
         NSAnimationContext.runAnimationGroup({ context in
             // A zero-length group replaces an animation still running.
             context.duration = animate ? CATransaction.animationDuration() : 0
@@ -1142,6 +1146,7 @@ final class PillGlassView: NSVisualEffectView {
     /// The generation of the frame animation still running, if any.
     var runningAnimation: Int?
     var animationGeneration = 0
+    var animationTarget: CGRect?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
