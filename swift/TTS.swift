@@ -324,6 +324,7 @@ final class TTSController {
         returning.paused = true
         returning.sounding = false
         startWatchdog()
+        pump(returning)
         publish()
         return before
     }
@@ -409,8 +410,10 @@ final class TTSController {
         run.pumping = true
         while true {
             promoteHead(run)
-            // A callback above may have stopped this reading or started another.
-            guard run === self.run || run === interrupted, run.failure == nil, run.nextChunk < run.sentences.count,
+            // Only the current reading asks for more. A reading silenced by a
+            // barge-in keeps the audio already coming, and asks again only if
+            // it is reinstated.
+            guard run === self.run, run.failure == nil, run.nextChunk < run.sentences.count,
                   run.fetches.count < run.provider.parallelLines,
                   run.frames - run.frame < Self.lookaheadFrames else { break }
             request(run, chunk: run.nextChunk)
@@ -420,14 +423,20 @@ final class TTSController {
     }
 
     private func promoteHead(_ run: Run) {
+        let round = run.fetchRound
+        // A status callback may stop this reading, start another, or skip.
+        func unchanged() -> Bool { (run === self.run || run === interrupted) && run.fetchRound == round }
         while let head = run.fetches.first {
             if !head.playing {
                 head.playing = true
                 run.boundaries.append((chunk: head.chunk, frame: run.frames))
                 announceChunk(run)
+                guard unchanged() else { return }
                 if !head.pending.isEmpty {
-                    play(head.pending, run: run)
+                    let pending = head.pending
                     head.pending = Data()
+                    play(pending, run: run)
+                    guard unchanged() else { return }
                 }
             }
             if let failure = head.failure {

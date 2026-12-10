@@ -562,6 +562,22 @@ do {
            "a stop cancels every sentence still generating and asks for nothing more")
 }
 
+do {
+    useGemini()
+    let rig = Rig(routed: true, interruptionGrace: 2)
+    let texts = (1...6).map { "Barge in sentence \($0)." }
+    for text in texts { rig.openRouter.replies[text] = .paced(first: 0.2, every: 0.05, pieces: 2, ms: 300, hertz: 500) }
+    rig.read(texts)
+    waitFor("three Gemini sentences generating") { rig.openRouter.spoken.count == 3 }
+    rig.tts.interrupt()
+    spin(1)
+    expect(rig.openRouter.spoken.count == 3, "a reading silenced by a recording buys no new sentences, got \(rig.openRouter.spoken.count)")
+    expect(rig.tts.reinstateInterrupted() != nil, "the read-aloud key gets the reading back")
+    rig.tts.togglePause()
+    _ = rig.listenToEnd()
+    expect(rig.openRouter.spoken.compactMap(\.text) == texts, "a reinstated reading asks for the rest in order, got \(rig.openRouter.spoken.compactMap(\.text))")
+}
+
 settings.speechProvider = .openai
 
 for race in seekRaceCases { race.run() }
