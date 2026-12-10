@@ -1361,6 +1361,10 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         scrollView.scrollerStyle = .overlay
         scrollView.documentView = contentStack
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(listScrolled), name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView)
 
         addSubview(chipsRow)
         addSubview(scrollView)
@@ -1506,6 +1510,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
 
         let waiting = filter.showsRecordings ? undelivered : []
         if visible.isEmpty && waiting.isEmpty {
+            setEmptyText(for: filter)
             contentStack.addSubview(emptyView)
             NSLayoutConstraint.activate([
                 emptyView.topAnchor.constraint(equalTo: contentStack.topAnchor, constant: 60),
@@ -1668,19 +1673,20 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         let continuationActive = entry.id == activeContinuationEntryId
         continueBtn.state = continuationActive ? .on : .off
         continueBtn.title = continuationActive ? "Stop" : "Continue"
-        continueBtn.translatesAutoresizingMaskIntoConstraints = false
+        continueBtn.setContentHuggingPriority(.required, for: .horizontal)
+        continueBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        // Continue takes the time's place in the row, so the text truncates
+        // before it instead of running underneath.
+        row.addArrangedSubview(continueBtn)
         card.hoverAction = continueBtn
         card.setActionRevealed(continuationActive)
 
         card.addSubview(row)
-        card.addSubview(continueBtn)
         NSLayoutConstraint.activate([
             card.heightAnchor.constraint(equalToConstant: 36),
             row.centerYAnchor.constraint(equalTo: card.centerYAnchor),
             row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            continueBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            continueBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(cardClicked(_:)))
@@ -1693,16 +1699,27 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         return card
     }
 
+    @objc private func listScrolled() {
+        guard let window else { return }
+        let pointer = window.mouseLocationOutsideOfEventStream
+        let clip = scrollView.contentView
+        let inList = clip.bounds.contains(clip.convert(pointer, from: nil))
+        for case let card as InboxCard in contentStack.subviews {
+            let inside = inList && card.bounds.contains(card.convert(pointer, from: nil))
+            if inside != (InboxCard.revealedCard === card) { card.setHovered(inside) }
+        }
+    }
+
     func gestureRecognizerShouldBegin(_ gesture: NSGestureRecognizer) -> Bool {
         guard let card = gesture.view as? InboxCard,
-              let btn = card.hoverAction, btn.alphaValue > 0.5,
+              let btn = card.hoverAction, !btn.isHidden,
               let host = btn.superview else { return true }
         return !btn.frame.contains(gesture.location(in: host))
     }
 
     @objc private func cardClicked(_ gesture: NSClickGestureRecognizer) {
         guard let card = gesture.view as? InboxCard else { return }
-        if let btn = card.hoverAction, let host = btn.superview,
+        if let btn = card.hoverAction, !btn.isHidden, let host = btn.superview,
            btn.frame.contains(gesture.location(in: host)) { return }
         copy(card)
     }
@@ -1724,7 +1741,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     /// Hover "Continue": pin down the entry's stable id (assigning one to a
     /// pre-#36 entry on first use), then hand it to the capture pipeline.
     @objc private func continueClicked(_ sender: NSButton) {
-        guard sender.alphaValue > 0.5 else { return }
+        guard !sender.isHidden else { return }
         let index = sender.tag
         guard index >= 0, index < entries.count else { return }
         if entries[index].id == nil {
@@ -1757,14 +1774,32 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         t.textColor = Theme.text2
         t.alignment = .center
         v.addArrangedSubview(t)
+        emptyTitle = t
 
         let h = NSTextField(labelWithString: "Your dictations will appear here")
         h.font = .systemFont(ofSize: 12)
         h.textColor = Theme.text3
         h.alignment = .center
         v.addArrangedSubview(h)
+        emptyHint = h
 
         return v
+    }
+
+    private weak var emptyTitle: NSTextField?
+    private weak var emptyHint: NSTextField?
+
+    /// An empty filter says what it filters, so an empty Failed list never
+    /// reads as if there were no dictations at all.
+    private func setEmptyText(for filter: InboxFilter) {
+        let (title, hint): (String, String)
+        switch filter {
+        case .all: (title, hint) = ("No dictations yet", "Your dictations will appear here")
+        case .kept: (title, hint) = ("Nothing kept yet", "Dictations sent to the Inbox stay here")
+        case .failed: (title, hint) = ("No failed recordings", "A recording that was not delivered waits here")
+        }
+        emptyTitle?.stringValue = title
+        emptyHint?.stringValue = hint
     }
 
     // ── Persistence ────────────────────────────────────
@@ -2328,6 +2363,7 @@ final class InboxCard: HoverCardView {
     }
 
     func showCopied() {
+        if hoverAction?.state != .on { setActionRevealed(false) }
         copiedLabel?.isHidden = false
         layer?.backgroundColor = Theme.accentGlow.cgColor
         let until = Date().addingTimeInterval(1.2)
@@ -2339,25 +2375,32 @@ final class InboxCard: HoverCardView {
         }
     }
 
-    private static weak var revealedCard: InboxCard?
+    fileprivate static weak var revealedCard: InboxCard?
 
     func setActionRevealed(_ revealed: Bool) {
-        hoverAction?.alphaValue = revealed ? 1 : 0
+        hoverAction?.isHidden = !revealed
         timeLabel?.isHidden = revealed
+        if revealed { copiedLabel?.isHidden = true }
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = Theme.card.cgColor
-        if let previous = InboxCard.revealedCard, previous !== self, previous.hoverAction?.state != .on {
-            previous.setActionRevealed(false)
+    override func mouseEntered(with event: NSEvent) { setHovered(true) }
+    override func mouseExited(with event: NSEvent) { setHovered(false) }
+
+    /// Scrolling moves rows under a still pointer without enter or exit
+    /// events, so the list also sets hover from the pointer after a scroll.
+    func setHovered(_ hovered: Bool) {
+        if hovered {
+            layer?.backgroundColor = Theme.card.cgColor
+            if let previous = InboxCard.revealedCard, previous !== self {
+                previous.setHovered(false)
+            }
+            InboxCard.revealedCard = self
+            setActionRevealed(true)
+        } else {
+            if copiedUntil.map({ $0 < Date() }) ?? true { layer?.backgroundColor = NSColor.clear.cgColor }
+            if hoverAction?.state != .on { setActionRevealed(false) }
+            if InboxCard.revealedCard === self { InboxCard.revealedCard = nil }
         }
-        InboxCard.revealedCard = self
-        setActionRevealed(true)
-    }
-    override func mouseExited(with event: NSEvent) {
-        if copiedUntil.map({ $0 < Date() }) ?? true { layer?.backgroundColor = NSColor.clear.cgColor }
-        if hoverAction?.state != .on { setActionRevealed(false) }
-        if InboxCard.revealedCard === self { InboxCard.revealedCard = nil }
     }
 }
 

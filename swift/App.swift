@@ -651,7 +651,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.stopSpeechPlayback()
         }
         chatPanel.onTTSSpeak = { [weak self] request in
-            self?.handleTTSSpeak(request, reveal: false, showSettingsOnMissingKey: true)
+            guard let self else { return }
+            let before = self.ttsController.reading
+            self.handleTTSSpeak(request, reveal: false, showSettingsOnMissingKey: true)
+            // The reader is the one read-aloud surface and sits under the
+            // panel; a new reading folds the panel away so the followed text
+            // shows. Pause and resume from the panel leave it open.
+            if self.ttsController.reading != before, self.indicator.isReaderVisible { self.chatPanel.hide() }
         }
         chatPanel.onTTSSeek = { [weak self] position in
             self?.ttsController.seek(to: position)

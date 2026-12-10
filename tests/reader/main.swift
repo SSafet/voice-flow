@@ -199,7 +199,9 @@ reader.fasterButton.performClick(nil)
 reader.playButton.performClick(nil)
 reader.stopButton.performClick(nil)
 check(speeds == [-0.1, 0.1] && toggles == 1 && stops == 1, "speed, pause and stop controls reach the player")
-check(reader.titleLabel.stringValue == "FLORA", "the strip names the source")
+check(reader.titleLabel.stringValue == "FLORA · Generating…", "while the voice is generating the strip says so")
+reader.apply(state(0, reading: 2, paragraphs: [growing[0] + more], playback: .speaking))
+check(reader.titleLabel.stringValue == "FLORA", "the strip names the source once the voice speaks")
 
 reader.apply(state(20, reading: 3))
 spin(0.5)
@@ -258,6 +260,25 @@ wheel(-Int32(ReaderView.lineHeight))
 spin(0.5)
 check(reader.isSentenceVisible(0) && !reader.isCurrentControlVisible,
       "scrolling inside a tall sentence keeps it visible and Current hidden")
+
+// The highlight walks a multi-paragraph reading sentence by sentence, as the
+// player announces each one. Every spoken sentence must be in view and the
+// reader must keep following: layout changes are never a manual scroll.
+let walk: [[String]] = (1...4).map { paragraph in
+    (1...4).map { "Paragraph \(paragraph) sentence \($0) says something about the morning ferry and the tide." }
+}
+reader.apply(state(0, reading: 6, paragraphs: walk))
+spin(0.3)
+var lost: [Int] = []
+for sentence in 0..<16 {
+    reader.apply(state(sentence, reading: 6, paragraphs: walk))
+    spin(0.35)
+    if reader.model.scroll != .following || !reader.isSentenceVisible(sentence) || reader.model.current != sentence {
+        lost.append(sentence)
+    }
+}
+check(lost.isEmpty, "the reader follows every sentence of a multi-paragraph reading, lost \(lost)")
+check(!reader.isCurrentControlVisible, "Current never appears while the reader follows")
 
 if failures > 0 {
     print("reader tests: \(failures) failed")

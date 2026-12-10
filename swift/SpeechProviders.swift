@@ -100,6 +100,17 @@ enum SpeechProvider: String, CaseIterable {
         }
     }
 
+    /// How many sentences may generate at once. The Realtime socket answers one
+    /// response at a time; OpenRouter takes separate requests, so the next
+    /// sentences generate while the current one plays and no sentence waits
+    /// for a whole first-byte delay of its own.
+    var parallelLines: Int {
+        switch self {
+        case .openai: return 1
+        case .gemini: return 3
+        }
+    }
+
     var models: [SpeechModel] {
         switch self {
         case .openai:

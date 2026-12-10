@@ -103,6 +103,34 @@ func runPanelTests() {
            "clicking a row copies its text to the pasteboard")
     expect(pastedCard.copiedLabel?.isHidden == false, "copying shows a visible confirmation")
 
+    // Hover: one row at a time shows Continue in place of its time, and the
+    // text ends before it. Entering another row clears the previous one.
+    guard let keptCard = cards().first(where: { $0 !== pastedCard }),
+          let keptText = keptCard.textLabel, let keptAction = keptCard.hoverAction else {
+        expect(false, "the kept dictation row is missing")
+        return
+    }
+    keptCard.setHovered(true)
+    inbox.layoutSubtreeIfNeeded()
+    let textEnd = keptText.convert(keptText.bounds, to: keptCard).maxX
+    let actionStart = keptAction.convert(keptAction.bounds, to: keptCard).minX
+    expect(!keptAction.isHidden && keptCard.timeLabel?.isHidden == true && textEnd <= actionStart,
+           "a hovered row shows Continue after its text, got text end \(textEnd), Continue at \(actionStart)")
+    pastedCard.setHovered(true)
+    expect(keptAction.isHidden && keptCard.timeLabel?.isHidden == false
+           && keptCard.layer?.backgroundColor == NSColor.clear.cgColor,
+           "entering another row clears the previous row's hover")
+    pastedCard.setHovered(false)
+
+    inbox.select(.failed)
+    panel.setUndeliveredRecordings([])
+    inbox.layoutSubtreeIfNeeded()
+    let emptyTexts = descendants(of: inbox).compactMap { ($0 as? NSTextField)?.stringValue }
+    expect(emptyTexts.contains("No failed recordings") && !emptyTexts.contains("No dictations yet"),
+           "an empty Failed filter says no recordings failed, got \(emptyTexts)")
+    inbox.select(.all)
+    inbox.layoutSubtreeIfNeeded()
+
     expect(Set(AdvancedSurface.allCases) == [.assistants, .automations, .sources, .queue, .runtimes,
                                              .dictation, .readAloud, .watcher, .sync],
            "Advanced reaches every surface that left the top level")
