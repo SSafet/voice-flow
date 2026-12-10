@@ -578,6 +578,20 @@ do {
     expect(rig.openRouter.spoken.compactMap(\.text) == texts, "a reinstated reading asks for the rest in order, got \(rig.openRouter.spoken.compactMap(\.text))")
 }
 
+do {
+    useGemini()
+    let rig = Rig(routed: true, interruptionGrace: 2)
+    rig.openRouter.replies["Fails while silenced."] = .status(500, body: "oops")
+    rig.read(["Fails while silenced."])
+    rig.tts.interrupt()
+    waitFor("the silenced sentence fails") { rig.openRouter.spoken.count == 1 }
+    spin(0.5)
+    _ = rig.tts.reinstateInterrupted()
+    spin(0.1)
+    expect(rig.tts.status.phase == .error && rig.failures == ["Gemini (OpenRouter) error: HTTP 500"],
+           "a reading that failed while silenced shows its error when reinstated, got \(rig.tts.status.phase) \(rig.failures)")
+}
+
 settings.speechProvider = .openai
 
 for race in seekRaceCases { race.run() }

@@ -292,7 +292,9 @@ final class TTSController {
         run.paused = false
         run.movedAt = Date()
         output.setPaused(false, take: run.take)
-        publish()
+        // A reinstated reading asks for the rest only once it plays again.
+        pump(run)
+        if run === self.run { publish() }
     }
 
     func stop() {
@@ -324,8 +326,8 @@ final class TTSController {
         returning.paused = true
         returning.sounding = false
         startWatchdog()
-        pump(returning)
-        publish()
+        settleFetch(returning)
+        if run === returning { publish() }
         return before
     }
 
