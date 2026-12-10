@@ -134,7 +134,6 @@ class FloatingIndicator: NSObject {
     private var panel: KeyablePanel!
     private var capsuleLayer: CALayer!
     private var pillLayer: CALayer!
-    private var sheenLayer: CAGradientLayer!
     private var glassView: PillGlassView!
     private var watcherRingLayer: CALayer!
     private var waveView: WaveDotsView!
@@ -387,7 +386,6 @@ class FloatingIndicator: NSObject {
             layer.frame = CGRect(x: 0, y: 0, width: width, height: height)
             layer.cornerRadius = height / 2
         }
-        sheenLayer.frame = CGRect(x: 0, y: 0, width: width, height: height)
         syncGlass()
     }
 
@@ -863,8 +861,6 @@ class FloatingIndicator: NSObject {
         pillLayer = CALayer()
         pillLayer.masksToBounds = true
         capsuleLayer.addSublayer(pillLayer)
-        sheenLayer = PillGlassView.sheen()
-        pillLayer.addSublayer(sheenLayer)
 
         watcherRingLayer = CALayer()
         watcherRingLayer.backgroundColor = NSColor.clear.cgColor
@@ -1141,8 +1137,8 @@ extension FloatingIndicator: NSTextFieldDelegate {
 }
 
 /// Frosted dark glass behind the pill capsule: the window server blurs what
-/// is behind the pill, the capsule layers on top add an obsidian tint, a top
-/// sheen and a light rim. It never takes clicks; the pill below handles them.
+/// is behind the pill, the capsule layers on top add an obsidian tint and a
+/// light rim. It never takes clicks; the pill below handles them.
 final class PillGlassView: NSVisualEffectView {
     static let tint = NSColor(r: 13, g: 14, b: 17, a: 105)
     static let rim = NSColor(r: 255, g: 255, b: 255, a: 62)
@@ -1181,23 +1177,6 @@ final class PillGlassView: NSVisualEffectView {
         image.resizingMode = .stretch
         masks[key] = image
         return image
-    }
-
-    /// A bright fine highlight along the top fading into clear glass, then a
-    /// faint shade at the bottom edge.
-    static func sheen() -> CAGradientLayer {
-        let sheen = CAGradientLayer()
-        sheen.colors = [
-            NSColor(white: 1, alpha: 0.30).cgColor,
-            NSColor(white: 1, alpha: 0.10).cgColor,
-            NSColor(white: 1, alpha: 0.0).cgColor,
-            NSColor(white: 0, alpha: 0.0).cgColor,
-            NSColor(white: 0, alpha: 0.22).cgColor,
-        ]
-        sheen.locations = [0, 0.16, 0.5, 0.62, 1]
-        sheen.startPoint = CGPoint(x: 0.5, y: 1)
-        sheen.endPoint = CGPoint(x: 0.5, y: 0)
-        return sheen
     }
 }
 
