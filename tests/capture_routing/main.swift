@@ -98,6 +98,10 @@ expect(!CaptureHoldPolicy.isDictation(heldFor: 0.2, pressedWithChord: false), "a
 expect(CaptureHoldPolicy.isDictation(heldFor: 0.4, pressedWithChord: false), "one short word is a dictation")
 expect(!CaptureHoldPolicy.isDictation(heldFor: 0.5, pressedWithChord: true), "opening draw mode is not a dictation")
 expect(CaptureHoldPolicy.isDictation(heldFor: 5, pressedWithChord: true), "drawing during a dictation keeps it")
+expect(CaptureHoldPolicy.afterOtherKey(heldFor: 1.0) == .discard,
+       "a shortcut typed at a normal pace on the Dictate keys leaves no dictation")
+expect(CaptureHoldPolicy.afterOtherKey(heldFor: 2.5) == .keepInInbox,
+       "a shortcut after a real talk keeps the words in the Inbox")
 
 func pasteRun(_ start: TimeInterval, _ phase: CaptureRunPhase) -> CaptureRun {
     var run = CaptureRun(id: UUID(), capability: .dictate, route: .paste(paste),

@@ -423,6 +423,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         annotationOverlay.onEditingChanged = { [weak self] editing in
             guard let self else { return }
+            self.hotkeyManager.cancelsOnOtherKeys = !editing
             self.chatPanel.setAnnotating(editing)
             self.indicator.setAnnotating(editing)
             if !editing { self.deliverWaitingCaptures() }
@@ -1363,6 +1364,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.yieldCaptureToLongerChord( .dictate)
         }
         hotkeyManager.allowsHandsFreeDoublePress = false
+        hotkeyManager.cancelsOnOtherKeys = true
 
         // Double-tap = brain dump: talk into Voice Flow's Inbox from anywhere,
         // no paste target involved (ticket #2).
@@ -2357,10 +2359,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Another key joined the held keys, so they were a shortcut. A short
+    /// hold is discarded without a trace; after a real talk the words are
+    /// kept in the Inbox, never pasted into the app that took the shortcut.
     private func yieldCaptureToLongerChord(_ capability: CaptureCapability) {
-        guard let id = activeRunId, captureRuns[id]?.trigger == .hold else { return }
+        guard let id = activeRunId, let run = captureRuns[id],
+              run.trigger == .hold, run.capability == capability else { return }
         captureRuns[id]?.pressedWithChord = true
-        releaseCapture(capability)
+        switch CaptureHoldPolicy.afterOtherKey(heldFor: Date().timeIntervalSince(run.startedAt)) {
+        case .discard:
+            discardCapture(id)
+        case .keepInInbox:
+            vflog("capture \(id): another key joined the hold after a talk; keeping the words in the Inbox")
+            captureRuns[id]?.route = .historyOnly
+            stopCapture()
+        }
     }
 
     private func discardCapture(_ id: UUID) {

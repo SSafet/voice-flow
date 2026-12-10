@@ -578,6 +578,12 @@ class HotkeyManager {
     var onCancel: (() -> Void)?
     var onHandsFree: ((Bool) -> Void)?
     var allowsHandsFreeDoublePress = false
+    /// The hold is the whole gesture (the Dictate keys): any other key or an
+    /// added modifier while it is down makes it a shortcut, so the hold is
+    /// cancelled through `onCancel` however long it has run. Draw keys past
+    /// the chord window still join it. Off while draw mode has the keyboard,
+    /// because keys are drawing tools there.
+    var cancelsOnOtherKeys = false
 
     private var keyCode: CGKeyCode
     private var requiredModifiers: CGEventFlags = []
@@ -603,6 +609,9 @@ class HotkeyManager {
     private var doubleTapPressedAt: TimeInterval?
     private var doubleTapSessionActive = false
     private var doubleTapContaminated = false
+    /// A hold cancelled by another key stays spent until its keys are let go,
+    /// so lifting ⌘ from ⌃⇧⌘4 does not start a new dictation.
+    private var spentHold = false
     private var eventTap: CFMachPort?
 
     /// While the settings key recorder is capturing a new shortcut, hotkeys
@@ -669,6 +678,7 @@ class HotkeyManager {
             self.pendingTimer = nil
             self.cancelPendingActivation()
             self.pressedModifierKeyCodes.removeAll()
+            self.spentHold = false
             self.resetDoubleTapState()
         }
         CFRunLoopWakeUp(Self.tapRunLoop)
@@ -791,11 +801,18 @@ class HotkeyManager {
             let expected = normalizeModifiers(requiredModifiers).union(triggerModifier)
             let held = normalizeModifiers(event.flags)
             let primaryDown = pressedModifierKeyCodes.contains(keyCode)
+            if spentHold {
+                if !primaryDown || !containsAllModifiers(held, expected) { spentHold = false }
+                return false
+            }
             if primaryDown && held == expected {
                 armOrHandleModifierPress()
             } else if primaryDown && hasExactModifierDescendant(for: held) {
                 // Keep the prefix alive until the descendant manager handles
                 // this same event and cancels it with discard semantics.
+            } else if cancelsOnOtherKeys && primaryDown && containsAllModifiers(held, expected) {
+                // An added modifier (⌃⇧ then ⌘ for ⌃⇧⌘4): a shortcut, not a talk.
+                cancelForDescendantChord()
             } else {
                 cancelPendingActivation()
                 handleRelease()
@@ -803,7 +820,7 @@ class HotkeyManager {
             return false
         } else if type == .keyDown || type == .keyUp {
             guard HotkeySpec.modifierFlag(for: keyCode) == nil else {
-                if type == .keyDown { yieldToShortcut(kc) }
+                if type == .keyDown { yieldToShortcut(kc, flags: event.flags) }
                 return false
             }
             guard kc == keyCode else { return false }
@@ -998,11 +1015,23 @@ class HotkeyManager {
         }
     }
 
-    private func yieldToShortcut(_ pressedKey: CGKeyCode) {
+    private func yieldToShortcut(_ pressedKey: CGKeyCode, flags: CGEventFlags) {
+        guard pendingActivation || pressed, !isTriggerAliasKeyCode(pressedKey) else { return }
         let heldFor = ProcessInfo.processInfo.systemUptime - pressTime
-        guard pendingActivation || (pressed && heldFor < CaptureHoldPolicy.longestChord),
-              !isTriggerAliasKeyCode(pressedKey) else { return }
+        let withinChordWindow = pendingActivation || heldFor < CaptureHoldPolicy.longestChord
+        // Past the chord window the draw keys join the hold; with
+        // cancelsOnOtherKeys every other key still makes it a shortcut.
+        guard withinChordWindow || (cancelsOnOtherKeys && !isJoiningKey(pressedKey, flags: flags))
+        else { return }
         cancelForDescendantChord()
+    }
+
+    private func isJoiningKey(_ pressedKey: CGKeyCode, flags: CGEventFlags) -> Bool {
+        let held = normalizeModifiers(flags)
+        return Self.activeManagers.contains { other in
+            other.joinsHeldPrefix && other.keyCode == pressedKey
+                && other.normalizeModifiers(other.requiredModifiers) == held
+        }
     }
 
     private func cancelForDescendantChord() {
@@ -1011,6 +1040,7 @@ class HotkeyManager {
             return
         }
         let wasActive = pressed
+        if cancelsOnOtherKeys && (wasActive || pendingActivation) { spentHold = true }
         cancelPendingActivation()
         pressed = false
         pendingRelease = false
