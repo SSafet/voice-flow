@@ -127,6 +127,12 @@ func seedSampleInbox(_ chatPanel: ChatPanel) {
     for (text, time, destination) in samples {
         chatPanel.addDictation(text: text, time: time, destination: destination, seen: destination != .kept)
     }
+    // Rows that carry a screenshot or a continuous capture read left to right
+    // like the plain rows: icon, text, time.
+    chatPanel.addDictation(text: "Does the chart on this page add up?", time: "13:41",
+                           destination: .pasted, attachments: ["proof-shot.jpg"])
+    chatPanel.addDictation(text: "Screen capture (11 frames)", time: "13:52", destination: .kept, seen: true,
+                           attachments: (1...11).map { "frames/frame-\($0).jpg" }, captureId: "proof-capture")
     chatPanel.setUndeliveredRecordings([PendingRecording(
         id: UUID(uuidString: "6F1C2A4E-0000-4000-8000-00000000C0DE")!, recordedAt: Date().addingTimeInterval(-300),
         seconds: 47, status: .failed("OpenRouter timed out"), screenshot: nil)])
