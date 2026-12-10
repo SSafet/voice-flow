@@ -658,7 +658,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // The reader is the one read-aloud surface and sits under the
             // panel; a new reading folds the panel away so the followed text
             // shows. Pause and resume from the panel leave it open.
-            if self.ttsController.reading != before, self.indicator.isReaderVisible { self.chatPanel.hide() }
+            if self.ttsController.reading != before, self.indicator.isReaderVisible { self.chatPanel.hide(.reading) }
         }
         chatPanel.onTTSSeek = { [weak self] position in
             self?.ttsController.seek(to: position)
@@ -1909,7 +1909,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if stoppedTranscription { return }
         if chatPanel?.handleMissionControlEscape() == true { return }
-        if chatPanel?.isVisible == true { chatPanel.hide() }
+        if chatPanel?.isVisible == true { chatPanel.hide(.escape) }
         if indicator?.isGrownVisible == true {
             // Esc de-escalates, never stops audio (ticket VF-48): the
             // collapse's onCollapsed hands the surface to the strip.
