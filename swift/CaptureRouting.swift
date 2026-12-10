@@ -68,9 +68,22 @@ enum CaptureTrigger {
 enum CaptureHoldPolicy {
     static let longestTap: TimeInterval = 0.3
     static let longestChord: TimeInterval = 0.6
+    /// Nobody types a shortcut this slowly, so a hold this long before
+    /// another key joined it was a person talking.
+    static let shortestTalkBeforeOtherKey: TimeInterval = 2.0
+
+    enum OtherKeyOutcome: Equatable {
+        case discard
+        case keepInInbox
+    }
 
     static func isDictation(heldFor seconds: TimeInterval, pressedWithChord: Bool) -> Bool {
         seconds >= (pressedWithChord ? longestChord : longestTap)
+    }
+
+    /// The Dictate keys were held when another key or modifier joined them.
+    static func afterOtherKey(heldFor seconds: TimeInterval) -> OtherKeyOutcome {
+        seconds >= shortestTalkBeforeOtherKey ? .keepInInbox : .discard
     }
 }
 
@@ -105,7 +118,9 @@ enum GrownConversationFocus {
 struct CaptureRun {
     let id: UUID
     let capability: CaptureCapability
-    let route: CaptureRoute
+    /// Frozen at capture start; only a hold ended by a shortcut narrows it
+    /// to `.historyOnly` (`CaptureHoldPolicy.afterOtherKey`).
+    var route: CaptureRoute
     let startedAt: Date
     /// Display selected when the hotkey began; never recomputed by an async
     /// screenshot or transcription callback.

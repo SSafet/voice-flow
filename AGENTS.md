@@ -245,10 +245,17 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
   whenever annotate mode ends); on stop, everything becomes a **capture
   bundle** on disk (`CaptureStore`, see below) and follows the same contextual
   route.
-- Overlapping bindings use longest-match precedence: if a modifier-only
-  capture hotkey is held and a configured chord extends it (for example
-  `Control+Shift` → `Control+Shift+1`), a prefix run held for
-  less than 0.6 s is discarded and only the longer capability starts (`HotkeyPrecedence` / `HotkeyManager.onCancel`).
+- Overlapping bindings: the Dictate hold is exactly its keys
+  (`HotkeyManager.cancelsOnOtherKeys`). Any other key or added modifier while
+  it is down (`Control+Shift` → `Control+Shift+1`, or another app's
+  `Control+Shift+Command+4`) makes it a shortcut, whatever the elapsed time:
+  a hold under 2 s is discarded silently (no paste, Inbox entry or flash), a
+  longer one ends and keeps its words in the Inbox only
+  (`CaptureHoldPolicy.afterOtherKey`). Lifting the extra modifier does not
+  start a new dictation until the keys are let go. The draw keys are the
+  exception: under 0.6 s they are the draw chord, later they join the
+  dictation. In draw mode keys are drawing tools, so only a key within 0.6 s
+  of the press discards it (`HotkeyPrecedence` / `HotkeyManager.onCancel`).
 - Routing is capability-first: `CaptureRun` (`swift/CaptureRouting.swift`)
   freezes a UUID, visible conversation, pending interaction, and explicit
   paste target when capture begins. Screenshot/transcription callbacks join by
