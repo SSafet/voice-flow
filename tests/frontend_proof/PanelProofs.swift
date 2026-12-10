@@ -1,4 +1,5 @@
 import Cocoa
+import SwiftUI
 
 final class ProofAgentsSource: AgentsDataSource {
     var sessions: [AgentSessionRow] = []
@@ -164,6 +165,8 @@ func panelProofShots() -> [ProofShot] {
         shots.append(ProofShot(name: "panel-settings-\(group.rawValue)", caption: caption, view: panelView(panel)))
     }
 
+    shots += settingsPickerShots()
+
     let reader = makePanel(sampleFloraSource())
     reader.applyTTSRequest(TTSRequest(
         text: "Families lose about an hour a week deciding what to buy. We built a list that plans itself from what you already cook. It works offline, it shares with everyone at home, and it learns the brands you like.",
@@ -172,5 +175,100 @@ func panelProofShots() -> [ProofShot] {
     reader.open(.readAloud)
     shots.append(ProofShot(name: "panel-read-aloud", caption: "Read aloud utility",
                            view: panelView(reader)))
+    return shots
+}
+
+private func descendants(of view: NSView) -> [NSView] {
+    [view] + view.subviews.flatMap { descendants(of: $0) }
+}
+
+/// Draws a view into an image at 2x, through a borderless offscreen window.
+private func snapshot(_ view: NSView, scale: CGFloat = 2) -> NSView {
+    let host = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: view.bounds.width, height: view.bounds.height),
+                        styleMask: [.borderless], backing: .buffered, defer: false)
+    host.isReleasedWhenClosed = false
+    host.contentView = view
+    view.layoutSubtreeIfNeeded()
+    pumpRunLoop()
+    view.layoutSubtreeIfNeeded()
+    view.display()
+    CATransaction.flush()
+    let size = view.bounds.size
+    let context = CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
+                            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.scaleBy(x: scale, y: scale)
+    if view.isFlipped || view.layer?.isGeometryFlipped == true {
+        context.translateBy(x: 0, y: size.height)
+        context.scaleBy(x: 1, y: -1)
+    }
+    view.layer?.render(in: context)
+    host.contentView = nil
+    let image = NSView(frame: NSRect(origin: .zero, size: size))
+    image.wantsLayer = true
+    image.layer?.contents = context.makeImage()
+    image.layer?.contentsGravity = .resize
+    return image
+}
+
+/// The Settings panel with the model list beside it. The list is a popover,
+/// a separate window an offscreen render of the panel cannot include, so the
+/// proof draws the same SwiftUI list next to the panel.
+private func panelWithPopover(_ panel: NSView, list: SearchablePickerList, caption: String) -> NSView {
+    let left = snapshot(panel)
+    let popover = NSHostingView(rootView: list)
+    popover.frame = NSRect(origin: .zero, size: SearchablePicker.popoverSize)
+    let right = snapshot(popover)
+    let gap: CGFloat = 24
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: left.frame.width + gap + right.frame.width,
+                                         height: max(left.frame.height, right.frame.height)))
+    container.wantsLayer = true
+    left.frame.origin = NSPoint(x: 0, y: container.frame.height - left.frame.height)
+    right.frame.origin = NSPoint(x: left.frame.width + gap, y: container.frame.height - right.frame.height - 96)
+    right.layer?.cornerRadius = 10
+    right.layer?.masksToBounds = true
+    right.layer?.borderColor = Theme.borderHover.cgColor
+    right.layer?.borderWidth = 1
+    container.addSubview(left)
+    container.addSubview(right)
+    return container
+}
+
+private func settingsPickerShots() -> [ProofShot] {
+    var shots: [ProofShot] = []
+    let controller = SettingsPanelController(liveProbes: false)
+    controller.store.provider = .openRouter
+    controller.state.group = .voice
+    let panel = makePanel(sampleFloraSource(), settings: controller)
+    panel.open(.settings)
+    let content = panelView(panel)
+    let models = SearchableChoice.models(controller.store.provider.choices(including: controller.store.dictationModel),
+                                         provider: .openRouter)
+    let selected = controller.store.dictationModel.id
+    for (query, caption) in [("streaming", "Settings: the model list searched for streaming"),
+                             ("free", "Settings: the model list searched for free"),
+                             ("", "Settings: the full model list, fixed size, current model ticked")] {
+        let list = SearchablePickerList(prompt: "Search models…", choices: models, selection: selected,
+                                        query: query, onPick: { _ in })
+        let name = query.isEmpty ? "settings-model-list-open" : "settings-model-search-\(query)"
+        shots.append(ProofShot(name: name, caption: caption, view: panelWithPopover(content, list: list, caption: caption)))
+    }
+
+    let gemini = SettingsPanelController(liveProbes: false)
+    gemini.store.speechProvider = .gemini
+    let geminiPanel = makePanel(sampleFloraSource(), settings: gemini)
+    geminiPanel.open(.settings)
+    let geminiContent = panelView(geminiPanel)
+    if let scroll = descendants(of: gemini.view).compactMap({ $0 as? NSScrollView }).first,
+       let document = scroll.documentView {
+        let bottom = max(0, document.frame.height - scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: bottom))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+    let voices = SearchablePickerList(prompt: "Search voices…", choices: SearchableChoice.voices(SpeechProvider.gemini.voices),
+                                      selection: gemini.store.speechVoice, query: "", onPick: { _ in })
+    shots.append(ProofShot(name: "settings-voice-bottom-gemini-voices",
+                           caption: "Settings scrolled to the bottom, with Gemini's 30 voices in the same searchable list",
+                           view: panelWithPopover(geminiContent, list: voices, caption: "")))
     return shots
 }

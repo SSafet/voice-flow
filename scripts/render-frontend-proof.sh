@@ -15,4 +15,7 @@ swiftc -D VOICE_FLOW_QA "${SOURCES[@]}" "$PROJECT_DIR"/tests/frontend_proof/*.sw
     -framework Accelerate -framework Security -framework ScreenCaptureKit -lsqlite3 \
     -sdk "$(xcrun --show-sdk-path)" -suppress-warnings -o "$WORK/frontend_proof"
 mkdir -p "$WORK/config"
+# OpenRouter's public transcription catalog as of 2026-12-10, so the model list
+# shows the real 37 models instead of the three built in.
+cp "$PROJECT_DIR/tests/frontend_proof/openrouter-transcription-models.json" "$WORK/config/"
 VOICE_FLOW_CONFIG_ROOT="$WORK/config" "$WORK/frontend_proof" "$OUT"

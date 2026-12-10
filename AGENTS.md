@@ -259,8 +259,8 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
   FLORA then appears as the stable local `assistant:flora` picker session.
   Closed-panel turns show only working/new-message receipts and unread state;
   the prompt and reply grow only after the user explicitly selects FLORA.
-- **The pill IS the whole surface**. `FloatingIndicator` is a 52×18 obsidian
-  pill whose three dots are a `WaveDotsView` (`swift/WaveDots.swift`): quiet
+- **The pill IS the whole surface**. `FloatingIndicator` is a 52×18 frosted dark
+  glass pill (`PillGlassView`) whose three energy-orb dots are a `WaveDotsView` (`swift/WaveDots.swift`): quiet
   at rest, the middle dot amber while anything is unread, and two bold wave
   lines weaving through the dots while listening, drawing while recording,
   thinking or speaking. Then the pill eases out to 84×30

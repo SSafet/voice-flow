@@ -151,6 +151,65 @@ struct WaveDotsModel: Equatable {
     }
 }
 
+/// Cached sprites for the energy-ball dots: a glowing corona and an orb with a
+/// hot cream core. Each colour is drawn once at high resolution and scaled by
+/// the layers, so 60 fps costs only frame and opacity changes.
+enum EnergyOrb {
+    static let core = NSColor(r: 255, g: 248, b: 232)
+    static let pearl = NSColor(r: 236, g: 230, b: 220)
+    private static var bodies: [String: CGImage] = [:]
+    private static var coronas: [String: CGImage] = [:]
+    private static let space = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    static func body(_ color: NSColor) -> CGImage {
+        let key = key(color)
+        if let cached = bodies[key] { return cached }
+        let c = rgb(color), w = rgb(core)
+        func mix(_ t: CGFloat) -> [CGFloat] { (0..<3).map { w[$0] + (c[$0] - w[$0]) * t } }
+        let image = sprite(pixels: 96, stops: [
+            (0.0, w + [1]),
+            (0.22, mix(0.35) + [1]),
+            (0.58, c + [1]),
+            (0.86, c.map { $0 * 0.82 } + [0.96]),
+            (1.0, c.map { $0 * 0.7 } + [0]),
+        ])
+        bodies[key] = image
+        return image
+    }
+
+    static func corona(_ color: NSColor) -> CGImage {
+        let key = key(color)
+        if let cached = coronas[key] { return cached }
+        let c = rgb(color)
+        let image = sprite(pixels: 160, stops: [
+            (0.0, c + [0.75]),
+            (0.3, c + [0.42]),
+            (0.62, c + [0.12]),
+            (1.0, c + [0]),
+        ])
+        coronas[key] = image
+        return image
+    }
+
+    private static func key(_ color: NSColor) -> String { rgb(color).map { String(Int($0 * 255)) }.joined(separator: ",") }
+
+    private static func rgb(_ color: NSColor) -> [CGFloat] {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        return [c.redComponent, c.greenComponent, c.blueComponent]
+    }
+
+    private static func sprite(pixels: Int, stops: [(CGFloat, [CGFloat])]) -> CGImage {
+        let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let gradient = CGGradient(colorSpace: space, colorComponents: stops.flatMap(\.1),
+                                  locations: stops.map(\.0), count: stops.count)!
+        let mid = CGPoint(x: CGFloat(pixels) / 2, y: CGFloat(pixels) / 2)
+        context.drawRadialGradient(gradient, startCenter: mid, startRadius: 0, endCenter: mid,
+                                   endRadius: CGFloat(pixels) / 2, options: [])
+        return context.makeImage()!
+    }
+}
+
 final class WaveDotsView: NSView {
     var style = WaveDotsStyle.pillRest { didSet { render() } }
     var activeStyle: WaveDotsStyle? { didSet { render() } }
@@ -162,9 +221,11 @@ final class WaveDotsView: NSView {
     }
 
     private(set) var model = WaveDotsModel()
-    private let lineA = CAShapeLayer()
-    private let lineB = CAShapeLayer()
+    /// Each wave line is three strokes on one path: a soft halo, the coloured
+    /// line, and a thin hot filament.
+    private let lineA = WaveStroke(), lineB = WaveStroke()
     private var dots: [CALayer] = []
+    private var coronas: [CALayer] = []
     private var timer: Timer?
     private var lastTick: CFTimeInterval = 0
     private var level: Float = 0
@@ -173,17 +234,19 @@ final class WaveDotsView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.masksToBounds = false
-        for line in [lineA, lineB] {
-            line.fillColor = nil
-            line.lineCap = .round
-            line.lineJoin = .round
-            layer?.addSublayer(line)
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        func sublayer<L: CALayer>(_ made: L, _ name: String) -> L {
+            made.name = name
+            made.contentsScale = scale
+            made.contentsGravity = .resize
+            layer?.addSublayer(made)
+            return made
         }
-        dots = (0..<WaveDotsModel.dotCount).map { _ in
-            let dot = CALayer()
-            layer?.addSublayer(dot)
-            return dot
-        }
+        for line in [lineA, lineB] { line.halo = sublayer(line.halo, "wave-halo") }
+        coronas = (0..<WaveDotsModel.dotCount).map { _ in sublayer(CALayer(), "orb-corona") }
+        for line in [lineA, lineB] { line.body = sublayer(line.body, "wave") }
+        for line in [lineA, lineB] { line.core = sublayer(line.core, "wave-core") }
+        dots = (0..<WaveDotsModel.dotCount).map { _ in sublayer(CALayer(), "orb") }
         render()
     }
 
@@ -250,18 +313,24 @@ final class WaveDotsView: NSView {
         if !model.animates { updateTimer() }
     }
 
-    private var palette: (dot: NSColor, line: NSColor, accentDot: NSColor) {
+    /// Orb colours and how brightly each glows: quiet pearl at rest, a golden
+    /// middle orb for an unread reply, incandescent amber or coral while active.
+    private var palette: (dot: NSColor, line: NSColor, accentDot: NSColor, glow: CGFloat, accentGlow: CGFloat,
+                          body: Float) {
         switch model.mode {
         case .rest:
-            return (Theme.dotRest, Theme.accent, model.unread ? Theme.accent : Theme.dotRest)
+            return (EnergyOrb.pearl, Theme.accent, model.unread ? Theme.accent : EnergyOrb.pearl,
+                    0.22, model.unread ? 0.85 : 0.22, 0.62)
         case .paused:
-            return (Theme.accent.withAlphaComponent(0.55), Theme.accent, Theme.accent.withAlphaComponent(0.55))
+            return (Theme.accent, Theme.accent, Theme.accent, 0.3, 0.3, 0.6)
         case .listening:
-            return (Theme.accent, Theme.coral, Theme.accent)
-        case .drawing, .marking:
-            return (Theme.coral, Theme.coral, Theme.coral)
+            return (Theme.accent, Theme.coral, Theme.accent, 0.55, 0.55, 1)
+        case .drawing:
+            return (Theme.coral, Theme.coral, Theme.coral, 0.55, 0.55, 1)
+        case .marking:
+            return (Theme.coral, Theme.coral, Theme.coral, 0.4, 0.4, 0.95)
         case .thinking, .speaking:
-            return (Theme.accent, Theme.accent, Theme.accent)
+            return (Theme.accent, Theme.accent, Theme.accent, 0.55, 0.55, 1)
         }
     }
 
@@ -270,27 +339,56 @@ final class WaveDotsView: NSView {
         CATransaction.setDisableActions(true)
         let colors = palette
         let look = currentStyle
+        let energy = CGFloat(model.envelope)
         let anchor: CGFloat? = activeStyle == nil ? nil : look.size.height
         let centers = WaveDotsModel.dotCenters(in: bounds, spacing: look.spacing, height: anchor)
-        let radius = look.dotRadius * (1 + 0.1 * CGFloat(model.envelope))
-        for (index, dot) in dots.enumerated() {
+        let radius = look.dotRadius * (1 + 0.1 * energy)
+        let reach = radius * (2.1 + 0.9 * energy)
+        for index in dots.indices {
             let center = centers[index]
-            dot.frame = CGRect(x: center.x - radius, y: center.y - radius,
-                               width: radius * 2, height: radius * 2)
-            dot.cornerRadius = radius
-            dot.backgroundColor = (index == 1 ? colors.accentDot : colors.dot).cgColor
+            let color = index == 1 ? colors.accentDot : colors.dot
+            let dot = dots[index], corona = coronas[index]
+            dot.frame = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            dot.contents = EnergyOrb.body(color)
+            dot.opacity = colors.body
+            corona.frame = CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2)
+            corona.contents = EnergyOrb.corona(color)
+            corona.opacity = Float(min(1, (index == 1 ? colors.accentGlow : colors.glow) + 0.45 * energy))
         }
         let (a, b) = model.curves(in: bounds, spacing: look.spacing, amplitude: look.amplitude, height: anchor)
-        lineA.path = a
-        lineB.path = b
-        lineA.lineWidth = look.lineWidth
-        lineB.lineWidth = look.lineWidth * 0.85
-        lineA.strokeColor = colors.line.cgColor
-        lineB.strokeColor = colors.line.withAlphaComponent(0.7).cgColor
-        let opacity = Float(min(1, model.envelope * 5))
-        lineA.opacity = opacity
-        lineB.opacity = opacity
+        let visible = min(1, energy * 5)
+        lineA.draw(a, width: look.lineWidth, color: colors.line, opacity: visible)
+        lineB.draw(b, width: look.lineWidth * 0.85, color: colors.line.withAlphaComponent(0.7), opacity: visible)
         CATransaction.commit()
         onRender?(look)
+    }
+}
+
+private final class WaveStroke {
+    var halo = CAShapeLayer()
+    var body = CAShapeLayer()
+    var core = CAShapeLayer()
+
+    init() {
+        for line in [halo, body, core] {
+            line.fillColor = nil
+            line.lineCap = .round
+            line.lineJoin = .round
+        }
+    }
+
+    func draw(_ path: CGPath, width: CGFloat, color: NSColor, opacity: CGFloat) {
+        halo.path = path
+        body.path = path
+        core.path = path
+        halo.lineWidth = width * 2.4
+        body.lineWidth = width
+        core.lineWidth = max(0.6, width * 0.38)
+        halo.strokeColor = color.withAlphaComponent(color.alphaComponent * 0.2).cgColor
+        body.strokeColor = color.cgColor
+        core.strokeColor = EnergyOrb.core.withAlphaComponent(0.85 * color.alphaComponent).cgColor
+        halo.opacity = Float(opacity)
+        body.opacity = Float(opacity)
+        core.opacity = Float(opacity)
     }
 }
