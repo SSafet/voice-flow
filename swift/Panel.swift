@@ -41,6 +41,9 @@ final class ChatPanel {
     private var settingsView: NSView?
     private var clickOutsideMonitor: Any?
     private var lastActivity: AgentActivity = .idle
+    /// The app that was in front when an explicit open activated Voice Flow;
+    /// it gets activation back when the panel hides.
+    private(set) var returnsFocusTo: pid_t?
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
@@ -56,7 +59,11 @@ final class ChatPanel {
     func present(_ next: PanelRoute) {
         open(next)
         show(focusInput: false)
-        Desktop.activateSelf()
+        takeFocus()
+    }
+
+    private func takeFocus() {
+        returnsFocusTo = Desktop.takeFocus(returningTo: returnsFocusTo)
         Desktop.focus(panel)
     }
 
@@ -79,20 +86,23 @@ final class ChatPanel {
                 panel.animator().alphaValue = 1
             }
         }
-        if focusInput {
-            Desktop.activateSelf()
-            Desktop.focus(panel)
-        }
+        if focusInput { takeFocus() }
         refreshAgents()
         installClickOutsideMonitor()
         if !wasVisible, route == .settings { onSettingsVisibilityChanged?(true) }
         onShown?()
     }
 
-    func hide() {
+    /// Every hide gives activation back to the app that was in front. A click
+    /// outside activates the clicked app itself, so that path waits for it
+    /// and gives activation back only when the click went to no app, such as
+    /// the menu bar.
+    func hide(byClickOutside: Bool = false) {
         vflog("chat panel: hide()")
         removeClickOutsideMonitor()
         panel.orderOut(nil)
+        Desktop.returnFocus(to: returnsFocusTo, after: byClickOutside ? 0.3 : 0)
+        returnsFocusTo = nil
         if route == .settings { onSettingsVisibilityChanged?(false) }
     }
 
@@ -170,7 +180,7 @@ final class ChatPanel {
         ) { [weak self] _ in
             guard let self, self.panel.attachedSheet == nil,
                   !(NSApp.keyWindow is NSOpenPanel), !(NSApp.keyWindow is NSSavePanel) else { return }
-            self.hide()
+            self.hide(byClickOutside: true)
         }
     }
 
@@ -595,7 +605,11 @@ final class ChatPanel {
 final class KeyablePanel: NSPanel {
     var onEscape: (() -> Void)?
     var onCommand: ((String) -> Bool)?
-    override var canBecomeKey: Bool { true }
+    /// Whether the panel may take the keyboard now. A nonactivating panel
+    /// that takes it steals the typing, and the ⌘V of a paste, from the app
+    /// in front, so the pill allows it only while its composer is open.
+    var takesKeyboard: () -> Bool = { true }
+    override var canBecomeKey: Bool { takesKeyboard() }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {

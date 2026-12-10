@@ -1258,8 +1258,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             activeAgentJobEditor = nil
         }
 #endif
-        Desktop.activateSelf()
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let returnTo = Desktop.takeFocus(returningTo: nil)
+        let created = alert.runModal() == .alertFirstButtonReturn
+        Desktop.returnFocus(to: returnTo)
+        guard created else { return }
         let task = editor.promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
             replyBubble.showTransient("An automation needs a prompt", seconds: 5)
@@ -1342,9 +1344,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Deny")
         alert.buttons.first?.setAccessibilityLabel("Allow agent action once")
         alert.buttons.dropFirst().first?.setAccessibilityLabel("Deny agent action")
-        Desktop.activateSelf()
+        let returnTo = Desktop.takeFocus(returningTo: nil)
         let response: AgentPermissionResponse = alert.runModal() == .alertFirstButtonReturn
             ? .once : .reject
+        Desktop.returnFocus(to: returnTo)
         Task {
             await AgentPermissionBroker.shared.resolve(id: prompt.id, response: response)
         }
@@ -3149,6 +3152,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func hideDockIfNoWindows() {
         if permissionsWindow.window?.isVisible != true {
             NSApp.setActivationPolicy(.accessory)
+            Desktop.returnFocus(to: nil)
         }
     }
 

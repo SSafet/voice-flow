@@ -272,5 +272,28 @@ check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
 let glassView = indicator.qaBuildSurface().subviews.first { $0 is PillGlassView }
 check(glassView != nil && glassView?.hitTest(NSPoint(x: 10, y: 5)) == nil, "the glass never takes the pill's clicks")
 
+// Focus: a click on the pill, a flash, a card or the reader must never take
+// the keyboard from the app in front, or that app's typing and the ⌘V of a
+// dictation paste land in Voice Flow. Only the card's reply composer may.
+func takesKeyboard() -> Bool { indicator.qaState["takes_keyboard"] as? Bool ?? true }
+check(indicator.qaState["key_only_if_needed"] as? Bool == true, "a click on the pill does not make it the key window")
+check(!takesKeyboard(), "the resting pill never takes the keyboard")
+indicator.setState(.recording)
+check(!takesKeyboard(), "the dictating pill never takes the keyboard")
+indicator.setState(.idle)
+indicator.flashMessage("Could not paste", seconds: 30)
+check(!takesKeyboard(), "a flash receipt never takes the keyboard")
+indicator.collapseNow()
+indicator.showGrown(FloatingIndicator.GrownSpec(title: "t", text: "a grown card"))
+check(!takesKeyboard(), "a grown card never takes the keyboard")
+indicator.qaTapType()
+check(takesKeyboard(), "the reply composer may take the keyboard while it is open")
+indicator.hideGrown()
+check(!takesKeyboard(), "folding the card ends the composer's keyboard")
+indicator.showReader(ReaderState(reading: 2, title: "FLORA", paragraphs: [["One sentence."]], current: 0,
+                                 playback: .speaking, speed: 1.1))
+check(!takesKeyboard(), "the reader never takes the keyboard, its buttons and text still take clicks")
+indicator.hideReader()
+
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("wave_dots: all checks passed")

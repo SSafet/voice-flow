@@ -50,7 +50,7 @@ The provider is a setting. A failure never moves the recording to another provid
 
 ## A paste counts once the app reads it
 
-`Paster` puts a promise on the clipboard and waits up to 1.5 s for the app to read it. If the app never does, the words stay on the clipboard and go to the Inbox. Terminals cannot take a picture, so they get the path of the screenshot after the words. So do apps that do not read the picture.
+`Paster` sends ⌘V only when the captured app is in front and no Voice Flow window holds the keyboard; otherwise it activates that app first and waits up to 1 s. A key Voice Flow panel would take the keystroke while the app stays in front. `app.log` says which wait failed. `Paster` puts a promise on the clipboard and waits up to 1.5 s for the app to read it. If the app never does, the words stay on the clipboard and go to the Inbox. Terminals cannot take a picture, so they get the path of the screenshot after the words. So do apps that do not read the picture.
 
 ## Recordings
 

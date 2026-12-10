@@ -172,6 +172,8 @@ class FloatingIndicator: NSObject {
             "glass_visible": glassView?.isHidden == false,
             "width": Int(panel?.contentView?.bounds.width ?? 0),
             "height": Int(panel?.contentView?.bounds.height ?? 0),
+            "takes_keyboard": panel?.canBecomeKey == true,
+            "key_only_if_needed": panel?.becomesKeyOnlyIfNeeded == true,
         ]
     }
 
@@ -207,6 +209,8 @@ class FloatingIndicator: NSObject {
     var qaGlassFrame: CGRect? { glassView?.isHidden == false ? glassView.frame : nil }
 
     func qaTapSpeaker() { grownSpeakTapped() }
+
+    func qaTapType() { grownTypeTapped() }
 
     func qaBuildSurface() -> NSView {
         buildSurface()
@@ -817,6 +821,10 @@ class FloatingIndicator: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.ignoresMouseEvents = false
         panel.isReleasedWhenClosed = false
+        // Clicks on the pill, flash, card and reader never take the keyboard
+        // from the app in front; only the reply composer does.
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.takesKeyboard = { [weak self] in self?.composerActive == true }
         panel.onEscape = { [weak self] in
             guard let self else { return }
             if let onEscape = self.onEscape {

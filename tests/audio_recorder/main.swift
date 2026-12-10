@@ -141,7 +141,7 @@ do {
         [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer]
     }
     let windows = [window(7, layer: 25), window(1, layer: 0), window(42, layer: 0), window(43, layer: 0)]
-    expect(Paster.topmostApp(in: windows, besides: 1) == 42,
+    expect(FocusHandback.topmostApp(in: windows, besides: 1) == 42,
            "words dictated over Voice Flow go to the app behind it")
 }
 
