@@ -103,3 +103,14 @@
 - Breaks if violated: the pill goes back to a flat opaque capsule or the dots to flat circles.
 - Note: offscreen proofs cannot capture the window server's blur, so `tests/frontend_proof` blurs the wallpaper inside the glass frame to show it.
 - Note: the first version also laid a top-to-bottom sheen gradient (a bright top highlight and a dark bottom shade) over the glass. The sheen was removed at the user's request on 2026-12-10 ("can you remove shiny effect from it", about the flash receipt). The pill and flash modes drew it on the shared capsule layer; neither does now. The grown card and the reader hide that layer, so they never showed it.
+
+## Voice Flow never stays frontmost; it returns focus to the previous app
+
+- Decision: Voice Flow is a menu-bar accessory. It takes activation only when Safet opens the panel on purpose (pill click, menu, Settings) or answers an alert, and it gives activation back to the app that was in front as soon as that window closes: by Escape, by a second pill click, by Close, or when a reading starts. A click in another app activates that app; if the click went to no app, such as the menu bar, Voice Flow still gives activation back. The pill, its flash receipts, the grown card and the reader never take the keyboard; only the card's reply composer does while it is open. Draw mode takes the keyboard for its tools, and marks left on screen never do. A dictation pastes only when its app is in front and no Voice Flow window holds the keyboard.
+- Why: After the panel hid, Voice Flow stayed the active app, so typing went nowhere and Safet had to click several times before an app took his input. A key Voice Flow panel also took the ⌘V of a dictation, so the paste into T3 Code was "not taken" and only copied.
+- Date: 2026-12-10
+- Source: 2026-12-10, quote relayed to the fix agent, with a screenshot of the flash "Could not paste into T3 Code (Nightly)" ("Also triggering voiceflow and then clicking anywhere requires multiple clicks to get focus and actually for the app to receive any")
+- Applies to: `ChatPanel.hide`, `Desktop.takeFocus`, `Desktop.returnFocus`, `FocusHandback`, `KeyablePanel.takesKeyboard`, `FloatingIndicator`, `AnnotationPanel`, `Paster`
+- Enforced by: `tests/desktop_isolation/main.swift` (the handback decision, and every source that activates Voice Flow also gives focus back), `tests/wave_dots/main.swift` (the pill never takes the keyboard outside its composer), `tests/workspace_ui/FocusTests.swift` (the panel stays typable, marks never take the keyboard)
+- Breaks if violated: Voice Flow stays frontmost with nothing on screen, clicks elsewhere need several tries, or dictations are copied instead of pasted.
+- Open: the physical click sequence (open from the pill, close with a second click or Escape, type in the previous app at once, dictate into it) is not covered by the unit gate and needs a real-click check.

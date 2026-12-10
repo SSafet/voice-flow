@@ -23,14 +23,8 @@ final class Paster {
         let typingInVoiceFlow = NSApp.keyWindow.map { !($0.contentView is AnnotationCanvas) } ?? false
         guard front?.processIdentifier == ownPID, !typingInVoiceFlow else { return front }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-        return topmostApp(in: windows as? [[String: Any]] ?? [], besides: ownPID)
+        return FocusHandback.topmostApp(in: windows as? [[String: Any]] ?? [], besides: ownPID)
             .flatMap(NSRunningApplication.init(processIdentifier:))
-    }
-
-    static func topmostApp(in windows: [[String: Any]], besides ownPID: pid_t) -> pid_t? {
-        windows.first {
-            $0[kCGWindowLayer as String] as? Int == 0 && $0[kCGWindowOwnerPID as String] as? pid_t != ownPID
-        }?[kCGWindowOwnerPID as String] as? pid_t
     }
 
     func paste(_ text: String, image: PasteImage? = nil, to target: PasteTarget,
@@ -61,27 +55,35 @@ final class Paster {
         return await paste(Data(image.reference.utf8), as: .string, into: app)
     }
 
-    private func isFrontmost(_ app: NSRunningApplication) -> Bool {
+    /// ⌘V reaches the app only when it is in front and no Voice Flow window
+    /// holds the keyboard: a key nonactivating panel takes the keystroke
+    /// while the app stays frontmost, and the paste is never read.
+    private func takesKeys(_ app: NSRunningApplication) -> Bool {
         Desktop.frontmostApplication?.processIdentifier == app.processIdentifier
+            && (app.processIdentifier == getpid() || NSApp.keyWindow == nil)
     }
 
     @MainActor private func bringToFront(_ app: NSRunningApplication) async -> Bool {
-        if isFrontmost(app) { return true }
+        if takesKeys(app) { return true }
         Desktop.activate(app)
         for _ in 0..<100 {
             try? await Task.sleep(for: .milliseconds(10))
-            if isFrontmost(app) {
+            if takesKeys(app) {
                 try? await Task.sleep(for: .milliseconds(100))
-                return isFrontmost(app)
+                if takesKeys(app) { return true }
             }
         }
+        let front = Desktop.frontmostApplication
+        vflog(front?.processIdentifier == app.processIdentifier
+              ? "paste: Voice Flow kept the keyboard from \(app.localizedName ?? "the app")"
+              : "paste: \(app.localizedName ?? "the app") did not come to the front; front is \(front?.localizedName ?? "none")")
         return false
     }
 
     @MainActor private func paste(_ data: Data, as type: NSPasteboard.PasteboardType,
                                   into app: NSRunningApplication) async -> Bool {
         try? await Task.sleep(until: previousReadSettles, clock: .continuous)
-        guard isFrontmost(app) else { return false }
+        guard takesKeys(app) else { return false }
         let content = PastedContent(data)
         let item = NSPasteboardItem()
         item.setDataProvider(content, forTypes: [type])
@@ -94,6 +96,7 @@ final class Paster {
                 return true
             }
         }
+        vflog("paste: \(app.localizedName ?? "the app") did not read the clipboard after ⌘V")
         return false
     }
 

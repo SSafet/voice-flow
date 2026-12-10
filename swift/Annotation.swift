@@ -173,7 +173,7 @@ final class AnnotationOverlay {
 
     private struct Surface {
         let display: DisplayContext
-        let panel: OverlayPanel
+        let panel: AnnotationPanel
         let canvas: AnnotationCanvas
     }
 
@@ -326,8 +326,8 @@ final class AnnotationOverlay {
         previous.filter { old in !displays.contains { $0.id == old.display.id } }.forEach { $0.panel.close() }
     }
 
-    private func makePanel() -> OverlayPanel {
-        let panel = OverlayPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+    private func makePanel() -> AnnotationPanel {
+        let panel = AnnotationPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
         panel.onEscape = { [weak self] in self?.endEditing() }
         panel.level = .floating
@@ -399,9 +399,11 @@ final class AnnotationOverlay {
 // A borderless panel that can take keyboard focus (for the text tool)
 // without activating the app. Escape exits annotate mode no matter which
 // view is first responder.
-private final class OverlayPanel: NSPanel {
+final class AnnotationPanel: NSPanel {
     var onEscape: (() -> Void)?
-    override var canBecomeKey: Bool { true }
+    /// Draw mode takes the keyboard for its tools. Marks left on screen are
+    /// click-through and must never take it from the app in front.
+    override var canBecomeKey: Bool { !ignoresMouseEvents }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
             onEscape?()
