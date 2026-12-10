@@ -405,6 +405,7 @@ class FloatingIndicator: NSObject {
         let mask = PillGlassView.capsuleMask(height: frame.height)
         if glassView.maskImage !== mask { glassView.maskImage = mask }
         let animate = !CATransaction.disableActions() && !appearing && !glassView.frame.isEmpty
+            && glassView.window?.isVisible == true
         guard glassView.frame != frame || glassView.runningAnimation != nil else { return }
         if !animate, glassView.runningAnimation == nil {
             glassView.frame = frame
@@ -423,7 +424,10 @@ class FloatingIndicator: NSObject {
             glassView.animator().frame = frame
         }, completionHandler: { [weak glassView] in
             // A superseded animation must not clear the flag of a newer one.
-            if glassView?.runningAnimation == generation { glassView?.runningAnimation = nil }
+            if glassView?.runningAnimation == generation {
+                glassView?.runningAnimation = nil
+                glassView?.frame = frame
+            }
         })
         if !animate { glassView.frame = frame }
     }
