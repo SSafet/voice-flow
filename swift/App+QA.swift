@@ -457,7 +457,7 @@ extension AppDelegate {
                     self.chatPanel.qaContentView.layoutSubtreeIfNeeded()
                     response = .accepted(["opening": true])
                 case "close":
-                    self.chatPanel.hide()
+                    self.chatPanel.hide(.qa)
                     response = .accepted(["closing": true])
                 case "select_model":
                     guard let id = payload["model_id"] as? String,
@@ -693,7 +693,7 @@ extension AppDelegate {
             let tab = payload["tab"] as? String
             DispatchQueue.main.sync {
                 if tab == "hide" {
-                    self.chatPanel.hide()
+                    self.chatPanel.hide(.qa)
                 } else {
                     self.chatPanel.show(focusInput: false)
                     if tab == "inbox" { self.chatPanel.open(.inbox) }

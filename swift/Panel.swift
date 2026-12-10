@@ -93,21 +93,26 @@ final class ChatPanel {
         onShown?()
     }
 
+    /// Why the panel hid; app.log names it so a report says which path fired.
+    enum HideReason: String {
+        case clickOutside, close, toggle, escape, reading, qa
+    }
+
     /// Every hide gives activation back to the app that was in front. A click
     /// outside activates the clicked app itself, so that path waits for it
     /// and gives activation back only when the click went to no app, such as
     /// the menu bar.
-    func hide(byClickOutside: Bool = false) {
-        vflog("chat panel: hide()")
+    func hide(_ reason: HideReason) {
+        vflog("chat panel: hide() reason=\(reason.rawValue)")
         removeClickOutsideMonitor()
         panel.orderOut(nil)
-        Desktop.returnFocus(to: returnsFocusTo, after: byClickOutside ? 0.3 : 0)
+        Desktop.returnFocus(to: returnsFocusTo, after: reason == .clickOutside ? 0.3 : 0)
         returnsFocusTo = nil
         if route == .settings { onSettingsVisibilityChanged?(false) }
     }
 
     func toggle() {
-        if isVisible { hide() } else { show() }
+        if isVisible { hide(.toggle) } else { show() }
     }
 
     func open(_ next: PanelRoute) {
@@ -177,11 +182,25 @@ final class ChatPanel {
         guard clickOutsideMonitor == nil else { return }
         clickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] _ in
-            guard let self, self.panel.attachedSheet == nil,
-                  !(NSApp.keyWindow is NSOpenPanel), !(NSApp.keyWindow is NSSavePanel) else { return }
-            self.hide(byClickOutside: true)
+        ) { [weak self] event in
+            // A global event has no window, so its location is on the screen.
+            self?.globalMouseDown(at: event.locationInWindow)
         }
+    }
+
+    /// A mouse-down the global monitor saw. Seeing it does not prove the click
+    /// missed the panel: a click on the panel's own gear reached the monitor
+    /// and hid the panel under the cursor. Only a click outside the panel's
+    /// frame closes it.
+    func globalMouseDown(at location: NSPoint) {
+        guard isVisible, panel.attachedSheet == nil,
+              !(NSApp.keyWindow is NSOpenPanel), !(NSApp.keyWindow is NSSavePanel) else { return }
+        if NSMouseInRect(location, panel.frame, false) {
+            vflog("chat panel: kept open, the click at \(Int(location.x)),\(Int(location.y)) is inside it "
+                  + "(active=\(NSApp.isActive))")
+            return
+        }
+        hide(.clickOutside)
     }
 
     private func removeClickOutsideMonitor() {
@@ -489,7 +508,7 @@ final class ChatPanel {
         case .draw: onToggleAnnotate?()
         case .readAloud: open(.readAloud)
         case .settings: open(.settings)
-        case .close: hide()
+        case .close: hide(.close)
         case .back: goBack()
         case .newChat: onNewAssistant?()
         case .speakThread:
