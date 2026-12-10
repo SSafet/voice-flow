@@ -91,7 +91,6 @@ final class SpeechOutput {
     private var take: Int?
     private var paused = false
     private var complete = false
-    private var origin: Int64 = 0
 
     init(manualRendering: Bool = false) {
 #if VOICE_FLOW_SILENT_OUTPUT || VOICE_FLOW_QA
@@ -124,7 +123,6 @@ final class SpeechOutput {
             self.take = take
             self.paused = paused
             complete = false
-            origin = 0
             if paused { engine.pause() }
             tape.clear()
             pitch.rate = Float(rate)
@@ -169,7 +167,6 @@ final class SpeechOutput {
             guard self.take == take else { return }
             self.take = newTake
             paused = false
-            origin = frame
             tape.seek(to: frame)
             pitch.reset()
             startEngine()
@@ -208,14 +205,6 @@ final class SpeechOutput {
         Int64(listeningSeconds * Self.sampleRate * Double(pitch.rate))
     }
 
-    /// The tape is read ahead of the ear: the time-pitch unit and the output
-    /// device each hold some sound. Progress reports the frame being heard, and
-    /// never a frame from before the last seek.
-    private func heard(_ next: Int64) -> Int64 {
-        let held = pitch.auAudioUnit.latency + (manualRendering ? 0 : engine.outputNode.presentationLatency)
-        return max(origin, next - sourceFrames(held))
-    }
-
     private func rewindUnheard() {
         let (next, _, silence) = tape.position
         tape.seek(to: next - max(0, sourceFrames(stretchLag) - silence))
@@ -252,7 +241,7 @@ final class SpeechOutput {
             finishTake()
             return emit(take, .drained)
         }
-        emit(take, .progress(frame: heard(next), sounding: running && next > 0 && (next < count || complete)))
+        emit(take, .progress(frame: next, sounding: running && next > 0 && (next < count || complete)))
     }
 
     private func emit(_ take: Int, _ event: Event) {

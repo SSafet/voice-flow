@@ -409,7 +409,8 @@ final class TTSController {
         run.pumping = true
         while true {
             promoteHead(run)
-            guard run.failure == nil, run.nextChunk < run.sentences.count,
+            // A callback above may have stopped this reading or started another.
+            guard run === self.run || run === interrupted, run.failure == nil, run.nextChunk < run.sentences.count,
                   run.fetches.count < run.provider.parallelLines,
                   run.frames - run.frame < Self.lookaheadFrames else { break }
             request(run, chunk: run.nextChunk)

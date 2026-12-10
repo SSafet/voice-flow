@@ -549,14 +549,14 @@ do {
     useGemini()
     let rig = Rig(routed: true)
     let texts = (1...6).map { "Sentence number \($0)." }
-    for text in texts { rig.openRouter.replies[text] = .paced(first: 0.2, every: 0.1, pieces: 4, ms: 300, hertz: 500) }
+    for text in texts { rig.openRouter.replies[text] = .paced(first: 3, every: 0.1, pieces: 4, ms: 300, hertz: 500) }
     rig.read(texts)
-    waitFor("three Gemini sentences generating") { rig.openRouter.spoken.count == 3 }
+    waitFor("three Gemini sentences generating at once", timeout: 2) { rig.openRouter.spoken.count == 3 }
     spin(0.1)
     expect(rig.openRouter.spoken.count == SpeechProvider.gemini.parallelLines,
            "no more than \(SpeechProvider.gemini.parallelLines) Gemini sentences generate at once")
     rig.tts.stop()
-    waitFor("every cancelled stream closes") { rig.openRouter.closedByClient >= 1 }
+    waitFor("every cancelled stream closes") { rig.openRouter.closedByClient >= 3 }
     spin(1)
     expect(rig.openRouter.spoken.count == 3 && rig.tts.lastOutcome == .stopped,
            "a stop cancels every sentence still generating and asks for nothing more")

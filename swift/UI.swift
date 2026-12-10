@@ -1586,8 +1586,10 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     @objc private func listScrolled() {
         guard let window else { return }
         let pointer = window.mouseLocationOutsideOfEventStream
+        let clip = scrollView.contentView
+        let inList = clip.bounds.contains(clip.convert(pointer, from: nil))
         for case let card as InboxCard in contentStack.subviews {
-            let inside = card.bounds.contains(card.convert(pointer, from: nil))
+            let inside = inList && card.bounds.contains(card.convert(pointer, from: nil))
             if inside != (InboxCard.revealedCard === card) { card.setHovered(inside) }
         }
     }
@@ -1601,7 +1603,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
 
     @objc private func cardClicked(_ gesture: NSClickGestureRecognizer) {
         guard let card = gesture.view as? InboxCard else { return }
-        if let btn = card.hoverAction, let host = btn.superview,
+        if let btn = card.hoverAction, !btn.isHidden, let host = btn.superview,
            btn.frame.contains(gesture.location(in: host)) { return }
         copy(card)
     }
@@ -1623,7 +1625,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     /// Hover "Continue": pin down the entry's stable id (assigning one to a
     /// pre-#36 entry on first use), then hand it to the capture pipeline.
     @objc private func continueClicked(_ sender: NSButton) {
-        guard sender.alphaValue > 0.5 else { return }
+        guard !sender.isHidden else { return }
         let index = sender.tag
         guard index >= 0, index < entries.count else { return }
         if entries[index].id == nil {
@@ -2273,7 +2275,7 @@ final class InboxCard: HoverCardView {
     func setHovered(_ hovered: Bool) {
         if hovered {
             layer?.backgroundColor = Theme.card.cgColor
-            if let previous = InboxCard.revealedCard, previous !== self, previous.hoverAction?.state != .on {
+            if let previous = InboxCard.revealedCard, previous !== self {
                 previous.setHovered(false)
             }
             InboxCard.revealedCard = self
