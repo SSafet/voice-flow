@@ -1544,6 +1544,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         let wave = NSImageView(image: NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) ?? NSImage())
         wave.contentTintColor = Theme.coral
+        wave.setContentHuggingPriority(.required, for: .horizontal)
         let total = Int(recording.seconds.rounded())
         let title = NSTextField(labelWithString: "Not sent")
         title.font = .systemFont(ofSize: 13, weight: .medium)
@@ -1634,6 +1635,10 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             let image = NSImageView(image: NSImage(systemSymbolName: "photo", accessibilityDescription: "Has image")?
                 .withSymbolConfiguration(.init(pointSize: 11, weight: .regular)) ?? NSImage())
             image.contentTintColor = Theme.text3
+            // An image view hugs at 250 like the text, so the row would hand
+            // the spare width to the icon and push the text right.
+            image.setContentHuggingPriority(.required, for: .horizontal)
+            image.setContentCompressionResistancePriority(.required, for: .horizontal)
             row.addArrangedSubview(image)
         }
         row.addArrangedSubview(textLabel)

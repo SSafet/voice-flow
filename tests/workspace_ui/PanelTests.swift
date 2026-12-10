@@ -131,6 +131,36 @@ func runPanelTests() {
     inbox.select(.all)
     inbox.layoutSubtreeIfNeeded()
 
+    // A row with a screenshot or capture reads like a plain row: the icon at
+    // the leading edge, the text right after it, the time at the trailing edge.
+    panel.addDictation(text: "Screen capture (11 frames)", time: "10:20", destination: .kept, seen: true,
+                       attachments: ["frame-1.jpg", "frame-2.jpg"], captureId: "capture")
+    inbox.layoutSubtreeIfNeeded()
+    guard let captureCard = cards().first(where: { $0.textLabel?.stringValue == "Screen capture (11 frames)" }),
+          let captureText = captureCard.textLabel, let captureTime = captureCard.timeLabel,
+          let plainTime = pastedCard.timeLabel,
+          let icon = descendants(of: captureCard).first(where: { $0 is NSImageView }) else {
+        expect(false, "the capture row, its icon or its time is missing")
+        return
+    }
+    // Alignment rects: a label's frame reaches 2 pt past its text on each side.
+    func edges(_ view: NSView, in card: NSView) -> NSRect {
+        view.superview.map { $0.convert(view.alignmentRect(forFrame: view.frame), to: card) } ?? .zero
+    }
+    let iconFrame = edges(icon, in: captureCard)
+    let textFrame = edges(captureText, in: captureCard)
+    let plainTextStart = pastedCard.textLabel.map { edges($0, in: pastedCard).minX } ?? -1
+    let captureTimeEnd = edges(captureTime, in: captureCard).maxX
+    let plainTimeEnd = edges(plainTime, in: pastedCard).maxX
+    expect(abs(iconFrame.minX - plainTextStart) < 0.5 && iconFrame.width <= 20,
+           "the capture icon sits at the row's leading edge, got \(iconFrame), plain text at \(plainTextStart)")
+    expect(textFrame.minX - iconFrame.maxX <= 10,
+           "the capture text starts right after its icon, got icon \(iconFrame), text \(textFrame)")
+    expect(edges(captureTime, in: captureCard).minX - textFrame.maxX <= 10,
+           "the capture text fills the row up to its time, got text \(textFrame)")
+    expect(abs(captureTimeEnd - plainTimeEnd) < 0.5,
+           "times line up across rows, got \(captureTimeEnd) and \(plainTimeEnd)")
+
     expect(Set(AdvancedSurface.allCases) == [.assistants, .automations, .sources, .queue, .runtimes,
                                              .dictation, .readAloud, .watcher, .sync],
            "Advanced reaches every surface that left the top level")
