@@ -97,6 +97,9 @@ data class QueueItem(
         .apply { if (!error.isNullOrBlank()) put("error", error) }
 
     companion object {
+        /** A recording found on disk after the app died. Its words go to History as kept, never into another app. */
+        const val RECOVERED = "recovered"
+
         fun fromJson(o: JSONObject): QueueItem {
             val createdAt = o.optLong("createdAt")
             return QueueItem(
@@ -115,10 +118,20 @@ data class QueueItem(
 
 class QueueClaimer {
     private val claimed = HashMap<String, Sending>()
+    private val spoken = HashMap<String, SpokenPieces>()
+
+    /** Keeps what was sent while speaking for the drain that sends the rest of this recording. */
+    fun keep(id: String, pieces: SpokenPieces) {
+        synchronized(claimed) { spoken[id] = pieces }
+    }
+
+    fun forget(id: String) {
+        synchronized(claimed) { spoken.remove(id) }?.stop()
+    }
 
     /** Null when another drain already sends this recording. */
     fun tryClaim(id: String): Sending? = synchronized(claimed) {
-        if (id in claimed) null else Sending().also { claimed[id] = it }
+        if (id in claimed) null else Sending(spoken[id]).also { claimed[id] = it }
     }
 
     fun release(id: String) {
@@ -131,9 +144,9 @@ class QueueClaimer {
 
     /** True when the recording was being sent. The drain that sends it then keeps it as not sent. */
     fun stop(id: String): Boolean {
-        val sending = synchronized(claimed) { claimed[id] } ?: return false
-        sending.stop()
-        return true
+        val (sending, pieces) = synchronized(claimed) { claimed[id] to spoken[id] }
+        if (sending != null) sending.stop() else pieces?.stop()
+        return sending != null
     }
 }
 
@@ -336,8 +349,26 @@ class Store(private val context: Context) : QueueRepository {
         saveQueue(list)
     }
 
+    /**
+     * Queues a finished take. With a full disk the queue cannot be written. The item then comes back with an error
+     * to show, the file stays, and `recoverRecordings` queues it once there is space.
+     */
+    fun keep(take: RecordingResult, mode: String): QueueItem? {
+        val item = take.queueItem(mode) ?: return null
+        (take as? RecordingResult.Speech)?.spoken?.let { claims.keep(item.id, it) }
+        val queued = runCatching { enqueue(item) }.isSuccess
+        Recorder.letGo(File(item.file))
+        return if (queued) item else item.copy(error = "The phone is full. The recording is kept and sent later")
+    }
+
+    fun recoverRecordings() = synchronized(lock) {
+        runCatching { Recorder.lost(audioDir, queue()).forEach(::enqueue) }
+        Unit
+    }
+
     override fun dequeue(id: String) = synchronized(lock) {
         val list = queue()
+        claims.forget(id)
         list.firstOrNull { it.id == id }?.let { File(it.file).delete() }
         saveQueue(list.filterNot { it.id == id })
     }

@@ -2,12 +2,12 @@
 
 ## OpenRouter dictation is sent while you speak
 
-- Decision: Safet asked to "switch to some openrouter streaming models". OpenRouter has no streaming speech-to-text model or live audio API, so OpenRouter dictation is cut at pauses into pieces of 10 to 25 s, and each piece is sent the moment it is cut. On release only the last piece is sent, and the texts are joined in order. The default model stays `openai/gpt-transcribe`. Android sends the same pieces in parallel after the recording ends.
+- Decision: Safet asked to "switch to some openrouter streaming models". OpenRouter has no streaming speech-to-text model or live audio API, so OpenRouter dictation is cut at pauses into pieces of 10 to 25 s, and each piece is sent the moment it is cut. On release only the last piece is sent, and the texts are joined in order. The default model stays `openai/gpt-transcribe`. Android does the same since 2026-12-11 ("The phone sends your recording when you stop, not while you're still talking. - cant we fix it").
 - Why: a 106.8 s dictation waited 149 s for one stalled request on 2026-12-09.
 - Date: 2026-12-09
 - Source: mcp:8a749d63 2026-12-09T21:13Z ("switch to some openrouter streaming models and first merge and install the app")
-- Applies to: `OpenRouterTranscriber`, `SpeechPieces`, `PieceByPieceTranscription`, Android `Transcriber`, Android `SpeechPieces`
-- Enforced by: `tests/speech_to_text/main.swift` (pieces sent while speaking, joined in order), `android/app/src/test/kotlin/com/voiceflow/mobile/TranscriberAndQueueTest.kt`
+- Applies to: `OpenRouterTranscriber`, `SpeechPieces`, `PieceByPieceTranscription`, Android `Transcriber`, Android `SpeechPieces`, Android `SpokenPieces`
+- Enforced by: `tests/speech_to_text/main.swift` (pieces sent while speaking, joined in order), `android/app/src/test/kotlin/com/voiceflow/mobile/SpokenPiecesTest.kt` (the same on the phone), `android/app/src/test/kotlin/com/voiceflow/mobile/TranscriberAndQueueTest.kt`
 - Breaks if violated: a long OpenRouter dictation goes up as one request after release again.
 - Open: OpenRouter has no streaming model, so pieces are what this change delivers in place of one. Safet has not seen this yet. The model comparison waits on the `Voice Flow OpenRouter` key request.
 

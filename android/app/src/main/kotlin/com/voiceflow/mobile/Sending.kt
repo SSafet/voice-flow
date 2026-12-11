@@ -10,8 +10,11 @@ class SendingStopped : Exception(MESSAGE) {
     companion object { const val MESSAGE = "Sending stopped" }
 }
 
-/** Everything one transcription has in flight, so that a tap ends it at once, even a request that hangs. */
-class Sending {
+/**
+ * Everything one transcription has in flight, so that a tap ends it at once, even a request that hangs.
+ * `spoken` holds the pieces that were sent while the recording was still running.
+ */
+class Sending(val spoken: SpokenPieces? = null) {
     private val lock = Any()
     private val connections = HashSet<HttpURLConnection>()
     private var task: FutureTask<*>? = null
@@ -70,6 +73,7 @@ class Sending {
             task?.cancel(true)
             connections.toList().also { connections.clear() }
         }
+        spoken?.stop()
         if (open.isNotEmpty()) {
             thread(isDaemon = true, name = "stop-sending") { open.forEach { runCatching { it.disconnect() } } }
         }

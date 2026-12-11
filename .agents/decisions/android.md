@@ -14,6 +14,16 @@ The Mac entries in `mac-frontend.md` and `dictation.md` are the source for anyth
 - Open: these phone-only choices come from the agent that did the port, and Safet has not seen them yet. The active pill is 64x24 dp in a 76x48 dp touch area, a little larger than the Mac's 60x21. A second press of the side key while transcribing does nothing; only a tap on the pill stops it. A setting chosen on the phone stays until that setting changes on the Mac. When the Mac uses Soniox or an on-device model, the phone keeps its own provider and says so in Settings.
 - Note: the "where it makes sense" limit is the relaying thread's wording.
 
+## A recording is never lost
+
+- Decision: "One of the most important things that I care about when using the application is not to lose what I've dictated ... it doesn't matter what happens, that we will still have the audio. That we can then at any point send for transcription." Only a cancel or Discard by the user, or a take under 0.2 s, deletes a recording. Every other ending keeps the file and queues it, and the next start of the app or the bubble queues files that the queue does not know.
+- Date: 2026-12-11
+- Source: 2026-12-11, relayed quote (above)
+- Applies to: Android `Recorder`, `Store.keep`, `Store.recoverRecordings`, `DictationProcessor`, `BubbleService.onDestroy`, `MainActivity.onDestroy`
+- Enforced by: `android/app/src/test/kotlin/com/voiceflow/mobile/RecorderTest.kt`, `android/app/src/test/kotlin/com/voiceflow/mobile/SpokenPiecesTest.kt` (words that cannot be saved)
+- Breaks if violated: a crash, a rotation or a full phone deletes or hides something he said.
+- Open: these choices come from the agent, and Safet has not seen them yet. Recovered words go to History as kept, not to the clipboard. Words spoken into the Chat field are also saved in History. How long audio is kept after delivery has not changed: it is deleted once the words are saved.
+
 ## No agents on the phone
 
 - Decision: The phone has dictation, read aloud and a plain chat. Agents, screen tools, session pushes and FLORA conversation management stay off it until Safet raises them again.

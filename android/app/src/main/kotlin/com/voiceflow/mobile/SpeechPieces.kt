@@ -1,5 +1,7 @@
 package com.voiceflow.mobile
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 
 object SpeechPieces {
@@ -8,10 +10,12 @@ object SpeechPieces {
     const val SHORTEST = 10 * WavFormat.SAMPLE_RATE
     const val LONGEST = 25 * WavFormat.SAMPLE_RATE
 
-    fun ranges(samples: ShortArray): List<IntRange> {
-        val quiet = maxOf(16, meanLoudness(samples, 0, samples.size) / 4)
+    fun quietLevel(meanLoudness: Int): Int = maxOf(16, meanLoudness / 4)
+
+    fun ranges(samples: ShortArray, from: Int = 0): List<IntRange> {
+        val quiet = quietLevel(meanLoudness(samples, 0, samples.size))
         val ranges = mutableListOf<IntRange>()
-        var start = 0
+        var start = from
         while (true) {
             val next = cut(samples, start, quiet) ?: break
             ranges.add(start until next)
@@ -21,8 +25,14 @@ object SpeechPieces {
         return ranges
     }
 
-    private fun cut(samples: ShortArray, start: Int, quiet: Int): Int? {
-        val count = samples.size
+    fun wav(samples: ShortArray, count: Int): ByteArray {
+        val bytes = WavFormat.header(count * 2L).copyOf(WavFormat.HEADER_BYTES + count * 2)
+        ByteBuffer.wrap(bytes, WavFormat.HEADER_BYTES, count * 2).order(ByteOrder.LITTLE_ENDIAN)
+            .asShortBuffer().put(samples, 0, count)
+        return bytes
+    }
+
+    fun cut(samples: ShortArray, start: Int, quiet: Int, count: Int = samples.size): Int? {
         if (count - start < SHORTEST) return null
         val end = minOf(count, start + LONGEST)
         val first = start + SHORTEST

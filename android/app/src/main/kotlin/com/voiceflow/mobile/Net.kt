@@ -12,7 +12,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 object Net {
-    class HttpError(val code: Int, message: String) : Exception(message)
+    class HttpError(val code: Int, message: String) : Exception(message) {
+        /** A refused key or an empty account. */
+        val isRefusal: Boolean get() = code == 401 || code == 402 || code == 403
+    }
 
     private val deadlines = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "net-deadline").apply { isDaemon = true }

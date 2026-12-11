@@ -68,6 +68,7 @@ class BubbleService : Service() {
         store = Store(this)
         keys = Keys(this)
         syncClient = SyncClient(this, store, keys)
+        recorder.onBroken = { file, reason -> main.post { if (recorder.currentFile == file) stopRecording(reason) } }
         if (!startInForeground(recording = false)) {
             stopSelf()
             return
@@ -112,7 +113,7 @@ class BubbleService : Service() {
 
     override fun onDestroy() {
         running = false
-        recorder.stopQuietly()
+        if (store.keep(recorder.stop(), "bubble") != null) toast("Recording kept in History")
         netCallback?.let { cb ->
             runCatching {
                 (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
@@ -344,7 +345,7 @@ class BubbleService : Service() {
     private fun cancelActiveTake() {
         when (state) {
             State.RECORDING -> {
-                recorder.stopQuietly()
+                recorder.cancel()
                 startInForeground(recording = false)
                 setState(State.IDLE, immediateDetach = true)
                 toast("Dictation cancelled")
@@ -387,7 +388,7 @@ class BubbleService : Service() {
         }
         ReadAloud.stop()
         try {
-            recorder.start(store.audioDir)
+            recorder.start(store.audioDir, SpokenPieces(OpenRouterEndpoint.base(this)) { currentDictationConfig() })
             setState(State.RECORDING)
         } catch (e: Exception) {
             toast("Mic unavailable: ${e.message?.take(80)}")
@@ -396,42 +397,28 @@ class BubbleService : Service() {
         }
     }
 
-    private fun stopRecording() {
+    private fun stopRecording(broken: String? = null) {
         val result = recorder.stop()
         startInForeground(recording = false)
+        val item = store.keep(result, "bubble")
         when (result) {
             RecordingResult.TooShort -> {
                 setState(State.IDLE, immediateDetach = true)
-                toast("Too short, nothing captured")
+                toast(broken ?: "Too short, nothing captured")
             }
             is RecordingResult.Silent -> {
-                store.enqueue(
-                    QueueItem(
-                        id = result.file.name,
-                        file = result.file.absolutePath,
-                        mode = "bubble",
-                        createdAt = System.currentTimeMillis(),
-                        status = QueueStatus.FAILED,
-                        error = "The microphone sent only silence",
-                        durationMs = result.durationMs,
-                    ),
-                )
                 setState(State.IDLE, immediateDetach = true)
                 toast("Microphone sent only silence; saved for retry")
             }
             is RecordingResult.Speech -> {
-                store.enqueue(
-                    QueueItem(
-                        id = result.file.name,
-                        file = result.file.absolutePath,
-                        mode = "bubble",
-                        createdAt = System.currentTimeMillis(),
-                        status = QueueStatus.PENDING,
-                        durationMs = result.durationMs,
-                    ),
-                )
+                item?.error?.let {
+                    setState(State.IDLE, immediateDetach = true)
+                    toast(it)
+                    return
+                }
+                if (broken != null) toast("$broken. Sending what was recorded")
                 setState(State.TRANSCRIBING)
-                val freshId = result.file.name
+                val freshId = item?.id
                 lastRecording = freshId
                 runBg(dictationExecutor) { drainAndSync(freshId) }
             }
@@ -458,12 +445,13 @@ class BubbleService : Service() {
     )
 
     private fun drain(freshId: String?) {
+        store.recoverRecordings()
         val config = currentDictationConfig()
         DictationProcessor.drain(
             repository = store,
             claimer = Store.claims,
             config = config,
-            predicate = { it.mode == "bubble" },
+            predicate = { it.mode == "bubble" || it.mode == QueueItem.RECOVERED },
             transcribe = { file, _, cfg, sending ->
                 Transcriber.transcribe(file, cfg, openRouterBaseUrl = OpenRouterEndpoint.base(this), sending = sending)
             },
@@ -483,7 +471,8 @@ class BubbleService : Service() {
                         if (freshId != null) toast("Offline; recording saved and will transcribe when back")
                     }
                     is QueueEvent.Transcribed -> {
-                        store.addDictation(DictationEntry.now(event.text, "pasted"))
+                        val kind = if (event.item.mode == QueueItem.RECOVERED) "kept" else "pasted"
+                        store.addDictation(DictationEntry.now(event.text, kind))
                         val insert = event.item.id == freshId
                         main.post { deliver(event.text, insert) }
                     }

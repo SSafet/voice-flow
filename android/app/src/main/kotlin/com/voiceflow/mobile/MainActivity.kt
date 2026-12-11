@@ -54,7 +54,7 @@ class MainActivity : Activity() {
     private lateinit var keys: Keys
     private lateinit var syncClient: SyncClient
     private lateinit var pairing: Pairing
-    private val recorder = Recorder()
+    private var recorder = Recorder()
     private val dictationExecutor = Executors.newSingleThreadExecutor()
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val assistantExecutor = Executors.newSingleThreadExecutor()
@@ -140,6 +140,8 @@ class MainActivity : Activity() {
         syncClient = SyncClient(this, store, keys)
         pairing = Pairing(this, keys)
         buildUI()
+        (lastNonConfigurationInstance as? RunningTake)?.let(::continueRecording)
+        recorder.onBroken = { file, reason -> main.post { if (recorder.currentFile == file) stopRecording(reason) } }
         ReadAloud.listeners.add(readingListener)
         reader.show(ReadAloud.reading)
         applyPairedState()
@@ -202,7 +204,7 @@ class MainActivity : Activity() {
         main.removeCallbacks(sendingWatch)
         pairing.stopDiscovery()
         pairingLoopRunning = false
-        if (recorder.isRecording) recorder.stopQuietly()
+        if (recorder.isRecording && !isChangingConfigurations) stopRecording()
         audioPlayer.stop()
         ReadAloud.listeners.remove(readingListener)
         if (isFinishing) ReadAloud.stop()
@@ -790,24 +792,8 @@ class MainActivity : Activity() {
         audioPlayer.stop()
         ReadAloud.stop()
         try {
-            recorder.start(store.audioDir)
-            recordDot.background = roundBg(card, 66)
-            recordRing.background = roundBg(Palette.coralDim, 82)
-            micIcon.visibility = View.INVISIBLE
-            recordWaves.visibility = View.VISIBLE
-            recordWaves.mode = WaveDotsMode.LISTENING
-            showSending(null)
-            if (chatVoiceCapture) {
-                chatMicButton.imageTintList = ColorStateList.valueOf(Palette.coral)
-                showChatBar(WaveDotsMode.LISTENING)
-            }
-            recordStatus.text = when {
-                chatVoiceCapture -> "recording for the assistant… tap to stop"
-                continueTargetId != null -> "recording continuation… tap to stop"
-                quickCapture -> "recording… goes to your inbox + clipboard"
-                ideaMode -> "recording idea… tap to stop"
-                else -> "recording… tap to stop"
-            }
+            recorder.start(store.audioDir, SpokenPieces(OpenRouterEndpoint.base(this)) { currentDictationConfig() })
+            showRecording()
         } catch (e: Exception) {
             resetRecordingUi()
             chatVoiceCapture = false
@@ -817,9 +803,53 @@ class MainActivity : Activity() {
         }
     }
 
+    private class RunningTake(
+        val recorder: Recorder,
+        val chat: Boolean,
+        val quick: Boolean,
+        val idea: Boolean,
+        val continueId: String?,
+    )
+
+    /** A rotation replaces the screen. The take goes on and the new screen picks it up. */
+    @Deprecated("Deprecated in Java")
+    override fun onRetainNonConfigurationInstance(): Any? =
+        if (recorder.isRecording) RunningTake(recorder, chatVoiceCapture, quickCapture, ideaMode, continueTargetId) else null
+
+    private fun continueRecording(take: RunningTake) {
+        recorder = take.recorder
+        chatVoiceCapture = take.chat
+        quickCapture = take.quick
+        ideaMode = take.idea
+        continueTargetId = take.continueId
+        styleModeRow()
+        showTab(if (take.chat) 2 else 0)
+        showRecording()
+    }
+
+    private fun showRecording() {
+        recordDot.background = roundBg(card, 66)
+        recordRing.background = roundBg(Palette.coralDim, 82)
+        micIcon.visibility = View.INVISIBLE
+        recordWaves.visibility = View.VISIBLE
+        recordWaves.mode = WaveDotsMode.LISTENING
+        showSending(null)
+        if (chatVoiceCapture) {
+            chatMicButton.imageTintList = ColorStateList.valueOf(Palette.coral)
+            showChatBar(WaveDotsMode.LISTENING)
+        }
+        recordStatus.text = when {
+            chatVoiceCapture -> "recording for the assistant… tap to stop"
+            continueTargetId != null -> "recording continuation… tap to stop"
+            quickCapture -> "recording… goes to your inbox + clipboard"
+            ideaMode -> "recording idea… tap to stop"
+            else -> "recording… tap to stop"
+        }
+    }
+
     private fun cancelRecording() {
         if (!recorder.isRecording) return
-        recorder.stopQuietly()
+        recorder.cancel()
         resetRecordingUi()
         chatVoiceCapture = false
         quickCapture = false
@@ -854,7 +884,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun stopRecording() {
+    private fun stopRecording(broken: String? = null) {
         val result = recorder.stop()
         resetRecordingUi()
         val forChat = chatVoiceCapture
@@ -872,42 +902,26 @@ class MainActivity : Activity() {
             else -> "pasted"
         }
 
+        val item = store.keep(result, mode)
         when (result) {
             RecordingResult.TooShort -> {
-                recordStatus.text = "too short, nothing captured"
-                if (forChat) Toast.makeText(this, "Too short, nothing captured", Toast.LENGTH_SHORT).show()
-                return
+                recordStatus.text = broken ?: "too short, nothing captured"
+                if (forChat) Toast.makeText(this, broken ?: "Too short, nothing captured", Toast.LENGTH_SHORT).show()
             }
             is RecordingResult.Silent -> {
-                store.enqueue(
-                    QueueItem(
-                        id = result.file.name,
-                        file = result.file.absolutePath,
-                        mode = mode,
-                        createdAt = System.currentTimeMillis(),
-                        status = QueueStatus.FAILED,
-                        error = "The microphone sent only silence",
-                        durationMs = result.durationMs,
-                    ),
-                )
                 recordStatus.text = "microphone sent only silence; saved for retry"
                 if (forChat) Toast.makeText(this, "Microphone sent only silence; saved in History", Toast.LENGTH_SHORT).show()
                 refreshRecoveryQueues()
-                return
             }
             is RecordingResult.Speech -> {
-                store.enqueue(
-                    QueueItem(
-                        id = result.file.name,
-                        file = result.file.absolutePath,
-                        mode = mode,
-                        createdAt = System.currentTimeMillis(),
-                        status = QueueStatus.PENDING,
-                        durationMs = result.durationMs,
-                    ),
-                )
+                item?.error?.let {
+                    recordStatus.text = it
+                    if (forChat) Toast.makeText(this, it, Toast.LENGTH_LONG).show()
+                    return
+                }
+                if (broken != null) Toast.makeText(this, "$broken. Sending what was recorded", Toast.LENGTH_LONG).show()
                 recordStatus.text = "transcribing…"
-                freshRecording = result.file.name
+                freshRecording = item?.id
                 refreshRecoveryQueues()
                 runBg(dictationExecutor) { processQueue() }
             }
@@ -936,6 +950,7 @@ class MainActivity : Activity() {
 
     /** The running bubble sends its own recordings, except one that was asked for here. */
     private fun processQueue(askedFor: String? = null) {
+        store.recoverRecordings()
         val config = currentDictationConfig()
         val recorded = freshRecording
         var syncedAnything = false
@@ -986,12 +1001,16 @@ class MainActivity : Activity() {
 
     private fun handleTranscribedItem(item: QueueItem, text: String) {
         when {
-            item.mode == "assistant" -> main.post {
-                val existing = chatInput.text.toString()
-                val joined = if (existing.isBlank()) text else "$existing $text"
-                chatInput.setText(joined)
-                chatInput.setSelection(joined.length)
-                showTab(2)
+            item.mode == "assistant" -> {
+                store.addDictation(DictationEntry.now(text, "pasted"))
+                main.post {
+                    val existing = chatInput.text.toString()
+                    val joined = if (existing.isBlank()) text else "$existing $text"
+                    chatInput.setText(joined)
+                    chatInput.setSelection(joined.length)
+                    showTab(2)
+                    refreshHistory()
+                }
             }
             item.mode.startsWith("continue:") -> {
                 val target = item.mode.removePrefix("continue:")
@@ -1007,22 +1026,24 @@ class MainActivity : Activity() {
             }
             else -> {
                 val kind = when (item.mode) {
-                    "quick" -> "kept"
+                    "quick", QueueItem.RECOVERED -> "kept"
                     "bubble" -> "pasted"
                     else -> item.mode
                 }
-                val toClipboard = item.mode != "kept"
+                val toClipboard = kind != "kept" || item.mode == "quick"
                 store.addDictation(DictationEntry.now(text, kind))
                 main.post {
                     if (toClipboard) copyToClipboard(text)
                     recordStatus.text = when (item.mode) {
                         "quick" -> "in your inbox + on the clipboard"
                         "kept" -> "idea captured"
+                        QueueItem.RECOVERED -> "a recording that was cut off is in History"
                         else -> "on your clipboard"
                     }
                     lastLabel.text = when (item.mode) {
                         "quick" -> "INBOX + CLIPBOARD"
                         "kept" -> "IDEA"
+                        QueueItem.RECOVERED -> "RECOVERED"
                         else -> "ON YOUR CLIPBOARD"
                     }
                     lastTranscript.text = text

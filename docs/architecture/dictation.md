@@ -23,6 +23,8 @@
 
 OpenRouter has no live audio API: no realtime WebSocket, and `/audio/transcriptions` answers with JSON only, never streamed text (checked on 2026-12-09 against its API reference, its OpenAPI spec and 404s from the realtime paths). So Voice Flow sends the recording in pieces while you speak. `SpeechPieces` cuts a piece at the first pause after 10 s: three 100 ms blocks in a row at or below the quiet level, which is a quarter of the mean loudness so far and at least 16. The cut lands in the middle of the pause, so no word is split or sent twice. A piece with no pause by 25 s is cut at its quietest 300 ms. Each piece goes to OpenRouter as its own inline WAV the moment it is cut, and on release only the rest of the recording is sent. The texts are joined in speech order. A piece that failed while you were still speaking is sent once more on release. The whole-recording path (Send again, launch recovery) cuts the same pieces and sends four at a time. OpenAI uses the same `SpeechPieces` with pieces of 210 to 240 s.
 
+The phone does the same with OpenRouter, from the bubble and from the Record page. `Recorder` writes each 40 ms of sound to the file and hands a copy to `SpokenPieces`, which cuts and sends on its own threads, so a stalled network never holds the microphone. It keeps only the sound since the last cut. On stop the queue item is written first, and then `Transcriber` sends the rest of the file. The answers stay in memory until the words are delivered, so **Send again** or the return of the network sends only the pieces that have no text. If the app died, or the provider, model or key changed, the whole file is cut and sent as before.
+
 The live Soniox session sends the key as `Authorization: Bearer`, then a JSON config, then raw 16 kHz PCM frames. On release it sends `{"type":"finalize"}` and keeps the final tokens until the `<fin>` token arrives. It then ends the stream with an empty text frame. The whole-recording path uploads a WAV file, starts an async job, polls it every 100 ms and reads the transcript. It deletes the job and the file afterwards, also when the job fails. Feeding the real-time socket faster than real time does not help, because Soniox processes it at about real-time speed.
 
 **Languages** takes codes such as `en, bg`. Empty means the Mac's languages (`SpokenLanguages.codes(Locale.preferredLanguages)`). Soniox gets them as `language_hints` and OpenAI as `languages[]`. OpenRouter's transcription endpoint takes only `response_format` and `keyterms`, so it detects the language itself and the Languages row is hidden for it.
@@ -61,6 +63,12 @@ The provider is a setting. A failure never moves the recording to another provid
 | `waiting` | The app quit before the words arrived | Transcribed into the Inbox at the next launch |
 | `failed` | The provider or the network refused | Shown in the Inbox with Send again and Delete, never deleted automatically |
 | `empty` | No speech was found | The newest 50 are kept |
+
+### On the phone
+
+`Recorder` writes to `files/queue/rec-<time>.wav` with no buffer in between, so a killed app loses only the sound it had not read yet. The header stays empty until the recording ends. Only a cancel, **Discard** or a take under 0.2 s deletes a file. Everything else that ends a recording queues it: stop, a screen that closes, the bubble turned off, a microphone that stops, or a full disk. A rotation does not end it.
+
+`Store.recoverRecordings` runs before each queue pass. It looks for recordings that are neither in `queue.json` nor held by a `Recorder` of this process (`Recorder.lost`), repairs the header and queues them as `recovered`. That covers an app that died while recording and a `queue.json` that could not be read. Their words go to History as kept, and never into another app or onto the clipboard. The words are saved in History before the file is deleted. If saving fails, the recording stays with "The words could not be saved".
 
 ## Why these choices
 
