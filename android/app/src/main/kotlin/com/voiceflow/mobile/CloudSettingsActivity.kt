@@ -2,22 +2,20 @@ package com.voiceflow.mobile
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
-import android.text.Editable
 import android.text.InputType
-import android.text.TextWatcher
-import android.widget.Button
+import android.view.Gravity
+import android.view.View
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import org.json.JSONArray
+import java.text.DateFormat
+import java.util.Date
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -29,39 +27,45 @@ class CloudSettingsActivity : Activity() {
     private var challenge: CloudChallenge? = null
     private var loginClient: CloudHTTP? = null
     private var busy = false
-    private val bg = Color.parseColor("#0D0E11")
-    private val primary = Color.parseColor("#F2F2F4")
-    private val muted = Color.parseColor("#8E929E")
-    private val accent = Color.parseColor("#F0A83C")
+    private val ui by lazy { Ui(this) }
+    private val primary = Palette.text
+    private val accent = Palette.accent
+    private var tab = VOICE
+    private var voice: VoiceSettings? = null
 
-    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+    private fun dp(n: Int) = ui.dp(n)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cloud = CloudSync(applicationContext)
+        tab = savedInstanceState?.getInt(TAB) ?: VOICE
         render()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(TAB, tab)
+    }
+
     override fun onDestroy() {
+        closeVoice()
         executor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun label(text: String, size: Float = 14f, strong: Boolean = false): TextView = TextView(this).apply {
-        this.text = text
-        textSize = size
-        setTextColor(if (strong) primary else muted)
-        if (strong) setTypeface(null, Typeface.BOLD)
-        setPadding(0, dp(8), 0, dp(8))
-        setTextIsSelectable(true)
-    }
+    private fun label(text: String, size: Float = 14f, strong: Boolean = false): TextView =
+        ui.text(text, size, if (strong) primary else Palette.textDim, bold = strong).apply {
+            setPadding(0, dp(8), 0, dp(8))
+            setTextIsSelectable(true)
+        }
 
-    private fun action(title: String, body: () -> Unit): Button = Button(this).apply {
-        text = title
-        isAllCaps = false
-        setTextColor(accent)
+    private fun action(title: String, body: () -> Unit): TextView = ui.text(title, 15f, accent, bold = true).apply {
+        minHeight = dp(48)
+        gravity = Gravity.CENTER_VERTICAL
+        background = ui.ripple(ui.round(Palette.card, 14))
+        setPadding(dp(14), dp(6), dp(14), dp(6))
         setOnClickListener { if (!busy) body() }
-        root.addView(this, LinearLayout.LayoutParams(-1, -2))
+        root.addView(this, ui.full(top = 4, bottom = 4))
     }
 
     private fun field(hint: String, value: String = "", kind: Int = InputType.TYPE_CLASS_TEXT): EditText = EditText(this).apply {
@@ -69,19 +73,19 @@ class CloudSettingsActivity : Activity() {
         setText(value)
         inputType = kind
         setTextColor(primary)
-        setHintTextColor(muted)
+        setHintTextColor(Palette.textDim)
         textSize = 15f
         root.addView(this, LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun section(title: String) {
-        root.addView(label(title, 19f, true))
+        root.addView(label(title, 17f, true), ui.full(top = 12))
     }
 
     private fun work(message: String, body: () -> String?) {
         if (busy) return
         busy = true
-        status.text = message
+        say(message)
         executor.execute {
             val result = runCatching(body)
             runOnUiThread {
@@ -89,30 +93,127 @@ class CloudSettingsActivity : Activity() {
                 busy = false
                 if (result.isSuccess) {
                     render()
-                    result.getOrNull()?.let { status.text = it }
+                    result.getOrNull()?.let(::say)
                 } else {
-                    status.text = (result.exceptionOrNull() as? CloudFailure)?.message
-                        ?: "Could not finish. Your data remains saved on this phone."
+                    say((result.exceptionOrNull() as? CloudFailure)?.message
+                        ?: "Could not finish. Your data remains saved on this phone.")
                 }
             }
         }
     }
 
     private fun render() {
-        root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(14), dp(22), dp(30))
-            setBackgroundColor(bg)
+        closeVoice()
+        val page = ui.column().apply {
+            setPadding(dp(16), dp(10), dp(16), 0)
+            setBackgroundColor(Palette.bg)
         }
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(bg)
+        val head = ui.row()
+        head.addView(ui.text("‹", 30f, accent).apply {
+            contentDescription = "Back"
+            gravity = Gravity.CENTER
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(dp(44), dp(48)))
+        head.addView(ui.text("Settings", 24f, bold = true))
+        page.addView(head)
+        page.addView(ui.segments(TABS, tab) { if (it != tab) { tab = it; render() } }, ui.full(top = 4, bottom = 6))
+        status = label("", 14f)
+        root = ui.column().apply { setPadding(0, 0, 0, dp(30)) }
+        page.addView(status, ui.full(side = 4))
+        page.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             addView(root)
-        })
-        action("‹ Back") { finish() }
-        root.addView(label("Settings & sync", 26f, true))
-        status = label(runCatching { cloud.status() }.getOrDefault("Local data is retained. Review sync settings."), 15f, true)
-        root.addView(status)
-        root.addView(label("Sync dictation text, completed conversations, vocabulary, your model choice, and cleanup preference. Recordings and attachments stay on their source device."))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(page)
+        say(null)
+        when (tab) {
+            VOICE -> buildVoice()
+            CHAT -> buildChat()
+            SYNC -> buildSync()
+            else -> buildKeys()
+        }
+        root.addView(ui.text("Voice Flow ${version()}", 12f, Palette.textDim).apply { gravity = Gravity.CENTER }, ui.full(top = 26))
+    }
+
+    private fun say(message: String?) {
+        status.text = message.orEmpty()
+        status.visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun version(): String = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull().orEmpty()
+
+    private fun closeVoice() {
+        voice?.let {
+            ReadAloud.listeners.remove(it)
+            it.close()
+        }
+        voice = null
+    }
+
+    private fun buildVoice() {
+        val prefs = cloud.preferences.prefs
+        val words = runCatching {
+            val values = JSONArray(prefs.getString("vocabulary", "[]"))
+            List(values.length()) { values.getString(it) }
+        }.getOrDefault(emptyList())
+        val settings = VoiceSettings(this, words, ::saveVocabulary)
+        voice = settings
+        ReadAloud.listeners.add(settings)
+        root.addView(settings.view)
+    }
+
+    private fun saveVocabulary(words: List<String>) = work("Saving…") {
+        capturePreference(CloudEdit(CloudCollection.PREFERENCES, "vocabulary", CloudPayload.Vocabulary(words)))
+        if (!cloud.preferences.prefs.edit().putString("vocabulary", JSONArray(words).toString()).commit()) throw CloudFailure.Storage()
+        SyncJob.request(this)
+        null
+    }
+
+    private fun capturePreference(edit: CloudEdit) {
+        edit.payload?.validate(edit.collection, edit.recordId)
+        cloud.capture(listOf(edit))
+    }
+
+    private fun buildChat() {
+        val model = cloud.preferences.prefs.getString("agent_model", null)?.ifBlank { null } ?: Assistant.DEFAULT_MODEL
+        val value = ui.value(model.substringAfter('/'))
+        root.addView(ui.group("Chat", listOf(
+            ui.setting("Model", value) {
+                SearchableList(this, "Chat model", "Search models or paste an id…", ChatModels.including(model), model, VoiceSettings::typedModel) {
+                    saveChatModel(it)
+                }.show()
+            },
+            ui.note("Answers in Chat come from OpenRouter with this phone's key."),
+        )))
+        fun name() = ChatModels.choices.firstOrNull { it.id == model }?.let { value.text = "${it.title}  ›" }
+        name()
+        val base = OpenRouterEndpoint.base(this)
+        thread(isDaemon = true, name = "chat-models") {
+            ChatModels.refresh(base)
+            runOnUiThread { if (!isDestroyed) name() }
+        }
+    }
+
+    private fun saveChatModel(model: String) = work("Saving…") {
+        capturePreference(CloudEdit(CloudCollection.PREFERENCES, "agent_model", CloudPayload.Model(model)))
+        if (!cloud.preferences.prefs.edit().putString("agent_model", model).commit()) throw CloudFailure.Storage()
+        SyncJob.request(this)
+        null
+    }
+
+    private fun syncStatus(): String {
+        val prefs = cloud.preferences.prefs
+        if (cloud.preferences.transport != SyncTransport.LOCAL) {
+            return runCatching { cloud.status() }.getOrDefault("Local data is retained. Review sync settings.")
+        }
+        if (!prefs.getBoolean("paired", false)) return "Not paired with a Mac"
+        val last = prefs.getLong("sync_last_success", 0)
+        return if (last == 0L) "Paired, not synced yet"
+        else "Synced with your Mac · " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(last))
+    }
+
+    private fun buildSync() {
+        say(syncStatus())
         val group = RadioGroup(this)
         val choices = listOf(
             SyncTransport.OFF to "Local only",
@@ -123,6 +224,8 @@ class CloudSettingsActivity : Activity() {
             group.addView(RadioButton(this).apply {
                 id = index + 100
                 text = title
+                textSize = 15f
+                minHeight = dp(48)
                 setTextColor(primary)
             })
         }
@@ -152,7 +255,7 @@ class CloudSettingsActivity : Activity() {
                 work("Connecting to Mac…") { SyncClient(this, Store(this), Keys(this)).sync("settings") }
             }
         }
-        buildLocalSettings()
+        root.addView(label("Dictation text, finished conversations, special words, your model choice and the cleanup switch sync. Recordings and attachments stay on the device that made them.", 12.5f))
     }
 
     private fun buildCloud() {
@@ -375,133 +478,33 @@ class CloudSettingsActivity : Activity() {
             .show()
     }
 
-    private fun buildLocalSettings() {
-        section("Dictation & voice")
-        val prefs = cloud.preferences.prefs
-        val currentProvider = DictationProvider.parse(prefs.getString("dictation_provider", null))
-        val providerGroup = RadioGroup(this)
-        val providerChoices = listOf(
-            DictationProvider.OPENROUTER to "OpenRouter (recommended)",
-            DictationProvider.OPENAI to "OpenAI direct",
-        )
-        providerChoices.forEachIndexed { idx, (_, title) ->
-            providerGroup.addView(RadioButton(this).apply {
-                id = idx + 200
-                text = title
-                setTextColor(primary)
-            })
-        }
-        providerGroup.check(providerChoices.indexOfFirst { it.first == currentProvider } + 200)
-        root.addView(providerGroup)
-
-        val currentDictationModel = Transcriber.sanitizeModel(currentProvider, prefs.getString("dictation_model", null))
-        val catalog = OpenRouterTranscriptionCatalog.shared(this)
-        lateinit var dictationModelField: EditText
-        val modelPicker = action("") {
-            val choices = catalog.choices(dictationModelField.text.toString().trim())
-            val chosen = choices.indexOfFirst { it.id == dictationModelField.text.toString().trim() }
-            AlertDialog.Builder(this)
-                .setTitle("OpenRouter dictation model")
-                .setSingleChoiceItems(choices.map { "${it.name} · ${it.priceLabel}" }.toTypedArray(), chosen) { dialog, index ->
-                    dictationModelField.setText(choices[index].id)
-                    providerGroup.check(providerChoices.indexOfFirst { it.first == DictationProvider.OPENROUTER } + 200)
-                    dialog.dismiss()
+    private fun buildKeys() {
+        val keys = Keys(this)
+        fun saved(name: String) = !keys.load(name).isNullOrBlank()
+        val hidden = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        fun key(title: String, note: String, name: String) {
+            root.addView(label(if (saved(name)) "$title · saved" else "$title · missing", 15f, true), ui.full(top = 8))
+            root.addView(label(note, 12.5f))
+            val entry = field(if (saved(name)) "Paste a new key to replace it" else "Paste the key", kind = hidden)
+            action("Save") {
+                val value = entry.text.toString().trim()
+                if (value.isBlank()) return@action
+                work("Saving the key…") {
+                    keys.saveDurable(name, value)
+                    "$title key saved on this phone."
                 }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-        dictationModelField = field("Dictation model ID · any OpenRouter transcription model", currentDictationModel)
-        fun describeModel() {
-            val id = dictationModelField.text.toString().trim()
-            val model = catalog.model(id)
-            modelPicker.text = if ('/' !in id) "Choose an OpenRouter model ›" else
-                "${model.name} · ${model.priceLabel}${if (model.keyterms) "" else " · no special words"} ›"
-        }
-        describeModel()
-        dictationModelField.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) = describeModel()
-        })
-        thread(isDaemon = true, name = "transcription-models") {
-            if (catalog.refreshIfStale()) runOnUiThread { if (!isFinishing && !isDestroyed) describeModel() }
-        }
-        val dropFillersSwitch = Switch(this).apply {
-            text = "Remove filler words instantly (EN + BG)"
-            isChecked = prefs.getBoolean("dictation_drop_fillers", true)
-            setTextColor(primary)
-        }
-        root.addView(dropFillersSwitch)
-        val llmCleanupSwitch = Switch(this).apply {
-            text = "AI text rewrite after dictation (slower)"
-            isChecked = prefs.getBoolean("llm_cleanup_enabled", false)
-            setTextColor(primary)
-        }
-        root.addView(llmCleanupSwitch)
-
-        val ttsModelField = field(
-            "Read-aloud model (OpenRouter Gemini)",
-            prefs.getString("gemini_speech_model", OpenRouterTts.DEFAULT_MODEL) ?: OpenRouterTts.DEFAULT_MODEL,
-        )
-        val ttsVoiceField = field(
-            "Read-aloud voice (e.g. Kore, Puck, Zephyr)",
-            prefs.getString("gemini_speech_voice", OpenRouterTts.DEFAULT_VOICE) ?: OpenRouterTts.DEFAULT_VOICE,
-        )
-
-        section("Assistant & vocabulary")
-        val model = field("OpenRouter assistant model ID", prefs.getString("agent_model", Assistant.DEFAULT_MODEL) ?: Assistant.DEFAULT_MODEL)
-        val vocabulary = field(
-            "Vocabulary · one term per line",
-            runCatching {
-                val values = JSONArray(prefs.getString("vocabulary", "[]"))
-                List(values.length()) { values.getString(it) }.joinToString("\n")
-            }.getOrDefault(""),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
-        )
-        action("Save preferences") {
-            val selectedProvider = providerChoices.getOrNull(providerGroup.checkedRadioButtonId - 200)?.first ?: DictationProvider.OPENROUTER
-            val sttModel = Transcriber.sanitizeModel(selectedProvider, dictationModelField.text.toString())
-            val dropFillers = dropFillersSwitch.isChecked
-            val llmCleanup = llmCleanupSwitch.isChecked
-            val ttsModel = ttsModelField.text.toString().trim().ifBlank { OpenRouterTts.DEFAULT_MODEL }
-            val ttsVoice = ttsVoiceField.text.toString().trim().ifBlank { OpenRouterTts.DEFAULT_VOICE }
-            val modelValue = model.text.toString().trim()
-            val words = vocabulary.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
-            work("Saving preferences…") {
-                val edits = listOf(
-                    CloudEdit(CloudCollection.PREFERENCES, "agent_model", CloudPayload.Model(modelValue)),
-                    CloudEdit(CloudCollection.PREFERENCES, "vocabulary", CloudPayload.Vocabulary(words)),
-                )
-                edits.forEach { it.payload?.validate(it.collection, it.recordId) }
-                cloud.capture(edits)
-                val saved = prefs.edit()
-                    .putString("dictation_provider", selectedProvider.wire)
-                    .putString("dictation_model", sttModel)
-                    .putBoolean("dictation_drop_fillers", dropFillers)
-                    .putBoolean("llm_cleanup_enabled", llmCleanup)
-                    .putString("gemini_speech_model", ttsModel)
-                    .putString("gemini_speech_voice", ttsVoice)
-                    .putString("agent_model", modelValue)
-                    .putString("vocabulary", JSONArray(words).toString())
-                    .commit()
-                if (!saved) throw CloudFailure.Storage()
-                SyncJob.request(this)
-                "Preferences saved."
             }
         }
-        section("Provider keys on this phone")
-        root.addView(label("OpenRouter powers dictation, assistant chat, and read-aloud. An OpenAI key is optional and only used if you pick OpenAI direct dictation. Keys stay in Android secure storage and are excluded from cloud sync."))
-        val router = field("OpenRouter key · leave blank to keep saved key", kind = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        val openAI = field("OpenAI key (optional) · leave blank to keep saved key", kind = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        action("Save keys on this phone") {
-            val routerKey = router.text.toString().trim()
-            val openAiKey = openAI.text.toString().trim()
-            work("Saving provider keys…") {
-                val keys = Keys(this)
-                if (routerKey.isNotBlank()) keys.saveDurable(Keys.AGENT, routerKey)
-                if (openAiKey.isNotBlank()) keys.saveDurable(Keys.OPENAI, openAiKey)
-                "Provider keys saved on this phone."
-            }
-        }
+        key("OpenRouter", "Dictation, chat and read aloud.", Keys.AGENT)
+        key("OpenAI", "Only for dictation with OpenAI.", Keys.OPENAI)
+        root.addView(label("Keys stay in Android secure storage and never go to the cloud. A paired Mac fills them in.", 12.5f), ui.full(top = 10))
+    }
+
+    private companion object {
+        const val TAB = "settings_tab"
+        const val VOICE = 0
+        const val CHAT = 1
+        const val SYNC = 2
+        val TABS = listOf("Voice", "Chat", "Sync", "Keys")
     }
 }

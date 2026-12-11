@@ -2,7 +2,6 @@ package com.voiceflow.mobile
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -11,7 +10,6 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -41,21 +39,16 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
-import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.ln
-import kotlin.math.sin
 
 class MainActivity : Activity() {
-    private val bg = Color.parseColor("#0D0E11")
-    private val tabBg = Color.parseColor("#121419")
-    private val card = Color.parseColor("#17191F")
-    private val cardHi = Color.parseColor("#23262F")
-    private val accent = Color.parseColor("#F0A83C")
-    private val accentDim = Color.parseColor("#33F0A83C")
-    private val textPrimary = Color.parseColor("#F2F2F4")
-    private val textDim = Color.parseColor("#8E929E")
-    private val red = Color.parseColor("#E25B55")
+    private val bg = Palette.bg
+    private val tabBg = Palette.tabBg
+    private val card = Palette.card
+    private val accent = Palette.accent
+    private val accentDim = Palette.accentDim
+    private val textPrimary = Palette.text
+    private val textDim = Palette.textDim
 
     private lateinit var store: Store
     private lateinit var keys: Keys
@@ -65,8 +58,6 @@ class MainActivity : Activity() {
     private val dictationExecutor = Executors.newSingleThreadExecutor()
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val assistantExecutor = Executors.newSingleThreadExecutor()
-    private val speechExecutor = Executors.newSingleThreadExecutor()
-    private val speechPlayer = SpeechPlayer(speechExecutor)
     private val audioPlayer = LocalAudioPlayer()
     private val main = Handler(Looper.getMainLooper())
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -92,59 +83,25 @@ class MainActivity : Activity() {
     private lateinit var syncStatusPill: TextView
     private lateinit var pages: FrameLayout
     private lateinit var recordPage: LinearLayout
-    private lateinit var historyPage: LinearLayout
+    private lateinit var historyPage: HistoryPage
     private lateinit var chatPage: LinearLayout
     private lateinit var pairPage: LinearLayout
+    private lateinit var reader: ReaderView
     private lateinit var tabBar: LinearLayout
     private lateinit var tabViews: List<LinearLayout>
 
     private lateinit var recordButton: FrameLayout
     private lateinit var recordDot: View
     private lateinit var recordRing: View
-    private lateinit var recordDotsRow: LinearLayout
-    private lateinit var recordDots: List<View>
+    private lateinit var recordWaves: WaveDotsView
     private lateinit var micIcon: ImageView
     private lateinit var recordRecoveryContainer: LinearLayout
-    private var levelEnv = 0f
-    private val levelHist = FloatArray(6)
-    private var dotPhase = 0.0
-
-    private val levelTicker = object : Runnable {
-        override fun run() {
-            if (!recorder.isRecording) return
-            val raw = recorder.level()
-            val shaped = if (raw < 0.008f) 0f
-            else minOf(1f, (ln(raw / 0.008f) / ln(31f)).toFloat())
-            levelEnv = if (shaped > levelEnv) {
-                levelEnv + (shaped - levelEnv) * 0.45f
-            } else {
-                levelEnv * 0.86f
-            }
-            for (i in levelHist.size - 1 downTo 1) levelHist[i] = levelHist[i - 1]
-            levelHist[0] = levelEnv
-            dotPhase += 0.05 / 2.4
-            animateDots(recordDots, baseScale = 1f, ampScale = 0.72f)
-            if (::chatRecordDots.isInitialized && chatRecordingBar.visibility == View.VISIBLE) {
-                animateDots(chatRecordDots, baseScale = 0.92f, ampScale = 0.48f)
-            }
-            main.postDelayed(this, 50)
-        }
-    }
-
-    private fun animateDots(views: List<View>, baseScale: Float, ampScale: Float) {
-        views.forEachIndexed { i, dot ->
-            val base = baseScale + 0.14f * sin(2.0 * Math.PI * (dotPhase - i / 3.0)).toFloat()
-            val voice = levelHist[if (i == 1) 0 else 3]
-            val s = base + ampScale * voice
-            dot.scaleX = s
-            dot.scaleY = s
-            dot.alpha = 0.65f + 0.35f * voice
-        }
-    }
-
     private lateinit var modeDictate: TextView
     private lateinit var modeIdea: TextView
     private lateinit var recordStatus: TextView
+    private lateinit var sendingWaves: WaveDotsView
+    private var sendingId: String? = null
+    @Volatile private var freshRecording: String? = null
     private lateinit var bubbleSwitch: Switch
     private lateinit var bubbleStatus: TextView
     private lateinit var lastCard: LinearLayout
@@ -156,14 +113,17 @@ class MainActivity : Activity() {
     private var quickCapture = false
     private var continueTargetId: String? = null
 
-    private lateinit var historyRecoveryContainer: LinearLayout
-    private lateinit var historyList: LinearLayout
+    private lateinit var recordingCards: RecordingCards
     private lateinit var chatList: LinearLayout
     private lateinit var chatScroll: ScrollView
     private lateinit var chatInput: EditText
     private lateinit var chatMicButton: ImageView
     private lateinit var chatRecordingBar: LinearLayout
-    private lateinit var chatRecordDots: List<View>
+    private lateinit var chatBarLabel: TextView
+    private lateinit var chatBarCancel: TextView
+    private lateinit var chatBarDone: TextView
+    private lateinit var chatWaves: WaveDotsView
+    private var chatMessagesShown = -1
     private lateinit var attachLabel: TextView
     private var pendingImageBase64: String? = null
 
@@ -180,6 +140,8 @@ class MainActivity : Activity() {
         syncClient = SyncClient(this, store, keys)
         pairing = Pairing(this, keys)
         buildUI()
+        ReadAloud.listeners.add(readingListener)
+        reader.show(ReadAloud.reading)
         applyPairedState()
         if (savedInstanceState == null) handleIntent(intent)
         watchConnectivity()
@@ -223,6 +185,7 @@ class MainActivity : Activity() {
         syncVisible = false
         syncGeneration++
         main.removeCallbacks(syncRefresh)
+        main.removeCallbacks(sendingWatch)
         pairing.stopDiscovery()
         pairingLoopRunning = false
     }
@@ -235,13 +198,14 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        main.removeCallbacks(levelTicker)
         main.removeCallbacks(syncRefresh)
+        main.removeCallbacks(sendingWatch)
         pairing.stopDiscovery()
         pairingLoopRunning = false
         if (recorder.isRecording) recorder.stopQuietly()
         audioPlayer.stop()
-        speechPlayer.stop()
+        ReadAloud.listeners.remove(readingListener)
+        if (isFinishing) ReadAloud.stop()
         netCallback?.let { cb ->
             runCatching {
                 (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
@@ -252,7 +216,6 @@ class MainActivity : Activity() {
         dictationExecutor.shutdownNow()
         syncExecutor.shutdownNow()
         assistantExecutor.shutdownNow()
-        speechExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -364,11 +327,11 @@ class MainActivity : Activity() {
             }
         }
         val settingsButton = TextView(this).apply {
-            text = "Settings & sync"
+            text = "Settings"
             setTextColor(accent)
             textSize = 14f
             gravity = Gravity.END
-            setPadding(dp(12), dp(2), 0, dp(2))
+            setPadding(dp(12), dp(6), 0, dp(6))
             setOnClickListener { startActivity(Intent(this@MainActivity, CloudSettingsActivity::class.java)) }
         }
         topBar.addView(syncStatusPill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -378,8 +341,22 @@ class MainActivity : Activity() {
         pages = FrameLayout(this)
         root.addView(pages, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
+        recordingCards = RecordingCards(
+            context = this,
+            isPlaying = { audioPlayer.activeId == it.id },
+            onStop = { stopSending(it.id) },
+            onPlay = ::playRecording,
+            onSendAgain = ::sendAgain,
+            onDiscard = ::discardRecording,
+        )
         recordPage = buildRecordPage()
-        historyPage = buildHistoryPage()
+        historyPage = HistoryPage(
+            context = this,
+            cards = recordingCards,
+            onCopy = ::copyToClipboard,
+            onSpeak = { speakText(HistoryPage.speechId(it), "Dictation", it.text) },
+            onContinue = { startContinue(it.id) },
+        )
         chatPage = buildChatPage()
         pairPage = buildPairPage()
         listOf(recordPage, historyPage, chatPage, pairPage).forEach {
@@ -389,6 +366,18 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
             )
         }
+
+        reader = ReaderView(
+            context = this,
+            level = { ReadAloud.level },
+            onToggle = ReadAloud::togglePause,
+            onSpeed = { ReadAloud.stepSpeed(this, it) },
+            onSkip = ReadAloud::skipTo,
+            onStop = ReadAloud::stop,
+        )
+        root.addView(reader, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { setMargins(dp(12), dp(4), dp(12), dp(8)) })
 
         tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -451,14 +440,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun pageTitle(text: String): TextView = TextView(this).apply {
-        this.text = text
-        setTextColor(textPrimary)
-        textSize = 24f
-        setTypeface(null, Typeface.BOLD)
-        setPadding(dp(18), dp(8), dp(18), dp(8))
-    }
-
     private fun buildPairPage(): LinearLayout {
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -515,7 +496,7 @@ class MainActivity : Activity() {
             setTextColor(accent)
             textSize = 12f
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#1FF0A83C"), 10)
+            background = roundBg(Palette.accentSoft, 10)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             visibility = View.GONE
             setOnClickListener {
@@ -579,22 +560,11 @@ class MainActivity : Activity() {
             imageTintList = ColorStateList.valueOf(bg)
         }
         recordButton.addView(micIcon, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
-        recordDots = (0..2).map {
-            View(this).apply { background = roundBg(Color.parseColor("#FFF2DD"), 6) }
-        }
-        recordDotsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        recordWaves = WaveDotsView(this, WaveDotsStyle.recordButton).apply {
+            level = { VoiceLevel.fromMicrophone(recorder.level()) }
             visibility = View.GONE
         }
-        recordDots.forEachIndexed { i, d ->
-            recordDotsRow.addView(d, LinearLayout.LayoutParams(dp(12), dp(12)).apply {
-                if (i > 0) leftMargin = dp(12)
-            })
-        }
-        recordButton.addView(recordDotsRow, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER,
-        ))
+        recordButton.addView(recordWaves, FrameLayout.LayoutParams(dp(132), dp(132), Gravity.CENTER))
         page.addView(recordButton, LinearLayout.LayoutParams(dp(164), dp(164)).apply {
             topMargin = dp(24)
             gravity = Gravity.CENTER_HORIZONTAL
@@ -605,9 +575,16 @@ class MainActivity : Activity() {
             setTextColor(textDim)
             gravity = Gravity.CENTER
             textSize = 14f
-            setPadding(dp(24), dp(16), dp(24), 0)
         }
-        page.addView(recordStatus)
+        sendingWaves = WaveDotsView(this, WaveDotsStyle.strip).apply { visibility = View.GONE }
+        page.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(sendingWaves, Ui(context).wrap(end = 10))
+            addView(recordStatus)
+            setOnClickListener { sendingId?.let(::stopSending) }
+        })
 
         page.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
 
@@ -690,28 +667,6 @@ class MainActivity : Activity() {
         modeIdea.setTypeface(null, if (ideaMode) Typeface.BOLD else Typeface.NORMAL)
     }
 
-    private fun buildHistoryPage(): LinearLayout {
-        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        page.addView(pageTitle("History"))
-        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
-        val inner = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), 0, dp(16), dp(16))
-        }
-        historyRecoveryContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        historyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        inner.addView(historyRecoveryContainer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = dp(8) })
-        inner.addView(historyList)
-        scroll.addView(inner)
-        page.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        return page
-    }
-
     private fun buildChatPage(): LinearLayout {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         chatScroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
@@ -729,43 +684,33 @@ class MainActivity : Activity() {
             setPadding(dp(14), dp(8), dp(10), dp(8))
             visibility = View.GONE
         }
-        val dotsWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        chatWaves = WaveDotsView(this, WaveDotsStyle.strip).apply {
+            level = { VoiceLevel.fromMicrophone(recorder.level()) }
         }
-        chatRecordDots = (0..2).map { idx ->
-            View(this).apply { background = roundBg(accent, 4) }.also { d ->
-                dotsWrap.addView(d, LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-                    if (idx > 0) leftMargin = dp(5)
-                })
-            }
-        }
-        val recText = TextView(this).apply {
-            text = "Recording voice…"
+        chatBarLabel = TextView(this).apply {
             setTextColor(textPrimary)
             textSize = 13f
             setPadding(dp(10), 0, 0, 0)
         }
-        val cancelRec = TextView(this).apply {
+        chatBarCancel = TextView(this).apply {
             text = "Cancel"
             setTextColor(textDim)
             textSize = 13f
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             setOnClickListener { cancelRecording() }
         }
-        val stopRec = TextView(this).apply {
-            text = "Done"
+        chatBarDone = TextView(this).apply {
             setTextColor(bg)
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             background = roundBg(accent, 12)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            setOnClickListener { stopRecording() }
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener { if (recorder.isRecording) stopRecording() else sendingId?.let(::stopSending) }
         }
-        chatRecordingBar.addView(dotsWrap)
-        chatRecordingBar.addView(recText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        chatRecordingBar.addView(cancelRec)
-        chatRecordingBar.addView(stopRec)
+        chatRecordingBar.addView(chatWaves)
+        chatRecordingBar.addView(chatBarLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        chatRecordingBar.addView(chatBarCancel)
+        chatRecordingBar.addView(chatBarDone)
         page.addView(chatRecordingBar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply {
@@ -789,6 +734,7 @@ class MainActivity : Activity() {
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
+            isBaselineAligned = false
             setPadding(dp(10), dp(4), dp(10), dp(10))
         }
         val attach = TextView(this).apply {
@@ -842,21 +788,19 @@ class MainActivity : Activity() {
             return
         }
         audioPlayer.stop()
-        speechPlayer.stop()
+        ReadAloud.stop()
         try {
             recorder.start(store.audioDir)
-            recordDot.background = roundBg(red, 66)
-            recordRing.background = roundBg(Color.parseColor("#33E25B55"), 82)
+            recordDot.background = roundBg(card, 66)
+            recordRing.background = roundBg(Palette.coralDim, 82)
             micIcon.visibility = View.INVISIBLE
-            recordDotsRow.visibility = View.VISIBLE
-            levelEnv = 0f
-            levelHist.fill(0f)
-            dotPhase = 0.0
+            recordWaves.visibility = View.VISIBLE
+            recordWaves.mode = WaveDotsMode.LISTENING
+            showSending(null)
             if (chatVoiceCapture) {
-                chatMicButton.imageTintList = ColorStateList.valueOf(red)
-                chatRecordingBar.visibility = View.VISIBLE
+                chatMicButton.imageTintList = ColorStateList.valueOf(Palette.coral)
+                showChatBar(WaveDotsMode.LISTENING)
             }
-            main.post(levelTicker)
             recordStatus.text = when {
                 chatVoiceCapture -> "recording for the assistant… tap to stop"
                 continueTargetId != null -> "recording continuation… tap to stop"
@@ -884,13 +828,13 @@ class MainActivity : Activity() {
     }
 
     private fun resetRecordingUi() {
-        main.removeCallbacks(levelTicker)
-        recordDotsRow.visibility = View.GONE
+        recordWaves.mode = WaveDotsMode.REST
+        recordWaves.visibility = View.GONE
         micIcon.visibility = View.VISIBLE
         recordDot.background = roundBg(accent, 66)
         recordRing.background = roundBg(accentDim, 82)
         if (::chatMicButton.isInitialized) chatMicButton.imageTintList = ColorStateList.valueOf(accent)
-        if (::chatRecordingBar.isInitialized) chatRecordingBar.visibility = View.GONE
+        if (::chatRecordingBar.isInitialized) showChatBar(WaveDotsMode.REST)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
@@ -963,6 +907,7 @@ class MainActivity : Activity() {
                     ),
                 )
                 recordStatus.text = "transcribing…"
+                freshRecording = result.file.name
                 refreshRecoveryQueues()
                 runBg(dictationExecutor) { processQueue() }
             }
@@ -989,17 +934,20 @@ class MainActivity : Activity() {
         openRouterModels = OpenRouterTranscriptionCatalog.shared(this).models,
     )
 
-    private fun processQueue() {
+    /** The running bubble sends its own recordings, except one that was asked for here. */
+    private fun processQueue(askedFor: String? = null) {
         val config = currentDictationConfig()
+        val recorded = freshRecording
         var syncedAnything = false
         DictationProcessor.drain(
             repository = store,
             claimer = Store.claims,
             config = config,
-            predicate = { !(it.mode == "bubble" && BubbleService.running) },
-            transcribe = { file, item, cfg ->
+            predicate = { it.id == askedFor || it.mode != "bubble" || !BubbleService.running },
+            transcribe = { file, item, cfg, sending ->
+                main.post { refreshRecoveryQueues() }
                 val effective = if (item.mode == "assistant") cfg.copy(llmCleanupEnabled = false) else cfg
-                Transcriber.transcribe(file, effective)
+                Transcriber.transcribe(file, effective, openRouterBaseUrl = OpenRouterEndpoint.base(this), sending = sending)
             },
             onEvent = { event ->
                 when (event) {
@@ -1008,7 +956,11 @@ class MainActivity : Activity() {
                         refreshRecoveryQueues()
                     }
                     is QueueEvent.Failed -> main.post {
-                        recordStatus.text = "${event.reason}; recording saved for retry"
+                        recordStatus.text = "${event.reason}; recording saved"
+                        refreshRecoveryQueues()
+                    }
+                    is QueueEvent.Stopped -> main.post {
+                        recordStatus.text = "stopped; recording saved"
                         refreshRecoveryQueues()
                     }
                     is QueueEvent.Offline -> main.post {
@@ -1023,7 +975,10 @@ class MainActivity : Activity() {
                 }
             },
         )
-        main.post { refreshRecoveryQueues() }
+        main.post {
+            if (freshRecording == recorded) freshRecording = null
+            refreshRecoveryQueues()
+        }
         if (syncedAnything) {
             runBg(syncExecutor) { quietSync() }
         }
@@ -1079,102 +1034,86 @@ class MainActivity : Activity() {
     }
 
     private fun refreshRecoveryQueues() {
-        val items = store.queue().sortedByDescending { it.updatedAt }
-        if (::recordRecoveryContainer.isInitialized) populateRecoveryContainer(recordRecoveryContainer, items)
-        if (::historyRecoveryContainer.isInitialized) populateRecoveryContainer(historyRecoveryContainer, items)
+        val all = store.queue().sortedByDescending { it.updatedAt }
+        historyPage.show(all)
+        showSending(all.firstOrNull {
+            it.status == QueueStatus.PENDING && it.error == null && Store.claims.isClaimed(it.id)
+        })
+        // What is being sent shows under the button, so the button stays in place.
+        val items = all.filterNot { it.id == freshRecording || Store.claims.isClaimed(it.id) }
+        recordRecoveryContainer.removeAllViews()
+        recordRecoveryContainer.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        val ui = Ui(this)
+        items.take(CARDS_ON_RECORD).forEach { recordRecoveryContainer.addView(recordingCards.card(it), ui.full(bottom = 8)) }
+        val more = items.size - CARDS_ON_RECORD
+        if (more > 0) {
+            recordRecoveryContainer.addView(ui.text("$more more in History", 13f, accent).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { showTab(1) }
+            }, ui.full())
+        }
     }
 
-    private fun populateRecoveryContainer(container: LinearLayout, items: List<QueueItem>) {
-        container.removeAllViews()
-        if (items.isEmpty()) {
-            container.visibility = View.GONE
-            return
+    private fun showSending(item: QueueItem?) {
+        sendingId = item?.id?.takeUnless { recorder.isRecording }
+        val shown = sendingId != null
+        sendingWaves.visibility = if (shown) View.VISIBLE else View.GONE
+        sendingWaves.mode = if (shown) WaveDotsMode.THINKING else WaveDotsMode.REST
+        if (shown) recordStatus.text = SENDING
+        else if (recordStatus.text.toString() == SENDING) recordStatus.text = "tap to record"
+        if (!recorder.isRecording) {
+            showChatBar(if (shown && item?.mode == "assistant") WaveDotsMode.THINKING else WaveDotsMode.REST)
         }
-        container.visibility = View.VISIBLE
-        items.take(5).forEach { item ->
-            val cardView = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundBg(card, 14)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-            }
-            val durationLabel = if (item.durationMs > 0) {
-                String.format(Locale.US, " · %.1fs", item.durationMs / 1000.0)
-            } else {
-                ""
-            }
-            val timeLabel = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(item.createdAt))
-            val isClaimed = Store.claims.isClaimed(item.id)
-            val title = TextView(this).apply {
-                text = when {
-                    isClaimed -> "Transcribing$durationLabel · $timeLabel"
-                    item.status == QueueStatus.FAILED -> "Saved recording$durationLabel · $timeLabel"
-                    else -> "Queued recording$durationLabel · $timeLabel"
-                }
-                setTextColor(if (item.status == QueueStatus.FAILED) accent else textPrimary)
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-            }
-            val subtitle = TextView(this).apply {
-                text = item.error ?: if (isClaimed) "Sending to transcription…" else "Waiting to transcribe"
-                setTextColor(textDim)
-                textSize = 12f
-                setPadding(0, dp(2), 0, dp(8))
-            }
-            val actions = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            fun actionPill(label: String, fg: Int, fill: Int, onClick: () -> Unit): TextView = TextView(this).apply {
-                text = label
-                setTextColor(fg)
-                textSize = 12f
-                setTypeface(null, Typeface.BOLD)
-                background = ripple(roundBg(fill, 10))
-                setPadding(dp(12), dp(5), dp(12), dp(5))
-                setOnClickListener { onClick() }
-            }
-            val retryBtn = actionPill("Retry", bg, accent) {
-                if (store.resetForRetry(item.id)) {
-                    recordStatus.text = "retrying…"
-                    refreshRecoveryQueues()
-                    runBg(dictationExecutor) { processQueue() }
-                }
-            }
-            val playing = audioPlayer.activeId == item.id
-            val playBtn = actionPill(if (playing) "Stop" else "Play", textPrimary, cardHi) {
-                speechPlayer.stop()
-                audioPlayer.toggle(
-                    id = item.id,
-                    file = File(item.file),
-                    onStateChanged = { main.post { refreshRecoveryQueues() } },
-                    onError = { msg -> main.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() } },
-                )
-            }
-            val discardBtn = actionPill("Discard", red, cardHi) {
-                if (Store.claims.isClaimed(item.id)) return@actionPill
-                if (audioPlayer.activeId == item.id) audioPlayer.stop()
-                store.dequeue(item.id)
-                refreshRecoveryQueues()
-            }
-            if (!isClaimed) {
-                actions.addView(retryBtn)
-            }
-            actions.addView(playBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { if (!isClaimed) leftMargin = dp(8) })
-            if (!isClaimed) {
-                actions.addView(discardBtn, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { leftMargin = dp(8) })
-            }
+        main.removeCallbacks(sendingWatch)
+        if (item != null) main.postDelayed(sendingWatch, 500)
+    }
 
-            cardView.addView(title)
-            cardView.addView(subtitle)
-            cardView.addView(actions)
-            container.addView(cardView, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(8) })
+    private fun showChatBar(mode: WaveDotsMode) {
+        val listening = mode == WaveDotsMode.LISTENING
+        chatWaves.mode = mode
+        chatRecordingBar.visibility = if (mode == WaveDotsMode.REST) View.GONE else View.VISIBLE
+        chatBarLabel.text = if (listening) "Recording voice…" else "Transcribing…"
+        chatBarCancel.visibility = if (listening) View.VISIBLE else View.GONE
+        chatBarDone.text = if (listening) "Done" else "Stop"
+    }
+
+    /** The bubble sends its recordings itself, so the screen looks when that is over. */
+    private val sendingWatch = object : Runnable {
+        override fun run() {
+            if (Store.claims.anyClaimed()) {
+                main.postDelayed(this, 500)
+            } else {
+                refreshRecoveryQueues()
+                refreshHistory()
+            }
         }
+    }
+
+    private fun stopSending(id: String) = runBg(syncExecutor) { store.stopSending(Store.claims) { it.id == id } }
+
+    private fun playRecording(item: QueueItem) {
+        ReadAloud.stop()
+        audioPlayer.toggle(
+            id = item.id,
+            file = File(item.file),
+            onStateChanged = { main.post { refreshRecoveryQueues() } },
+            onError = { msg -> main.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() } },
+        )
+    }
+
+    private fun sendAgain(item: QueueItem) {
+        if (!store.resetForRetry(item.id)) return
+        recordStatus.text = "transcribing…"
+        refreshRecoveryQueues()
+        runBg(dictationExecutor) { processQueue(askedFor = item.id) }
+    }
+
+    private fun discardRecording(item: QueueItem) {
+        if (Store.claims.isClaimed(item.id)) return
+        if (audioPlayer.activeId == item.id) audioPlayer.stop()
+        store.dequeue(item.id)
+        refreshRecoveryQueues()
     }
 
     private fun copyToClipboard(text: String) {
@@ -1280,123 +1219,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun speakText(id: String, text: String) {
-        val routerKey = keys.load(Keys.AGENT)
-        if (routerKey.isNullOrBlank()) {
-            Toast.makeText(this, "Add your OpenRouter key in Settings or sync with Mac", Toast.LENGTH_SHORT).show()
-            return
+    private var readingShown: String? = null
+    private val readingListener = object : ReadAloud.Listener {
+        override fun readingChanged(reading: Reading?) {
+            reader.show(reading)
+            if (reading?.id == readingShown) return
+            readingShown = reading?.id
+            refreshHistory()
+            refreshChat()
         }
+
+        override fun readingFailed(message: String) =
+            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun speakText(id: String, title: String, text: String) {
         audioPlayer.stop()
-        val model = prefs.getString("gemini_speech_model", OpenRouterTts.DEFAULT_MODEL) ?: OpenRouterTts.DEFAULT_MODEL
-        val voice = prefs.getString("gemini_speech_voice", OpenRouterTts.DEFAULT_VOICE) ?: OpenRouterTts.DEFAULT_VOICE
-        speechPlayer.toggle(
-            id = id,
-            text = text,
-            apiKey = routerKey,
-            model = model,
-            voice = voice,
-            onStateChanged = {
-                main.post {
-                    refreshHistory()
-                    refreshChat()
-                }
-            },
-            onError = { msg -> main.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() } },
-        )
+        ReadAloud.toggle(this, id, title, text)?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
     }
 
     private fun refreshHistory() {
-        if (!::historyList.isInitialized) return
-        historyList.removeAllViews()
-        val entries = store.dictations().take(100)
-        if (entries.isEmpty()) {
-            historyList.addView(TextView(this).apply {
-                text = "No dictations yet"
-                setTextColor(textDim)
-                setPadding(dp(6), dp(24), dp(6), 0)
-            })
-            return
-        }
-        for (e in entries) {
-            val speechId = "hist:${e.id}"
-            val isSpeaking = speechPlayer.activeId == speechId
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = ripple(roundBg(card, 12))
-                setPadding(dp(12), dp(9), dp(8), dp(9))
-                setOnClickListener {
-                    copyToClipboard(e.text)
-                    Toast.makeText(this@MainActivity, "Copied", Toast.LENGTH_SHORT).show()
-                }
-                setOnLongClickListener {
-                    val speakOption = if (speechPlayer.activeId == speechId) "Stop reading" else "Read aloud"
-                    AlertDialog.Builder(this@MainActivity)
-                        .setItems(arrayOf("View full text", speakOption, "Continue dictation", "Share")) { _, which ->
-                            when (which) {
-                                0 -> AlertDialog.Builder(this@MainActivity)
-                                    .setMessage(e.text)
-                                    .setPositiveButton("Copy") { _, _ ->
-                                        copyToClipboard(e.text)
-                                        Toast.makeText(this@MainActivity, "Copied", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .setNegativeButton("Close", null)
-                                    .show()
-                                1 -> speakText(speechId, e.text)
-                                2 -> startContinue(e.id)
-                                3 -> startActivity(
-                                    Intent.createChooser(
-                                        Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, e.text),
-                                        "Share dictation",
-                                    ),
-                                )
-                            }
-                        }
-                        .show()
-                    true
-                }
-            }
-            val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val body = TextView(this).apply {
-                text = e.text.replace('\n', ' ')
-                setTextColor(textPrimary)
-                textSize = 14f
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val isIdea = e.kind == "kept"
-            val shortTime = e.time.take(5).ifBlank { e.date }
-            val metaParts = buildList {
-                if (shortTime.isNotBlank()) add(shortTime)
-                if (isIdea) add("idea")
-                if (!e.synced) add("pending sync")
-            }
-            val meta = TextView(this).apply {
-                text = metaParts.joinToString(" · ")
-                setTextColor(if (isIdea) accent else textDim)
-                textSize = 11f
-                setPadding(0, dp(2), 0, 0)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            textCol.addView(body)
-            textCol.addView(meta)
-            val speakBtn = TextView(this).apply {
-                text = if (isSpeaking) "■" else "▶"
-                setTextColor(if (isSpeaking) accent else textDim)
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                setOnClickListener { speakText(speechId, e.text) }
-            }
-            row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(speakBtn)
-            historyList.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                bottomMargin = dp(6)
-            })
-        }
+        historyPage.show(store.dictations().take(500), ReadAloud.reading?.id)
     }
 
     private fun startContinue(entryId: String) {
@@ -1422,7 +1265,7 @@ class MainActivity : Activity() {
         }
         for (m in messages) {
             val speechId = "chat:${m.id}"
-            val isSpeaking = speechPlayer.activeId == speechId
+            val isSpeaking = ReadAloud.reading?.id == speechId
             val container = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -1440,9 +1283,9 @@ class MainActivity : Activity() {
                 val speakBtn = TextView(this).apply {
                     text = if (isSpeaking) "■ Stop" else "▶ Listen"
                     setTextColor(if (isSpeaking) accent else textDim)
-                    textSize = 11f
-                    setPadding(0, dp(6), 0, 0)
-                    setOnClickListener { speakText(speechId, m.text) }
+                    textSize = 13f
+                    setPadding(0, dp(10), dp(16), dp(4))
+                    setOnClickListener { speakText(speechId, "Assistant", m.text) }
                 }
                 container.addView(speakBtn)
             }
@@ -1455,7 +1298,10 @@ class MainActivity : Activity() {
             lp.marginEnd = if (m.role == "user") 0 else dp(48)
             chatList.addView(container, lp)
         }
-        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
+        if (messages.size != chatMessagesShown) {
+            chatMessagesShown = messages.size
+            chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     private fun sendChat() {
@@ -1473,17 +1319,15 @@ class MainActivity : Activity() {
         val displayPrompt = userText.ifEmpty { "[Photo]" }
         store.addChat(ChatMessage.now("user", displayPrompt))
         refreshChat()
-        val thinking = TextView(this).apply {
-            text = "…"
-            setTextColor(textDim)
-            setPadding(dp(14), dp(4), dp(14), dp(10))
-        }
-        chatList.addView(thinking)
+        chatList.addView(
+            WaveDotsView(this, WaveDotsStyle.strip).apply { mode = WaveDotsMode.THINKING },
+            Ui(this).wrap(start = 10),
+        )
 
         runBg(assistantExecutor) {
             val history = store.chat().dropLast(1)
             val result = try {
-                Assistant.reply(history, userText, image, apiKey, syncClient.agentModel())
+                Assistant.reply(history, userText, image, apiKey, syncClient.agentModel(), OpenRouterEndpoint.base(this))
             } catch (e: Exception) {
                 "⚠ ${e.message?.take(200)}"
             }
@@ -1583,5 +1427,7 @@ class MainActivity : Activity() {
         private const val REQ_MIC = 1
         private const val REQ_PICK_IMAGE = 2
         private const val REQ_BUBBLE = 3
+        private const val CARDS_ON_RECORD = 2
+        private const val SENDING = "transcribing… tap to stop"
     }
 }

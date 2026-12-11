@@ -1,55 +1,106 @@
-# Voice Flow — Android companion (phase 1, ticket #7)
+# Voice Flow: Android companion
 
-A standalone Kotlin app that brings the two things you actually use on the
-move — **dictation** and the **assistant** — to your phone, and syncs both
-histories back to the Mac. No Play Store; sideload the APK. Zero external
-libraries (HttpURLConnection + org.json only), so the build is offline-safe
-and the APK is small.
+A standalone Kotlin app that brings **dictation**, **read aloud** and a plain
+**chat** to the phone, and syncs dictations and chat with the Mac. There is no
+Play Store listing: sideload the APK. It uses no external libraries
+(`HttpURLConnection` and `org.json` only).
+
+What Safet decided about it: `.agents/decisions/android.md`.
 
 ## What it does
 
-- **Dictate** — record → OpenAI transcription (`gpt-4o-mini-transcribe`) with
-  the vocabulary as a prompt, then the same LLM cleanup as the Mac backend
-  (`voice_flow/cleaner.py`), running through
-  OpenRouter. Result lands on the clipboard and in history.
-- **Idea** — same pipeline, flagged `kept`; after sync it shows up in the
-  Mac's `dictations.json` and `tickets intake-pending`.
-- **Assistant** — plain OpenRouter chat on the same `agent_model` the Mac
-  uses; prompt by text, voice (the ● mic), or a shared/attached photo.
-- **Store-and-forward** — recordings queue on disk when offline and transcribe
-  when the signal returns; finished records sync to the Mac when it's reachable.
-  Offline is a delay, never a failure.
-- **Quick Settings tile** + **share target** (share text/image into the
-  assistant).
-- **Floating bubble** (ticket VF-51) — the Mac-pill experience on the phone:
-  the side-key assist gesture (the `.Dictate` alias routes through
-  `DictateTrampoline`, a no-UI own-task activity, so the app itself never
-  surfaces) toggles a recording in `BubbleService` (a specialUse/microphone
-  foreground service behind the "Display over other apps" grant). The dot
-  is drawn over the current app **only while a take is in flight** — red
-  pulse while recording (tap it to stop, or long-press the side key
-  again), amber pulse while transcribing, gone at idle. The transcript is
-  typed into whatever text field holds the cursor by `InsertionService`
-  (an accessibility service — the bubble window is non-focusable so the
-  field never loses focus), clipboard + toast when no field is focused or
-  the field refuses (passwords). Takes ride the same queue → Transcriber
-  pipeline as mode `"bubble"` — offline recordings surface on the clipboard
-  later — and land in history/sync as normal `pasted` dictations. Toggle on
-  the Record page (walks the overlay → mic/notifications → accessibility →
-  battery-exemption grants); survives reboot via `BubbleBootReceiver`.
-  Deterministic test seam: `am start-foreground-service` with `-e fresh_id
-  <queue-item-id>` treats that queued item as just-recorded (insertion
-  path); needs the service temporarily `exported="true"` on Play-image
-  emulators (no root), and `appops write-settings` before `adb reboot` or
-  the shell overlay grant is silently lost.
+### Dictate
 
-Keys (OpenAI + OpenRouter) live encrypted via an Android-Keystore AES key.
-There is no settings screen at all: on first launch the app finds the Mac
-(Bonjour `_voiceflow-sync._tcp` + candidate probing), you click **Pair
-Phone** in the Voice Flow menu bar, and the phone receives everything —
-sync token, host list (Tailscale first, LAN fallback), port, both API keys,
-vocabulary, model, cleanup setting. An unreachable or unauthenticated address
-never acknowledges pending uploads or silently clears the saved pairing.
+- **Record page.** Record, tap to stop, and the words land on the clipboard and
+  in History. **Idea** runs the same pipeline and marks the result `kept`, so
+  it reaches the Mac's Inbox and `tickets intake-pending`.
+- **Providers.** OpenRouter (the default, any model on its transcription
+  endpoint, sent in pieces cut at pauses) or OpenAI (the whole recording). Both
+  start when the recording stops. Soniox and the Mac's on-device models do not
+  exist here. When the Mac uses one of them, the phone keeps its own provider
+  and Settings says so in one line. No Soniox key is sent to the phone.
+- **Cleanup.** Filler words are dropped on the phone. The AI rewrite is off by
+  default and runs through OpenRouter.
+- **Stop.** While the words are on their way, a tap on the line under the
+  record button, on the chat bar, on the History card or on the bubble stops
+  the request at once (`Sending`). The recording stays with **Play**,
+  **Send again** and **Discard**.
+- **Queue.** A recording stays on disk until its words are delivered. Offline
+  recordings are sent when the network returns.
+- **Quick Settings tile** and **share target** (text or an image into the chat).
+
+### Floating bubble
+
+The Mac's pill over any app. A side-key long press goes through the `.Dictate`
+alias and `DictateTrampoline` (an activity with no UI) to `BubbleService`, a
+microphone foreground service that needs the "Display over other apps" grant.
+
+- It is on screen only while a recording or its transcription is in flight.
+- `PillView` draws it: see-through dark glass, no outline, three energy orbs and
+  two wave lines (`WaveDotsView`). The lines follow the voice while it records,
+  and move on their own while it transcribes. The active pill is 64x24 dp, in a
+  76x48 dp touch area.
+- A tap or the side key ends the recording. A long press on the pill cancels it.
+  A drag moves it, and it snaps to the nearer edge.
+- While it transcribes, a tap stops the request. The side key does nothing
+  then, because a second press is easy to make by accident.
+- `InsertionService` (an accessibility service) types the words into the field
+  with the cursor. With no such field, or one that refuses (a password), they go
+  to the clipboard.
+- The switch on the Record page walks through the grants. `BubbleBootReceiver`
+  brings the service back after a reboot.
+- Test seam: `am start-foreground-service` with `-e fresh_id <queue-item-id>`
+  treats that queued item as just recorded. The service is exported only in the
+  `syncQa` build. Run `appops write-settings` before `adb reboot`, or the
+  overlay grant is lost.
+
+### Read aloud
+
+The play button on a History row and **Listen** on a chat reply open the reader
+at the bottom of the screen (`ReadAloud`, `ReaderView`, `ReaderModel`).
+
+- It shows up to four lines with the spoken sentence bright, and follows the
+  voice. A scroll by hand stops that until **Current** is tapped. A tap on a
+  sentence skips to it. The strip has pause, `− 1.1x +` and close.
+- Speech is Gemini through OpenRouter's `/audio/speech`, raw 24 kHz PCM. Three
+  sentences are requested at once and play in order (`ReadAloudPlayer`). The
+  sentence rules and the Markdown cleanup are in `SpeechText`.
+- Speed is local playback speed. One reading at a time runs in the process, so
+  it survives a rotation. A recording stops it.
+
+### History
+
+Chips: **All**, **Kept** and **Failed** (recordings that were not sent, with a
+count). A tap on a row copies its text. A long press opens the other actions,
+such as **Continue dictation**.
+
+### Chat
+
+Plain OpenRouter chat with text, voice or a photo. There are no tools and no
+agents.
+
+### Settings
+
+Four tabs: **Voice**, **Chat**, **Sync** and **Keys**. Each change is saved at
+once. Long lists (dictation models, chat models, voices) open in a searchable
+list with the price per minute where there is one, and another model id can be
+pasted into its search field. **Preview** plays the chosen voice.
+
+Keys (OpenAI and OpenRouter) are encrypted with an Android Keystore AES key.
+On first launch the app finds the Mac (Bonjour `_voiceflow-sync._tcp` and
+candidate probing). Click **Pair Phone** in the Voice Flow menu bar, and the
+phone receives the sync token, host list, port, both API keys, vocabulary and
+model. An unreachable or unauthenticated address never acknowledges pending
+uploads and never clears the saved pairing.
+
+### What the Mac's settings change here
+
+`SyncSettingsApplicator` adopts a Mac setting only when its value differs from
+the last one the Mac sent (`mac_seen.<name>`). A choice made on the phone
+therefore stays until that setting changes on the Mac. This covers vocabulary,
+chat model, cleanup, filler words, dictation provider and model, and the
+read-aloud model, voice, speed (`tts_speed`) and style (`tts_instructions`).
+An older Mac that does not send a field changes nothing.
 
 ## Build
 
@@ -80,8 +131,6 @@ Dictate** (`.Dictate` activity-alias) starts quick capture as the phone's
 digital assistant: choose it under Settings → Apps → Choose default apps →
 Digital assistant app, then leave the Samsung side-key long press assigned to
 Digital assistant. It deliberately does not add a second app-drawer icon.
-While recording, a halo around the record button scales with live mic amplitude
-(`Recorder.level()`, polled every 50 ms) so you can see the phone hearing you.
 
 If Bonjour discovery can't find the Mac (some Wi-Fi networks filter mDNS
 multicast), pairing also probes previously saved hosts — over adb you can
@@ -95,7 +144,7 @@ started by `AppDelegate`). It binds all interfaces so the Tailscale address
 reaches it; every request needs `Authorization: Bearer <sync-token>`. It merges
 incoming phone dictations into the live history store, archives assistant chat
 to `mobile-chat.json`, and answers with recent dictations plus
-`custom_vocabulary` / `agent_model` for parity.
+the settings listed under "What the Mac's settings change here".
 
 ## Prereqs (Safet)
 

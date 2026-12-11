@@ -1,54 +1,93 @@
 package com.voiceflow.mobile
 
 import android.content.Context
+import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** The preferences that local sync may change. */
+interface SyncedSettings {
+    fun string(name: String): String?
+    fun put(name: String, value: String)
+    fun put(name: String, value: Boolean)
+    fun put(name: String, value: Float)
+}
+
+class PreferenceSettings(private val prefs: SharedPreferences, private val edit: SharedPreferences.Editor) : SyncedSettings {
+    override fun string(name: String): String? = prefs.getString(name, null)
+    override fun put(name: String, value: String) { edit.putString(name, value) }
+    override fun put(name: String, value: Boolean) { edit.putBoolean(name, value) }
+    override fun put(name: String, value: Float) { edit.putFloat(name, value) }
+}
+
+/**
+ * Takes over the Mac's settings. A setting is adopted when the Mac's value changed since the last sync, so a choice
+ * made on the phone stays until the Mac changes the same setting.
+ */
 object SyncSettingsApplicator {
+    const val MAC_DICTATION_PROVIDER = "mac_dictation_provider"
+    const val MAC_SPEECH_PROVIDER = "mac_speech_provider"
+    private const val SEEN = "mac_seen."
+
     fun apply(
         response: JSONObject,
         readKey: (String) -> String?,
         saveKey: (String, String) -> Unit,
-        putString: (String, String) -> Unit,
-        putBoolean: (String, Boolean) -> Unit,
+        settings: SyncedSettings,
     ) {
         response.optJSONObject("keys")?.let { served ->
-            val servedOpenAi = served.optString("openai").trim()
-            if (servedOpenAi.isNotBlank() && readKey(Keys.OPENAI) != servedOpenAi) {
-                saveKey(Keys.OPENAI, servedOpenAi)
-            }
-            val servedAgent = served.optString("agent").trim()
-            if (servedAgent.isNotBlank() && readKey(Keys.AGENT) != servedAgent) {
-                saveKey(Keys.AGENT, servedAgent)
+            for ((field, name) in listOf("openai" to Keys.OPENAI, "agent" to Keys.AGENT)) {
+                val key = served.optString(field).trim()
+                if (key.isNotBlank() && readKey(name) != key) saveKey(name, key)
             }
         }
 
-        response.optJSONArray("vocabulary")?.let {
-            putString("vocabulary", it.toString())
+        fun adopt(name: String, served: String, change: () -> Unit) {
+            if (settings.string(SEEN + name) == served) return
+            settings.put(SEEN + name, served)
+            change()
         }
-        response.optString("agent_model").trim().takeIf { it.isNotBlank() }?.let {
-            putString("agent_model", it)
+        fun adoptText(name: String) {
+            val served = response.optString(name).trim()
+            if (served.isNotBlank()) adopt(name, served) { settings.put(name, served) }
         }
-        if (response.has("cleanup_enabled")) {
-            putBoolean("cleanup_enabled", response.optBoolean("cleanup_enabled", true))
+        fun adoptSwitch(name: String) {
+            if (!response.has(name)) return
+            val served = response.optBoolean(name, true)
+            adopt(name, served.toString()) { settings.put(name, served) }
         }
-        val rawProvider = response.optString("dictation_provider").trim()
-        if (rawProvider.isNotBlank()) {
-            val resolved = DictationProvider.parse(rawProvider)
-            putString("dictation_provider", resolved.wire)
-            val rawModel = response.optString("dictation_model").trim()
-            if (rawModel.isNotBlank()) {
-                putString("dictation_model", Transcriber.sanitizeModel(resolved, rawModel))
+
+        response.optJSONArray("vocabulary")?.toString()?.let { served ->
+            adopt("vocabulary", served) { settings.put("vocabulary", served) }
+        }
+        adoptText("agent_model")
+        adoptSwitch("cleanup_enabled")
+        adoptSwitch("dictation_drop_fillers")
+        adoptText(SpeechSettings.MODEL)
+        adoptText(SpeechSettings.VOICE)
+        adoptText(SpeechSettings.INSTRUCTIONS)
+        val speed = response.optDouble(SpeechSettings.SPEED)
+        if (!speed.isNaN()) {
+            adopt(SpeechSettings.SPEED, speed.toString()) {
+                settings.put(SpeechSettings.SPEED, SpeechSettings.clampSpeed(speed.toFloat()))
             }
         }
-        if (response.has("dictation_drop_fillers")) {
-            putBoolean("dictation_drop_fillers", response.optBoolean("dictation_drop_fillers", true))
-        }
-        response.optString("gemini_speech_model").trim().takeIf { it.isNotBlank() }?.let {
-            putString("gemini_speech_model", it)
-        }
-        response.optString("gemini_speech_voice").trim().takeIf { it.isNotBlank() }?.let {
-            putString("gemini_speech_voice", it)
+        response.optString("speech_provider").trim().takeIf { it.isNotBlank() }
+            ?.let { settings.put(MAC_SPEECH_PROVIDER, it) }
+
+        val provider = response.optString("dictation_provider").trim()
+        if (provider.isBlank()) return
+        settings.put(MAC_DICTATION_PROVIDER, provider)
+        val model = response.optString("dictation_model").trim()
+        adopt("dictation", "$provider|$model") {
+            // The phone has no Soniox and no on-device model, so it keeps its own provider, or takes the default one.
+            val onPhone = DictationProvider.onPhone(provider)
+            val chosen = onPhone ?: DictationProvider.parse(settings.string("dictation_provider"))
+            settings.put("dictation_provider", chosen.wire)
+            val chosenModel = if (onPhone == null) settings.string("dictation_model") else model
+            if (onPhone == null || model.isNotBlank()) {
+                settings.put("dictation_model", Transcriber.sanitizeModel(chosen, chosenModel))
+            }
         }
     }
 }
@@ -196,8 +235,7 @@ class SyncClient(private val context: Context, private val store: Store, private
                 response = response,
                 readKey = keys::load,
                 saveKey = keys::save,
-                putString = { k, v -> edit.putString(k, v) },
-                putBoolean = { k, v -> edit.putBoolean(k, v) },
+                settings = PreferenceSettings(prefs, edit),
             )
             edit.putLong("sync_last_success", System.currentTimeMillis()).apply()
             "synced ↑${outDictations.size + outChat.size} ↓$pulled"

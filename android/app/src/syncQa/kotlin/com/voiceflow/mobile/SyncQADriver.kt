@@ -37,6 +37,14 @@ class SyncQADriver : Instrumentation() {
                         .putString("mac_name", "Isolated sync QA server")
                         .commit()
                 }
+                // Points OpenRouter at a fixture on this machine, with a made-up key.
+                "openrouter" -> {
+                    Keys(context).saveDurable(Keys.AGENT, "sk-or-fixture")
+                    val url = args.getString("url")!!
+                    check(url.startsWith("http://10.0.2.2:") || url.startsWith("http://127.0.0.1:"))
+                    context.getSharedPreferences("app", Context.MODE_PRIVATE).edit()
+                        .putString(OpenRouterEndpoint.QA_PREF, url).commit()
+                }
                 "capture" -> store.addDictation(entry())
                 "continue" -> check(store.appendToDictation(args.getString("id")!!, "continued"))
                 // Seed finished/offline work without scheduling it, then let

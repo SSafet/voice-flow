@@ -114,15 +114,27 @@ data class QueueItem(
 }
 
 class QueueClaimer {
-    private val claimed = HashSet<String>()
+    private val claimed = HashMap<String, Sending>()
 
-    fun tryClaim(id: String): Boolean = synchronized(claimed) { claimed.add(id) }
+    /** Null when another drain already sends this recording. */
+    fun tryClaim(id: String): Sending? = synchronized(claimed) {
+        if (id in claimed) null else Sending().also { claimed[id] = it }
+    }
 
     fun release(id: String) {
         synchronized(claimed) { claimed.remove(id) }
     }
 
     fun isClaimed(id: String): Boolean = synchronized(claimed) { id in claimed }
+
+    fun anyClaimed(): Boolean = synchronized(claimed) { claimed.isNotEmpty() }
+
+    /** True when the recording was being sent. The drain that sends it then keeps it as not sent. */
+    fun stop(id: String): Boolean {
+        val sending = synchronized(claimed) { claimed[id] } ?: return false
+        sending.stop()
+        return true
+    }
 }
 
 interface QueueRepository {
@@ -131,6 +143,13 @@ interface QueueRepository {
     fun markFailed(id: String, reason: String)
     fun markPending(id: String, note: String?)
     fun resetForRetry(id: String): Boolean
+}
+
+/** Ends every send of the chosen recordings. Each stays in the queue as not sent, with its file. */
+fun QueueRepository.stopSending(claimer: QueueClaimer, chosen: (QueueItem) -> Boolean): Int {
+    val waiting = queue().filter { it.status == QueueStatus.PENDING && chosen(it) }
+    for (item in waiting) if (!claimer.stop(item.id)) markFailed(item.id, SendingStopped.MESSAGE)
+    return waiting.size
 }
 
 class Store(private val context: Context) : QueueRepository {

@@ -1,6 +1,5 @@
 package com.voiceflow.mobile
 
-import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -14,10 +13,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -32,13 +29,9 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.Toast
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.ln
-import kotlin.math.sin
 
 class BubbleService : Service() {
     private enum class State { IDLE, RECORDING, TRANSCRIBING }
@@ -53,46 +46,13 @@ class BubbleService : Service() {
     private val prefs by lazy { getSharedPreferences("app", Context.MODE_PRIVATE) }
 
     private var wm: WindowManager? = null
-    private var bubble: FrameLayout? = null
-    private var dots: List<View> = emptyList()
+    private var bubble: PillView? = null
     private lateinit var lp: WindowManager.LayoutParams
     private var state = State.IDLE
-    private var pulse: ValueAnimator? = null
+    private var lastRecording: String? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    private var levelEnv = 0f
-    private val levelHist = FloatArray(6)
-    private var dotPhase = 0.0
-
-    private val bgPill = Color.parseColor("#F20D0E11")
-    private val accent = Color.parseColor("#F0A83C")
-    private val dotLight = Color.parseColor("#FFF2DD")
-    private val borderIdle = Color.parseColor("#33FFFFFF")
-    private val borderRecording = Color.parseColor("#66F0A83C")
-
-    private val levelTicker = object : Runnable {
-        override fun run() {
-            if (state != State.RECORDING || !recorder.isRecording) return
-            val raw = recorder.level()
-            val shaped = if (raw < 0.008f) 0f
-            else minOf(1f, (ln(raw / 0.008f) / ln(31f)).toFloat())
-            levelEnv = if (shaped > levelEnv) {
-                levelEnv + (shaped - levelEnv) * 0.45f
-            } else {
-                levelEnv * 0.86f
-            }
-            for (i in levelHist.size - 1 downTo 1) levelHist[i] = levelHist[i - 1]
-            levelHist[0] = levelEnv
-            dotPhase += 0.05 / 2.4
-            dots.forEachIndexed { i, d ->
-                val base = 0.92f + 0.14f * sin(2.0 * Math.PI * (dotPhase - i / 3.0)).toFloat()
-                val voice = levelHist[if (i == 1) 0 else 3]
-                val s = base + 0.48f * voice
-                d.scaleX = s
-                d.scaleY = s
-                d.alpha = 0.68f + 0.32f * voice
-            }
-            main.postDelayed(this, 50)
-        }
+    private val foldAway = Runnable {
+        bubble?.animate()?.alpha(0f)?.setDuration(160)?.withEndAction { if (state == State.IDLE) removeBubble() }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -141,7 +101,8 @@ class BubbleService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_TOGGLE) {
-            onBubbleTap()
+            // A second press of the side key is easy to make by accident, so only a tap on the pill stops sending.
+            if (state != State.TRANSCRIBING) onBubbleTap()
             return START_STICKY
         }
         val freshId = intent?.getStringExtra("fresh_id")
@@ -151,7 +112,6 @@ class BubbleService : Service() {
 
     override fun onDestroy() {
         running = false
-        main.removeCallbacks(levelTicker)
         recorder.stopQuietly()
         netCallback?.let { cb ->
             runCatching {
@@ -167,12 +127,12 @@ class BubbleService : Service() {
     }
 
     private fun removeBubble() {
-        main.removeCallbacks(levelTicker)
-        pulse?.cancel()
-        pulse = null
-        bubble?.let { runCatching { wm?.removeView(it) } }
+        main.removeCallbacks(foldAway)
+        bubble?.let {
+            it.animate().cancel()
+            runCatching { wm?.removeView(it) }
+        }
         bubble = null
-        dots = emptyList()
     }
 
     private fun startInForeground(recording: Boolean): Boolean {
@@ -259,6 +219,7 @@ class BubbleService : Service() {
         runCatching { nm.notify(notifId, notification) }
     }
 
+    /** Where the touch area may be. Its empty sides reach the screen edge, so the drawn pill sits just off it. */
     private fun safeScreenBounds(): Rect {
         val windowManager = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager)
         val margin = dp(6)
@@ -269,54 +230,24 @@ class BubbleService : Service() {
             )
             val b = metrics.bounds
             return Rect(
-                b.left + insets.left + margin,
+                b.left + insets.left,
                 b.top + insets.top + margin,
-                b.right - insets.right - margin,
+                b.right - insets.right,
                 b.bottom - insets.bottom - margin,
             )
         }
         val dm = resources.displayMetrics
-        return Rect(margin, dp(36), dm.widthPixels - margin, dm.heightPixels - dp(48))
-    }
-
-    private fun pillBackground(recording: Boolean): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(21).toFloat()
-        setColor(bgPill)
-        setStroke(dp(1), if (recording) borderRecording else borderIdle)
+        return Rect(0, dp(36), dm.widthPixels, dm.heightPixels - dp(48))
     }
 
     private fun addBubble() {
         val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         wm = windowManager
-        val width = dp(76)
-        val height = dp(42)
-        val view = FrameLayout(this)
-        view.background = pillBackground(state == State.RECORDING)
-
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        val width = dp(PillView.TOUCH_WIDTH)
+        val height = dp(PillView.TOUCH_HEIGHT)
+        val view = PillView(this).apply {
+            level = { VoiceLevel.fromMicrophone(recorder.level()) }
         }
-        val dotViews = (0..2).map { idx ->
-            View(this).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(if (this@BubbleService.state == State.RECORDING) dotLight else accent)
-                }
-            }.also { d ->
-                row.addView(d, LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                    if (idx > 0) leftMargin = dp(8)
-                })
-            }
-        }
-        view.addView(row, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            Gravity.CENTER,
-        ))
-        dots = dotViews
-
         val bounds = safeScreenBounds()
         lp = WindowManager.LayoutParams(
             width,
@@ -326,9 +257,9 @@ class BubbleService : Service() {
             PixelFormat.TRANSLUCENT,
         )
         lp.gravity = Gravity.TOP or Gravity.START
-        val defaultX = bounds.right - width
+        val onLeft = prefs.getInt("bubble_x", bounds.right) + width / 2 < bounds.centerX()
         val defaultY = bounds.top + ((bounds.height() - height) * 0.38f).toInt()
-        lp.x = prefs.getInt("bubble_x", defaultX).coerceIn(bounds.left, maxOf(bounds.left, bounds.right - width))
+        lp.x = if (onLeft) bounds.left else maxOf(bounds.left, bounds.right - width)
         lp.y = prefs.getInt("bubble_y", defaultY).coerceIn(bounds.top, maxOf(bounds.top, bounds.bottom - height))
         view.setOnTouchListener(DragTapListener(width, height))
         windowManager.addView(view, lp)
@@ -398,9 +329,16 @@ class BubbleService : Service() {
     private fun onBubbleTap() {
         when (state) {
             State.RECORDING -> stopRecording()
-            State.TRANSCRIBING -> {}
+            State.TRANSCRIBING -> stopSending()
             State.IDLE -> startRecording()
         }
+    }
+
+    private fun stopSending() {
+        val stopped = lastRecording
+        setState(State.IDLE, immediateDetach = true)
+        toast("Stopped; the recording stays in History")
+        runBg(syncExecutor) { store.stopSending(Store.claims) { it.id == stopped } }
     }
 
     private fun cancelActiveTake() {
@@ -421,70 +359,17 @@ class BubbleService : Service() {
 
     private fun setState(s: State, immediateDetach: Boolean = false) {
         state = s
-        main.removeCallbacks(levelTicker)
-        pulse?.cancel()
-        pulse = null
+        main.removeCallbacks(foldAway)
         if (s == State.IDLE) {
-            if (immediateDetach) removeBubble()
-            else main.postDelayed({ if (state == State.IDLE) removeBubble() }, 650)
+            bubble?.mode = WaveDotsMode.REST
+            if (immediateDetach) removeBubble() else main.postDelayed(foldAway, 650)
             return
         }
-        if (bubble == null && Settings.canDrawOverlays(this)) {
-            addBubble()
-        }
-        bubble?.background = pillBackground(s == State.RECORDING)
-        if (dots.isEmpty()) return
-        dots.forEach { d ->
-            d.scaleX = 1f
-            d.scaleY = 1f
-            d.alpha = 1f
-            (d.background as GradientDrawable).setColor(if (s == State.RECORDING) dotLight else accent)
-        }
-        when (s) {
-            State.RECORDING -> {
-                levelEnv = 0f
-                levelHist.fill(0f)
-                dotPhase = 0.0
-                main.post(levelTicker)
-            }
-            State.TRANSCRIBING -> {
-                pulse = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 900
-                    repeatCount = ValueAnimator.INFINITE
-                    addUpdateListener { a ->
-                        val t = a.animatedValue as Float
-                        dots.forEachIndexed { idx, d ->
-                            val phase = sin(2.0 * Math.PI * (t - idx * 0.22)).toFloat()
-                            val norm = (phase + 1f) * 0.5f
-                            d.alpha = 0.35f + 0.65f * norm
-                            val sc = 0.85f + 0.30f * norm
-                            d.scaleX = sc
-                            d.scaleY = sc
-                        }
-                    }
-                    start()
-                }
-            }
-            State.IDLE -> {}
-        }
-    }
-
-    private fun flashInserted() {
-        if (dots.isEmpty()) return
-        dots.forEach { d ->
-            (d.background as GradientDrawable).setColor(accent)
-        }
-        ValueAnimator.ofFloat(1.45f, 1f).apply {
-            duration = 360
-            addUpdateListener { a ->
-                val v = a.animatedValue as Float
-                dots.forEach { d ->
-                    d.scaleX = v
-                    d.scaleY = v
-                    d.alpha = 1f
-                }
-            }
-            start()
+        if (bubble == null && Settings.canDrawOverlays(this)) addBubble()
+        bubble?.apply {
+            animate().cancel()
+            alpha = 1f
+            mode = if (s == State.RECORDING) WaveDotsMode.LISTENING else WaveDotsMode.THINKING
         }
     }
 
@@ -500,6 +385,7 @@ class BubbleService : Service() {
             startInForeground(recording = false)
             return
         }
+        ReadAloud.stop()
         try {
             recorder.start(store.audioDir)
             setState(State.RECORDING)
@@ -546,6 +432,7 @@ class BubbleService : Service() {
                 )
                 setState(State.TRANSCRIBING)
                 val freshId = result.file.name
+                lastRecording = freshId
                 runBg(dictationExecutor) { drainAndSync(freshId) }
             }
         }
@@ -577,7 +464,9 @@ class BubbleService : Service() {
             claimer = Store.claims,
             config = config,
             predicate = { it.mode == "bubble" },
-            transcribe = { file, _, cfg -> Transcriber.transcribe(file, cfg) },
+            transcribe = { file, _, cfg, sending ->
+                Transcriber.transcribe(file, cfg, openRouterBaseUrl = OpenRouterEndpoint.base(this), sending = sending)
+            },
             onEvent = { event ->
                 when (event) {
                     is QueueEvent.MissingKey -> main.post {
@@ -588,6 +477,7 @@ class BubbleService : Service() {
                         if (state == State.TRANSCRIBING) setState(State.IDLE, immediateDetach = true)
                         if (event.item.id == freshId) toast("${event.reason}; kept for retry")
                     }
+                    is QueueEvent.Stopped -> {}
                     is QueueEvent.Offline -> main.post {
                         if (state == State.TRANSCRIBING) setState(State.IDLE, immediateDetach = true)
                         if (freshId != null) toast("Offline; recording saved and will transcribe when back")
@@ -607,7 +497,7 @@ class BubbleService : Service() {
         val wasTranscribing = state == State.TRANSCRIBING
         if (wasTranscribing) setState(State.IDLE)
         if (insert && InsertionService.instance?.insert(text) == true) {
-            if (wasTranscribing) flashInserted()
+            if (wasTranscribing) bubble?.flash()
             return
         }
         if (insert) {

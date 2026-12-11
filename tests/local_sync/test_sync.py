@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory(prefix="vf-sync-test-") as tmp:
         assert value["speech_provider"] == "gemini"
         assert value["gemini_speech_model"] == "google/gemini-3.8-flash-tts"
         assert value["gemini_speech_voice"] == "Kore"
+        assert value["tts_speed"] == 1.2
+        assert value["tts_instructions"] == "Bright and clear."
         payload["dictations"][0]["text"] = "continued"
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda _: post("/sync", payload, token), range(4)))

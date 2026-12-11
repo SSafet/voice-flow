@@ -13,13 +13,14 @@ data class TranscriptionModel(
     val dollarsPerMinute: Double?,
     val keyterms: Boolean,
 ) {
-    val priceLabel: String
-        get() {
-            val dollars = dollarsPerMinute ?: return "price not published"
-            if (dollars == 0.0) return "free"
-            val cents = dollars * 100
-            return String.format(Locale.US, if (cents < 0.1) "%.2f¢ a minute" else "%.1f¢ a minute", cents)
-        }
+    val priceLabel: String get() = priceLabel(dollarsPerMinute)
+}
+
+fun priceLabel(dollarsPerMinute: Double?): String {
+    val dollars = dollarsPerMinute ?: return "price not published"
+    if (dollars == 0.0) return "free"
+    val cents = dollars * 100
+    return String.format(Locale.US, if (cents < 0.1) "%.2f¢ a minute" else "%.1f¢ a minute", cents)
 }
 
 class OpenRouterTranscriptionCatalog(
