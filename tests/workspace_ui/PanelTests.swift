@@ -201,6 +201,7 @@ private func runKeptAudioTests(_ panel: ChatPanel) {
     panel.addDictation(text: "First try at the words", time: "11:00", destination: .pasted, audio: [heard])
     panel.addDictation(text: "Words from the phone", time: "11:01", destination: .kept, seen: true)
     panel.addDictation(text: "Words whose audio is gone", time: "11:02", destination: .pasted, audio: [spoken])
+    panel.reloadKeptRecordings()
     expect(card("Words from the phone")?.playButton == nil && card("Words whose audio is gone")?.playButton == nil,
            "a row without its audio on this Mac offers no Play or Send again")
     var played: [UUID] = [], sent: ([UUID], String?)?
@@ -233,6 +234,18 @@ private func runKeptAudioTests(_ panel: ChatPanel) {
     expect(card("Second try at the words")?.sentAgainLabel?.stringValue == "Sent again"
            && card("First try at the words")?.sentAgainLabel == nil, "only the new row is marked as sent again")
 
+    let fresh = UUID()
+    PendingAudioStore.save(pcm: Data(count: 32_000), runId: fresh)
+    panel.addDictation(text: "Words just delivered", time: "11:03", destination: .pasted, audio: [fresh])
+    let built = card("Words just delivered")
+    KeptAudioStore.keep(runId: fresh, days: 30)
+    panel.reloadKeptRecordings()
+    expect(built?.playButton != nil && card("Words just delivered") === built, "a dictation builds the list once, with its actions")
+    KeptAudioStore.remove([fresh])
+    panel.reloadKeptRecordings()
+    expect(card("Words just delivered")?.playButton == nil, "the actions go with the audio")
+    inbox.deleteEntry(id: DictationsView.recentEntries(limit: 1)[0].id!)
+
     let second = DictationsView.recentEntries(limit: 1)[0]
     inbox.deleteEntry(id: second.id!)
     expect(!texts().contains("Second try at the words") && KeptAudioStore.pcm(runId: heard) != nil,
@@ -255,6 +268,9 @@ private func runKeptAudioTests(_ panel: ChatPanel) {
     buttons.forEach { $0.performClick(nil) }
     expect(played == [silent] && sent?.0 == [silent] && sent?.1 == nil && deleted == [silent],
            "a recording without words can be heard, sent again and deleted")
+    panel.reloadKeptRecordings()
+    let retry = descendants(of: inbox).compactMap { $0 as? PanelButton }.first { $0.label == "Send again" }
+    expect(retry?.isEnabled == true, "a recording without words can be sent again after a try that failed")
     KeptAudioStore.remove([silent])
     inbox.select(.all)
 

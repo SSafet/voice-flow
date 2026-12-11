@@ -1450,6 +1450,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
                                     audio: audio.isEmpty ? nil : audio,
                                     sentAgain: sentAgain ? true : nil), at: 0)
         loadKept()
+        keptIDs.formUnion(audio)
         entries = Self.retained(entries, audio: keptIDs)
         if window?.isVisible != true { pages = 1 }
         DictationsView.saveEntries(entries)
@@ -1471,6 +1472,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         var entry = entries[idx]
         entry.text += "\n\n" + text
         if !audio.isEmpty { entry.audio = (entry.audio ?? []) + audio }
+        keptIDs.formUnion(audio)
         entry.time = Self.clockTime()
         entry.timestamp = Self.fullTimestamp()
         entry.seen = false
@@ -1515,8 +1517,17 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         KeptAudioStore.remove(removed.flatMap { $0.audio ?? [] }.filter { !used.contains($0) })
     }
 
-    func reloadKept() {
+    private func reloadKept() {
         loadKept()
+        styleChips()
+        rebuildContent()
+    }
+
+    /// Called after audio was kept or deleted. A new row already counts its own audio, so a dictation builds the list once.
+    func refreshKept() {
+        let before = keptIDs
+        loadKept()
+        guard keptIDs != before || filter == .wordless else { return }
         styleChips()
         rebuildContent()
     }

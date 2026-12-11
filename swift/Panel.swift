@@ -387,7 +387,7 @@ final class ChatPanel {
         dictationsView.sending = sending
     }
 
-    func reloadKeptRecordings() { dictationsView.reloadKept() }
+    func reloadKeptRecordings() { dictationsView.refreshKept() }
 
     func addSentAgain(text: String, audio: [UUID], from entryId: String?) {
         dictationsView.addSentAgain(text: text, audio: audio, from: entryId)
