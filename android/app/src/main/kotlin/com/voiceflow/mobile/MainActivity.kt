@@ -2,6 +2,7 @@ package com.voiceflow.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -40,6 +41,7 @@ import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private val bg = Palette.bg
@@ -350,6 +352,7 @@ class MainActivity : Activity() {
             onPlay = ::playRecording,
             onSendAgain = ::sendAgain,
             onDiscard = ::discardRecording,
+            keptActions = keptActions,
         )
         recordPage = buildRecordPage()
         historyPage = HistoryPage(
@@ -358,6 +361,7 @@ class MainActivity : Activity() {
             onCopy = ::copyToClipboard,
             onSpeak = { speakText(HistoryPage.speechId(it), "Dictation", it.text) },
             onContinue = { startContinue(it.id) },
+            keptActions = keptActions,
         )
         chatPage = buildChatPage()
         pairPage = buildPairPage()
@@ -792,7 +796,7 @@ class MainActivity : Activity() {
         audioPlayer.stop()
         ReadAloud.stop()
         try {
-            recorder.start(store.audioDir, SpokenPieces(OpenRouterEndpoint.base(this)) { currentDictationConfig() })
+            recorder.start(store.recordings.audioDir, SpokenPieces(OpenRouterEndpoint.base(this)) { currentDictationConfig() })
             showRecording()
         } catch (e: Exception) {
             resetRecordingUi()
@@ -902,7 +906,7 @@ class MainActivity : Activity() {
             else -> "pasted"
         }
 
-        val item = store.keep(result, mode)
+        val item = store.recordings.keep(result, mode)
         when (result) {
             RecordingResult.TooShort -> {
                 recordStatus.text = broken ?: "too short, nothing captured"
@@ -950,12 +954,13 @@ class MainActivity : Activity() {
 
     /** The running bubble sends its own recordings, except one that was asked for here. */
     private fun processQueue(askedFor: String? = null) {
-        store.recoverRecordings()
+        store.recordings.recover()
+        store.tidyAudio()
         val config = currentDictationConfig()
         val recorded = freshRecording
         var syncedAnything = false
         DictationProcessor.drain(
-            repository = store,
+            repository = store.recordings,
             claimer = Store.claims,
             config = config,
             predicate = { it.id == askedFor || it.mode != "bubble" || !BubbleService.running },
@@ -973,6 +978,12 @@ class MainActivity : Activity() {
                     is QueueEvent.Failed -> main.post {
                         recordStatus.text = "${event.reason}; recording saved"
                         refreshRecoveryQueues()
+                    }
+                    is QueueEvent.NothingHeard -> main.post {
+                        recordStatus.text = "no words heard"
+                        if (event.item.mode == "assistant") Toast.makeText(this, "No words heard", Toast.LENGTH_SHORT).show()
+                        refreshRecoveryQueues()
+                        refreshHistory()
                     }
                     is QueueEvent.Stopped -> main.post {
                         recordStatus.text = "stopped; recording saved"
@@ -1000,9 +1011,10 @@ class MainActivity : Activity() {
     }
 
     private fun handleTranscribedItem(item: QueueItem, text: String) {
+        val audio = listOf(File(item.file).name)
         when {
             item.mode == "assistant" -> {
-                store.addDictation(DictationEntry.now(text, "pasted"))
+                store.addDictation(DictationEntry.now(text, "pasted"), audio)
                 main.post {
                     val existing = chatInput.text.toString()
                     val joined = if (existing.isBlank()) text else "$existing $text"
@@ -1014,8 +1026,8 @@ class MainActivity : Activity() {
             }
             item.mode.startsWith("continue:") -> {
                 val target = item.mode.removePrefix("continue:")
-                val appended = store.appendToDictation(target, text)
-                if (!appended) store.addDictation(DictationEntry.now(text, "kept"))
+                val appended = store.appendToDictation(target, text, audio)
+                if (!appended) store.addDictation(DictationEntry.now(text, "kept"), audio)
                 main.post {
                     recordStatus.text = if (appended) "continuation added" else "original entry gone; captured as a new idea"
                     lastLabel.text = if (appended) "CONTINUED" else "IDEA"
@@ -1031,7 +1043,7 @@ class MainActivity : Activity() {
                     else -> item.mode
                 }
                 val toClipboard = kind != "kept" || item.mode == "quick"
-                store.addDictation(DictationEntry.now(text, kind))
+                store.addDictation(DictationEntry.now(text, kind), audio)
                 main.post {
                     if (toClipboard) copyToClipboard(text)
                     recordStatus.text = when (item.mode) {
@@ -1055,7 +1067,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshRecoveryQueues() {
-        val all = store.queue().sortedByDescending { it.updatedAt }
+        val all = store.recordings.queue().sortedByDescending { it.updatedAt }
         historyPage.show(all)
         showSending(all.firstOrNull {
             it.status == QueueStatus.PENDING && it.error == null && Store.claims.isClaimed(it.id)
@@ -1111,20 +1123,88 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun stopSending(id: String) = runBg(syncExecutor) { store.stopSending(Store.claims) { it.id == id } }
+    private fun stopSending(id: String) = runBg(syncExecutor) { store.recordings.stopSending(Store.claims) { it.id == id } }
 
-    private fun playRecording(item: QueueItem) {
+    private fun playRecording(item: QueueItem) = play(listOf(File(item.file)))
+
+    private fun play(files: List<File>) {
         ReadAloud.stop()
         audioPlayer.toggle(
-            id = item.id,
-            file = File(item.file),
-            onStateChanged = { main.post { refreshRecoveryQueues() } },
+            id = files.first().name,
+            files = files,
+            onStateChanged = {
+                main.post {
+                    refreshRecoveryQueues()
+                    refreshHistory()
+                }
+            },
             onError = { msg -> main.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() } },
         )
     }
 
+    private val keptActions = object : KeptActions {
+        override fun play(files: List<File>) = this@MainActivity.play(files)
+        override fun sendAgain(files: List<File>, from: DictationEntry?) = sendKeptAgain(files, from)
+        override fun stopSending(files: List<File>) {
+            runBg(syncExecutor) { files.forEach { Store.claims.stop(it.name) } }
+        }
+
+        override fun delete(recording: KeptRecording) {
+            if (audioPlayer.activeId == recording.file.name) audioPlayer.stop()
+            store.recordings.delete(listOf(recording.file.name))
+            refreshHistory()
+        }
+
+        override fun delete(entry: DictationEntry) {
+            val elsewhere = when (CloudPreferences(this@MainActivity).transport) {
+                SyncTransport.CLOUD -> "It is deleted on your other devices too."
+                SyncTransport.LOCAL -> "A copy on your Mac stays there."
+                SyncTransport.OFF -> null
+            }
+            AlertDialog.Builder(this@MainActivity).setTitle("Delete this dictation and its recording?").setMessage(elsewhere)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete") { _, _ ->
+                    audioPlayer.stop()
+                    if (runCatching { store.deleteDictation(entry.id) }.isFailure) {
+                        Toast.makeText(this@MainActivity, "Could not delete it", Toast.LENGTH_SHORT).show()
+                    }
+                    refreshHistory()
+                }.show()
+        }
+    }
+
+    /** Runs apart from the queue and from this screen: the new words land in History, also after the screen closes. */
+    private fun sendKeptAgain(files: List<File>, from: DictationEntry?) {
+        val config = currentDictationConfig() ?: run {
+            Toast.makeText(this, "Add your OpenRouter key in Settings or sync with Mac", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val sending = Store.claims.tryClaim(files.first().name) ?: return
+        val app = applicationContext
+        val baseUrl = OpenRouterEndpoint.base(app)
+        refreshHistory()
+        thread(name = "send-again") {
+            val problem = try {
+                val result = DictationProcessor.sendAgain(files, config, sending) {
+                    Transcriber.transcribe(it, config, openRouterBaseUrl = baseUrl, sending = sending)
+                }
+                when (result) {
+                    is SentAgain.Failed -> result.reason
+                    is SentAgain.Words -> {
+                        val entry = DictationEntry.now(result.text, from?.kind ?: "kept")
+                        if (runCatching { Store(app).addDictation(entry, files.map { it.name }, sentAgain = true) }.isSuccess) null
+                        else "The words could not be saved"
+                    }
+                }
+            } finally {
+                Store.claims.release(files.first().name)
+            }
+            problem?.let { main.post { Toast.makeText(app, it, Toast.LENGTH_LONG).show() } }
+        }
+    }
+
     private fun sendAgain(item: QueueItem) {
-        if (!store.resetForRetry(item.id)) return
+        if (!store.recordings.resetForRetry(item.id)) return
         recordStatus.text = "transcribing…"
         refreshRecoveryQueues()
         runBg(dictationExecutor) { processQueue(askedFor = item.id) }
@@ -1133,7 +1213,7 @@ class MainActivity : Activity() {
     private fun discardRecording(item: QueueItem) {
         if (Store.claims.isClaimed(item.id)) return
         if (audioPlayer.activeId == item.id) audioPlayer.stop()
-        store.dequeue(item.id)
+        store.recordings.dequeue(item.id)
         refreshRecoveryQueues()
     }
 
@@ -1260,7 +1340,15 @@ class MainActivity : Activity() {
     }
 
     private fun refreshHistory() {
-        historyPage.show(store.dictations().take(500), ReadAloud.reading?.id)
+        val entries = store.dictations()
+        historyPage.show(
+            entries, ReadAloud.reading?.id,
+            KeptAudio.of(entries, store.recordings, audioPlayer.activeId, Store.claims.claimed()),
+        )
+        if (Store.claims.anyClaimed()) {
+            main.removeCallbacks(sendingWatch)
+            main.postDelayed(sendingWatch, 500)
+        }
     }
 
     private fun startContinue(entryId: String) {
@@ -1422,7 +1510,7 @@ class MainActivity : Activity() {
             }
             if (result.getOrNull() != null) {
                 refreshHistory()
-                if (store.queue().any { it.status == QueueStatus.PENDING }) {
+                if (store.recordings.queue().any { it.status == QueueStatus.PENDING }) {
                     runBg(dictationExecutor) { processQueue() }
                 }
             }

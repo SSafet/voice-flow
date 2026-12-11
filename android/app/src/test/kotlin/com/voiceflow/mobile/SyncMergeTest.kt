@@ -57,4 +57,12 @@ class SyncMergeTest {
         SyncMerge.apply(local, mutableListOf(), emptyList(), emptyList(), response(entry("new", "new")))
         assertEquals("new", local.take(500).first().id)
     }
+
+    @Test
+    fun aRowDeletedHereDoesNotComeBackFromTheMac() {
+        val local = mutableListOf(entry("here", "stays", true))
+        SyncMerge.apply(local, mutableListOf(), emptyList(), emptyList(),
+            response(entry("gone", "deleted words"), entry("new", "new words")), deleted = setOf("gone"))
+        assertEquals(setOf("stays", "new words"), local.map { it.text }.toSet())
+    }
 }

@@ -4,12 +4,15 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -17,13 +20,42 @@ import java.util.Locale
 enum class HistoryFilter(val label: String, val emptyTitle: String, val emptyHint: String) {
     ALL("All", "No dictations yet", "Your dictations will appear here"),
     KEPT("Kept", "Nothing kept yet", "Ideas and quick captures stay here"),
-    FAILED("Failed", "No failed recordings", "A recording that was not sent waits here");
+    FAILED("Failed", "No failed recordings", "A recording that was not sent waits here"),
+    WORDLESS("No words", "No recordings without words", "A recording in which nothing was heard waits here for a while");
 
     fun pick(all: List<DictationEntry>): List<DictationEntry> = when (this) {
         ALL -> all
         KEPT -> all.filter { it.kind == "kept" }
-        FAILED -> emptyList()
+        FAILED, WORDLESS -> emptyList()
     }
+}
+
+/** What History can do with the audio that is still on this phone. `busy` files are playing or being sent. */
+data class KeptAudio(
+    val rows: Map<String, RowAudio> = emptyMap(),
+    val wordless: List<KeptRecording> = emptyList(),
+    val playing: String? = null,
+    val sending: Set<String> = emptySet(),
+) {
+    fun isPlaying(files: List<File>) = files.any { it.name == playing }
+    fun isSending(files: List<File>) = files.any { it.name in sending }
+
+    companion object {
+        /** A recording that no shown row uses has no words, or its row was lost. Either way it can be found here. */
+        fun of(shown: List<DictationEntry>, recordings: Recordings, playing: String?, sending: Set<String>): KeptAudio {
+            val rows = recordings.rows()
+            val used = shown.flatMapTo(HashSet()) { rows[it.id]?.files.orEmpty() }
+            return KeptAudio(rows, recordings.kept().filterNot { it.file in used }, playing, sending)
+        }
+    }
+}
+
+interface KeptActions {
+    fun play(files: List<File>)
+    fun sendAgain(files: List<File>, from: DictationEntry?)
+    fun stopSending(files: List<File>)
+    fun delete(recording: KeptRecording)
+    fun delete(entry: DictationEntry)
 }
 
 /** A recording whose words have not arrived: Play, Send again and Discard, or Stop while it is being sent. */
@@ -34,8 +66,32 @@ class RecordingCards(
     private val onPlay: (QueueItem) -> Unit,
     private val onSendAgain: (QueueItem) -> Unit,
     private val onDiscard: (QueueItem) -> Unit,
+    private val keptActions: KeptActions,
 ) {
     private val ui = Ui(context)
+
+    /** A recording without words. It is quiet, because most of these are accidental taps. */
+    fun card(recording: KeptRecording, audio: KeptAudio): View {
+        val files = listOf(recording.file)
+        val card = ui.column().apply {
+            background = ui.round(Palette.card, 14)
+            setPadding(ui.dp(14), ui.dp(10), ui.dp(12), ui.dp(12))
+        }
+        val day = DateUtils.formatDateTime(context, recording.recordedAt, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH)
+        card.addView(ui.oneLine(ui.text(String.format(Locale.US, "%s · %.1fs", day, recording.durationMs / 1000.0), 14f)))
+        val actions = ui.row()
+        fun action(label: String, color: Int, run: () -> Unit) =
+            actions.addView(ui.pill(label, color, Palette.cardHi, run), ui.wrap(end = 8))
+        action(if (audio.isPlaying(files)) "Stop" else "Play", Palette.text) { keptActions.play(files) }
+        if (audio.isSending(files)) {
+            action("Sending… Stop", Palette.accent) { keptActions.stopSending(files) }
+        } else {
+            action("Send again", Palette.text) { keptActions.sendAgain(files, null) }
+            action("Delete", Palette.textDim) { keptActions.delete(recording) }
+        }
+        card.addView(actions, ui.full(top = 9))
+        return card
+    }
 
     fun card(item: QueueItem): View {
         val sending = Store.claims.isClaimed(item.id)
@@ -73,7 +129,7 @@ class RecordingCards(
     }
 }
 
-/** Dictations and unsent recordings, with the Mac Inbox's All, Kept and Failed chips. */
+/** Dictations and unsent recordings, with the Mac Inbox's chips. */
 @SuppressLint("ViewConstructor")
 class HistoryPage(
     context: Context,
@@ -81,6 +137,7 @@ class HistoryPage(
     private val onCopy: (String) -> Unit,
     private val onSpeak: (DictationEntry) -> Unit,
     private val onContinue: (DictationEntry) -> Unit,
+    private val keptActions: KeptActions,
 ) : LinearLayout(context) {
     private val ui = Ui(context)
     private val chips = ui.row()
@@ -89,20 +146,31 @@ class HistoryPage(
     private var entries = emptyList<DictationEntry>()
     private var recordings = emptyList<QueueItem>()
     private var speaking: String? = null
+    private var audio = KeptAudio()
+    private var rowsShown = ROWS
+    private val scroll = ScrollView(context)
 
     init {
         orientation = VERTICAL
         addView(ui.text("History", 24f, bold = true), ui.full(top = 8, bottom = 8, side = 18))
-        addView(chips, ui.full(bottom = 8, side = 16))
-        addView(ScrollView(context).apply {
+        addView(HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(ui.dp(16), 0, ui.dp(8), 0)
+            addView(chips)
+        }, ui.full(bottom = 8))
+        addView(scroll.apply {
             isVerticalScrollBarEnabled = false
+            setOnScrollChangeListener { _, _, y, _, _ -> if (y + height * 2 > list.height) showMoreRows() }
             addView(list.apply { setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(16)) })
         }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
     }
 
-    fun show(entries: List<DictationEntry>, speaking: String?) {
+    fun show(entries: List<DictationEntry>, speaking: String?, audio: KeptAudio) {
+        if (entries == this.entries && speaking == this.speaking && audio == this.audio && list.childCount > 0) return
         this.entries = entries
         this.speaking = speaking
+        this.audio = audio
         refresh()
     }
 
@@ -115,19 +183,31 @@ class HistoryPage(
     private fun refresh() {
         showChips()
         list.removeAllViews()
-        val shown = filter.pick(entries).take(ROWS)
+        if (scroll.scrollY == 0) rowsShown = ROWS
+        val shown = filter.pick(entries).take(rowsShown)
         val waiting = when (filter) {
             HistoryFilter.ALL -> recordings
-            HistoryFilter.KEPT -> emptyList()
+            HistoryFilter.KEPT, HistoryFilter.WORDLESS -> emptyList()
             HistoryFilter.FAILED -> notSent()
         }
-        if (shown.isEmpty() && waiting.isEmpty()) {
+        val wordless = if (filter == HistoryFilter.WORDLESS) audio.wordless.take(rowsShown) else emptyList()
+        if (shown.isEmpty() && waiting.isEmpty() && wordless.isEmpty()) {
             list.addView(ui.text(filter.emptyTitle, 15f).apply { gravity = Gravity.CENTER }, ui.full(top = 72))
             list.addView(ui.text(filter.emptyHint, 13f, Palette.textDim).apply { gravity = Gravity.CENTER }, ui.full(top = 4))
             return
         }
         waiting.forEach { list.addView(cards.card(it), ui.full(bottom = 8)) }
+        wordless.forEach { list.addView(cards.card(it, audio), ui.full(bottom = 8)) }
         shown.forEach { list.addView(row(it), ui.full(bottom = 4)) }
+    }
+
+    private fun showMoreRows() {
+        if (filter == HistoryFilter.WORDLESS) {
+            audio.wordless.drop(rowsShown).take(ROWS).forEach { list.addView(cards.card(it, audio), ui.full(bottom = 8)) }
+        } else {
+            filter.pick(entries).drop(rowsShown).take(ROWS).forEach { list.addView(row(it), ui.full(bottom = 4)) }
+        }
+        rowsShown = minOf(rowsShown, maxOf(entries.size, audio.wordless.size)) + ROWS
     }
 
     private fun notSent() = recordings.filterNot { Store.claims.isClaimed(it.id) }
@@ -149,6 +229,7 @@ class HistoryPage(
                 contentDescription = "Show ${option.label}$count"
                 setOnClickListener {
                     filter = option
+                    scroll.scrollTo(0, 0)
                     refresh()
                 }
             }, ui.wrap(end = 8))
@@ -162,10 +243,14 @@ class HistoryPage(
             minimumHeight = ui.dp(48)
             setPadding(ui.dp(14), 0, ui.dp(4), 0)
         }
+        val kept = audio.rows[entry.id]
+        val files = kept?.files.orEmpty()
         val time = (if (entry.synced) "" else "not synced · ") + entry.time.take(5).ifBlank { entry.date }
         val stamp = ui.text(time, 12f, Palette.textDim)
+        if (kept?.sentAgain == true) row.addView(ui.text("Sent again", 12f, Palette.accent, bold = true), ui.wrap(end = 8))
         row.addView(ui.oneLine(ui.text(entry.text.replace('\n', ' '), 14.5f)), ui.fill())
         row.addView(stamp, ui.wrap(start = 10))
+        if (files.isNotEmpty()) row.addView(audioButton(entry, files), LayoutParams(ui.dp(40), ui.dp(44)))
         row.addView(ImageView(context).apply {
             setImageResource(if (reading) R.drawable.ic_stop else R.drawable.ic_play)
             imageTintList = android.content.res.ColorStateList.valueOf(if (reading) Palette.accent else Palette.textDim)
@@ -187,7 +272,32 @@ class HistoryPage(
         return row
     }
 
+    /** The wave says that the recording is still here. It opens Play and Send again, and stops either. */
+    private fun audioButton(entry: DictationEntry, files: List<File>): View {
+        val playing = audio.isPlaying(files)
+        val sending = audio.isSending(files)
+        return ImageView(context).apply {
+            setImageResource(if (playing || sending) R.drawable.ic_stop else R.drawable.ic_audio)
+            imageTintList = android.content.res.ColorStateList.valueOf(if (playing || sending) Palette.accent else Palette.textDim)
+            contentDescription = if (playing) "Stop playing" else if (sending) "Stop sending" else "Recording"
+            background = ui.ripple(null)
+            setPadding(ui.dp(10), ui.dp(12), ui.dp(10), ui.dp(12))
+            setOnClickListener {
+                if (playing) keptActions.play(files)
+                else if (sending) keptActions.stopSending(files)
+                else choose(audioActions(entry, files))
+            }
+        }
+    }
+
+    private fun audioActions(entry: DictationEntry, files: List<File>) = listOf<Pair<String, () -> Unit>>(
+        (if (audio.isPlaying(files)) "Stop playing" else "Play recording") to { keptActions.play(files) },
+        if (audio.isSending(files)) "Stop sending" to { keptActions.stopSending(files) }
+        else "Send again" to { keptActions.sendAgain(files, entry) },
+    )
+
     private fun showActions(entry: DictationEntry, reading: Boolean) {
+        val files = audio.rows[entry.id]?.files.orEmpty()
         val actions = listOf<Pair<String, () -> Unit>>(
             "View full text" to {
                 AlertDialog.Builder(context).setMessage(entry.text)
@@ -201,6 +311,13 @@ class HistoryPage(
                 context.startActivity(Intent.createChooser(send, "Share dictation"))
             },
         )
+        choose(
+            actions.take(1) + (if (files.isEmpty()) emptyList() else audioActions(entry, files)) + actions.drop(1) +
+                ("Delete" to { keptActions.delete(entry) }),
+        )
+    }
+
+    private fun choose(actions: List<Pair<String, () -> Unit>>) {
         AlertDialog.Builder(context)
             .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
             .show()

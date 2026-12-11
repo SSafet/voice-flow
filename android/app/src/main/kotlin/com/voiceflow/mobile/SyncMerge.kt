@@ -6,7 +6,7 @@ import org.json.JSONObject
 object SyncMerge {
     fun apply(dictations: MutableList<DictationEntry>, chat: MutableList<ChatMessage>,
               uploadedDictations: List<DictationEntry>, uploadedChat: List<ChatMessage>,
-              response: JSONObject): Int {
+              response: JSONObject, deleted: Set<String> = emptySet()): Int {
         val sent = uploadedDictations.associateBy { it.id }
         dictations.forEach { local ->
             val uploaded = sent[local.id]
@@ -32,6 +32,7 @@ object SyncMerge {
                 val text = o.optString("text")
                 if (text.isBlank()) continue
                 val macId = o.optString("id")
+                if (macId in deleted) continue
                 if (macId.isNotBlank()) {
                     val idx = dictations.indexOfFirst { it.id == macId }
                     if (idx >= 0) {

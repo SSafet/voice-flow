@@ -8,14 +8,20 @@ class LocalAudioPlayer {
     var activeId: String? = null
         private set
 
-    fun toggle(id: String, file: File, onStateChanged: () -> Unit, onError: (String) -> Unit) {
+    /** Plays the files one after the other, or stops when this id is already playing. */
+    fun toggle(id: String, files: List<File>, onStateChanged: () -> Unit, onError: (String) -> Unit) {
         if (activeId == id) {
             stop()
             onStateChanged()
             return
         }
+        play(id, files, onStateChanged, onError)
+    }
+
+    private fun play(id: String, files: List<File>, onStateChanged: () -> Unit, onError: (String) -> Unit) {
         stop()
-        if (!file.exists()) {
+        val file = files.firstOrNull()
+        if (file?.exists() != true) {
             onError("Audio file missing")
             onStateChanged()
             return
@@ -24,11 +30,12 @@ class LocalAudioPlayer {
             val mp = MediaPlayer().apply {
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
-                    stop()
+                    if (files.size > 1) return@setOnCompletionListener play(id, files.drop(1), onStateChanged, onError)
+                    this@LocalAudioPlayer.stop()
                     onStateChanged()
                 }
                 setOnErrorListener { _, _, _ ->
-                    stop()
+                    this@LocalAudioPlayer.stop()
                     onError("Could not play recording")
                     onStateChanged()
                     true

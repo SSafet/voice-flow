@@ -30,6 +30,7 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Toast
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -113,7 +114,7 @@ class BubbleService : Service() {
 
     override fun onDestroy() {
         running = false
-        if (store.keep(recorder.stop(), "bubble") != null) toast("Recording kept in History")
+        if (store.recordings.keep(recorder.stop(), "bubble") != null) toast("Recording kept in History")
         netCallback?.let { cb ->
             runCatching {
                 (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
@@ -339,7 +340,7 @@ class BubbleService : Service() {
         val stopped = lastRecording
         setState(State.IDLE, immediateDetach = true)
         toast("Stopped; the recording stays in History")
-        runBg(syncExecutor) { store.stopSending(Store.claims) { it.id == stopped } }
+        runBg(syncExecutor) { store.recordings.stopSending(Store.claims) { it.id == stopped } }
     }
 
     private fun cancelActiveTake() {
@@ -388,7 +389,7 @@ class BubbleService : Service() {
         }
         ReadAloud.stop()
         try {
-            recorder.start(store.audioDir, SpokenPieces(OpenRouterEndpoint.base(this)) { currentDictationConfig() })
+            recorder.start(store.recordings.audioDir, SpokenPieces(OpenRouterEndpoint.base(this)) { currentDictationConfig() })
             setState(State.RECORDING)
         } catch (e: Exception) {
             toast("Mic unavailable: ${e.message?.take(80)}")
@@ -400,7 +401,7 @@ class BubbleService : Service() {
     private fun stopRecording(broken: String? = null) {
         val result = recorder.stop()
         startInForeground(recording = false)
-        val item = store.keep(result, "bubble")
+        val item = store.recordings.keep(result, "bubble")
         when (result) {
             RecordingResult.TooShort -> {
                 setState(State.IDLE, immediateDetach = true)
@@ -445,10 +446,11 @@ class BubbleService : Service() {
     )
 
     private fun drain(freshId: String?) {
-        store.recoverRecordings()
+        store.recordings.recover()
+        store.tidyAudio()
         val config = currentDictationConfig()
         DictationProcessor.drain(
-            repository = store,
+            repository = store.recordings,
             claimer = Store.claims,
             config = config,
             predicate = { it.mode == "bubble" || it.mode == QueueItem.RECOVERED },
@@ -465,6 +467,10 @@ class BubbleService : Service() {
                         if (state == State.TRANSCRIBING) setState(State.IDLE, immediateDetach = true)
                         if (event.item.id == freshId) toast("${event.reason}; kept for retry")
                     }
+                    is QueueEvent.NothingHeard -> main.post {
+                        if (state == State.TRANSCRIBING) setState(State.IDLE, immediateDetach = true)
+                        if (event.item.id == freshId) toast("No words heard")
+                    }
                     is QueueEvent.Stopped -> {}
                     is QueueEvent.Offline -> main.post {
                         if (state == State.TRANSCRIBING) setState(State.IDLE, immediateDetach = true)
@@ -472,7 +478,7 @@ class BubbleService : Service() {
                     }
                     is QueueEvent.Transcribed -> {
                         val kind = if (event.item.mode == QueueItem.RECOVERED) "kept" else "pasted"
-                        store.addDictation(DictationEntry.now(event.text, kind))
+                        store.addDictation(DictationEntry.now(event.text, kind), listOf(File(event.item.file).name))
                         val insert = event.item.id == freshId
                         main.post { deliver(event.text, insert) }
                     }
