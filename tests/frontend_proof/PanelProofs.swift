@@ -138,6 +138,44 @@ func seedSampleInbox(_ chatPanel: ChatPanel) {
         seconds: 47, status: .failed("OpenRouter timed out"), screenshot: nil)])
 }
 
+/// Three made-up recordings with audio: two have rows, and one had no speech.
+private func keptAudioShots() -> [ProofShot] {
+    func keepAudio(seconds: Int, daysAgo: Double) -> UUID {
+        let id = UUID()
+        PendingAudioStore.save(pcm: Data(count: seconds * 32_000), runId: id)
+        try! FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-daysAgo * 86_400)],
+            ofItemAtPath: PendingAudioStore.directory().appendingPathComponent("\(id.uuidString).wav").path)
+        KeptAudioStore.keep(runId: id, days: 30)
+        return id
+    }
+    let quote = keepAudio(seconds: 21, daysAgo: 0), standUp = keepAudio(seconds: 34, daysAgo: 0)
+    for (seconds, days) in [(2, 0.1), (1, 1.3), (4, 6.2)] { _ = keepAudio(seconds: seconds, daysAgo: days) }
+
+    let inbox = makePanel(sampleFloraSource())
+    inbox.setUndeliveredRecordings([])
+    inbox.addDictation(text: "Ask Martin whether the blew folder is the right one for the invoices.", time: "14:20",
+                       destination: .pasted, audio: [quote])
+    inbox.addDictation(text: "Summarise the notes from the planning call in five short bullets.", time: "14:31",
+                       destination: .pasted, audio: [standUp])
+    let source = DictationsView.recentEntries(limit: .max).first { $0.audio == [quote] }?.id
+    inbox.addSentAgain(text: "Ask Martin whether the blue folder is the right one for the invoices.", audio: [quote], from: source)
+    inbox.open(.inbox)
+    let rows = panelView(inbox)
+    descendants(of: rows).compactMap { $0 as? InboxCard }.dropFirst().first?.setHovered(true)
+    rows.layoutSubtreeIfNeeded()
+
+    let wordless = makePanel(sampleFloraSource())
+    wordless.open(.inbox)
+    wordless.qaInboxView.select(.wordless)
+    return [
+        ProofShot(name: "panel-inbox-kept-audio", caption: "Inbox: a row sent again on top, Play and Send again on the row under the pointer",
+                  view: rows),
+        ProofShot(name: "panel-inbox-no-words", caption: "Inbox: No words lists recordings where no speech was heard",
+                  view: panelView(wordless)),
+    ]
+}
+
 func panelProofShots() -> [ProofShot] {
     var shots: [ProofShot] = []
 
@@ -156,6 +194,8 @@ func panelProofShots() -> [ProofShot] {
     inbox.open(.inbox)
     shots.append(ProofShot(name: "panel-inbox", caption: "Inbox with a failed recording pinned on top",
                            view: panelView(inbox)))
+
+    shots += keptAudioShots()
 
     let settingsCaptions: [(PanelSettingsGroup, String)] = [
         (.voice, "Settings: Voice, the section switcher on top"),

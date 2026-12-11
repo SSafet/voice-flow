@@ -45,6 +45,13 @@ struct VoiceFlowPaths: Equatable {
         return url
     }
 
+    /// A folder only this user can open.
+    func privateDirectory(_ name: String) -> URL {
+        let url = directory(name)
+        chmod(url.path, 0o700)
+        return url
+    }
+
     func contains(_ candidate: URL) -> Bool {
         let root = configRoot.resolvingSymlinksInPath().standardizedFileURL.path
         let path = candidate.resolvingSymlinksInPath().standardizedFileURL.path

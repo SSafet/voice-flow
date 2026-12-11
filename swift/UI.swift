@@ -1255,6 +1255,9 @@ struct HistoryEntry: Codable {
     var capability: CaptureCapability?
     var attachments: [String]?
     var captureId: String?
+    /// The recordings these words came from, oldest first. They never leave this Mac.
+    var audio: [UUID]?
+    var sentAgain: Bool?
 
     var effectiveDestination: CaptureDestination { destination ?? .pasted }
     /// Only kept items carry unread semantics.
@@ -1270,21 +1273,23 @@ struct HistoryEntry: Codable {
 final class DictationsView: NSView, NSGestureRecognizerDelegate {
     /// Synchronous portable persistence hook, installed by the cloud adapter.
     static var onPersist: (([HistoryEntry]) -> Void)?
+    static var onDelete: ((String) -> Void)?
     enum InboxFilter: Int, CaseIterable {
-        case all, kept, failed
+        case all, kept, failed, wordless
         var label: String {
             switch self {
             case .all: return "All"; case .kept: return "Kept"; case .failed: return "Failed"
+            case .wordless: return "No words"
             }
         }
         func matches(_ entry: HistoryEntry) -> Bool {
             switch self {
             case .all: return true
             case .kept: return entry.effectiveDestination == .kept
-            case .failed: return false
+            case .failed, .wordless: return false
             }
         }
-        var showsRecordings: Bool { self != .kept }
+        var showsRecordings: Bool { self == .all || self == .failed }
     }
 
     private var entries: [HistoryEntry] = []
@@ -1295,9 +1300,18 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     private var emptyView: NSView!
     private var scrollView: NSScrollView!
 
-    private let renderCap = 60
-    private let storeCap = 200
+    private let pageSize = 60
+    private var pages = 1
+    private var laterCards: ArraySlice<() -> NSView> = []
+    private var lastCard: NSView?
+    private var bottomPin: NSLayoutConstraint?
+    private static let storeCap = 200
     private static let storeURL = VoiceFlowPaths.shared.file("dictations.json")
+    private static let storeLock = NSLock()
+
+    /// Finished recordings that still have their audio.
+    private var kept: [KeptRecording] = []
+    private var keptIDs: Set<UUID> = []
 
     /// Kept items not yet revisited — surfaced on the Kept chip and usable
     /// for a future tab badge.
@@ -1305,6 +1319,11 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     var onRetryRecording: ((UUID) -> Void)?
     var onDeleteRecording: ((UUID) -> Void)?
     var onPlayRecording: ((UUID) -> Void)?
+    var onPlayAudio: (([UUID]) -> Void)?
+    var onSendAudioAgain: (([UUID], String?) -> Void)?
+    var onDeleteAudio: (([UUID]) -> Void)?
+    var playing: UUID? { didSet { showAudioState() } }
+    var sending: Set<UUID> = [] { didSet { showAudioState() } }
     var undelivered: [PendingRecording] = [] {
         didSet {
             styleChips()
@@ -1324,6 +1343,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         entries = DictationsView.loadEntries()
+        loadKept()
         setupUI()
         rebuildContent()
     }
@@ -1409,6 +1429,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
 
     func select(_ next: InboxFilter) {
         filter = next
+        pages = 1
         styleChips()
         rebuildContent()
     }
@@ -1418,15 +1439,19 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
                   destination: CaptureDestination = .pasted, seen: Bool? = nil,
                   capability: CaptureCapability? = nil,
                   attachments: [String] = [], captureId: String? = nil,
-                  id: String? = nil) {
+                  id: String? = nil, audio: [UUID] = [], sentAgain: Bool = false) {
         entries.insert(HistoryEntry(text: text, time: time,
                                     timestamp: timestamp ?? Self.fullTimestamp(),
                                     id: id ?? UUID().uuidString,
                                     destination: destination, seen: seen,
                                     capability: capability,
                                     attachments: attachments.isEmpty ? nil : attachments,
-                                    captureId: captureId), at: 0)
-        if entries.count > storeCap { entries = Array(entries.prefix(storeCap)) }
+                                    captureId: captureId,
+                                    audio: audio.isEmpty ? nil : audio,
+                                    sentAgain: sentAgain ? true : nil), at: 0)
+        loadKept()
+        entries = Self.retained(entries, audio: keptIDs)
+        if window?.isVisible != true { pages = 1 }
         DictationsView.saveEntries(entries)
         styleChips()
         rebuildContent()
@@ -1437,14 +1462,15 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     /// entry with a paragraph break; the entry becomes "new" again — fresh
     /// timestamp, unseen, top of the list — so the intake watermark picks it
     /// back up. Falls back to a fresh kept entry if the target is gone.
-    func appendToEntry(id: String, text: String) {
+    func appendToEntry(id: String, text: String, audio: [UUID] = []) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else {
             addEntry(text: text, time: Self.clockTime(), destination: .kept,
-                     seen: false, capability: .dictate)
+                     seen: false, capability: .dictate, audio: audio)
             return
         }
         var entry = entries[idx]
         entry.text += "\n\n" + text
+        if !audio.isEmpty { entry.audio = (entry.audio ?? []) + audio }
         entry.time = Self.clockTime()
         entry.timestamp = Self.fullTimestamp()
         entry.seen = false
@@ -1455,6 +1481,57 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         rebuildContent()
         onUnreadChanged?(unrevisitedCount)
     }
+
+    /// The words of a kept recording that was sent again. They get a row of their own, next to the first ones.
+    func addSentAgain(text: String, audio: [UUID], from entryId: String?) {
+        let source = entries.first { $0.id == entryId }
+        let destination = source?.effectiveDestination ?? .kept
+        addEntry(text: text, time: Self.clockTime(), destination: destination,
+                 seen: destination == .kept ? false : nil, capability: source?.capability ?? .dictate,
+                 attachments: source?.attachments ?? [], captureId: source?.captureId, audio: audio, sentAgain: true)
+    }
+
+    func deleteEntry(id: String) {
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        let removed = entries.remove(at: idx)
+        DictationsView.saveEntries(entries)
+        Self.onDelete?(id)
+        Self.releaseAudio(of: [removed], stillIn: entries)
+        reloadKept()
+        onUnreadChanged?(unrevisitedCount)
+    }
+
+    /// The newest rows, and every older row that still has its audio.
+    static func retained(_ entries: [HistoryEntry], audio: Set<UUID>) -> [HistoryEntry] {
+        guard entries.count > storeCap else { return entries }
+        return entries.enumerated().filter { index, entry in
+            index < storeCap || entry.audio?.contains(where: audio.contains) == true
+        }.map(\.element)
+    }
+
+    /// Deletes the audio of removed rows, unless another row came from the same recording.
+    static func releaseAudio(of removed: [HistoryEntry], stillIn entries: [HistoryEntry]) {
+        let used = Set(entries.flatMap { $0.audio ?? [] })
+        KeptAudioStore.remove(removed.flatMap { $0.audio ?? [] }.filter { !used.contains($0) })
+    }
+
+    func reloadKept() {
+        loadKept()
+        styleChips()
+        rebuildContent()
+    }
+
+    private func loadKept() {
+        kept = KeptAudioStore.recordings()
+        keptIDs = Set(kept.map(\.id))
+    }
+
+    private var wordless: [KeptRecording] {
+        let used = Set(entries.flatMap { $0.audio ?? [] })
+        return kept.filter { !used.contains($0.id) }
+    }
+
+    private func audio(of entry: HistoryEntry) -> [UUID] { (entry.audio ?? []).filter(keptIDs.contains) }
 
     /// Keep the row affordance aligned with the recorder's actual state.
     /// Rebuilding also makes a newly opened/scrolled row show Stop while its
@@ -1501,15 +1578,21 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
 
     private func rebuildContent() {
         contentStack.subviews.forEach { $0.removeFromSuperview() }
+        lastCard = nil
+        bottomPin = nil
 
-        // Filtered, newest first, capped. Rows are nothing but the words
-        // (panel redesign): destination and time stay data, not chrome.
-        let visible = entries.enumerated()
-            .filter { filter.matches($0.element) }
-            .prefix(renderCap)
-
-        let waiting = filter.showsRecordings ? undelivered : []
-        if visible.isEmpty && waiting.isEmpty {
+        // Filtered, newest first, a page at a time. Rows are nothing but the
+        // words (panel redesign): destination and time stay data, not chrome.
+        var cards: [() -> NSView] = []
+        if filter.showsRecordings {
+            cards += undelivered.map { recording in { self.makeUndeliveredCard(recording) } }
+        }
+        if filter == .wordless { cards += wordless.map { recording in { self.makeWordlessCard(recording) } } }
+        for (index, entry) in entries.enumerated() where filter.matches(entry) {
+            cards.append { self.makeCard(entry: entry, index: index) }
+        }
+        laterCards = cards[...]
+        if cards.isEmpty {
             setEmptyText(for: filter)
             contentStack.addSubview(emptyView)
             NSLayoutConstraint.activate([
@@ -1519,10 +1602,15 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             return
         }
 
-        var topAnchor = contentStack.topAnchor
-        let cards = waiting.map(makeUndeliveredCard)
-            + visible.map { makeCard(entry: $0.element, index: $0.offset) }
-        for card in cards {
+        for _ in 0..<pages { showNextPage() }
+    }
+
+    private func showNextPage() {
+        guard !laterCards.isEmpty else { return }
+        bottomPin?.isActive = false
+        var topAnchor = lastCard?.bottomAnchor ?? contentStack.topAnchor
+        for makeCard in laterCards.prefix(pageSize) {
+            let card = makeCard()
             card.translatesAutoresizingMaskIntoConstraints = false
             contentStack.addSubview(card)
             NSLayoutConstraint.activate([
@@ -1531,49 +1619,71 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
                 card.trailingAnchor.constraint(equalTo: contentStack.trailingAnchor),
             ])
             topAnchor = card.bottomAnchor
+            lastCard = card
         }
+        laterCards = laterCards.dropFirst(pageSize)
 
         // Pin bottom to size the document view for scrolling
         let bottom = topAnchor.constraint(equalTo: contentStack.bottomAnchor, constant: -12)
         bottom.priority = .defaultLow
         bottom.isActive = true
+        bottomPin = bottom
     }
 
     private func makeUndeliveredCard(_ recording: PendingRecording) -> NSView {
+        var reason = "Not transcribed yet"
+        if case .failed(let message) = recording.status { reason = message }
+        let card = makeRecordingCard(title: "Not sent", seconds: recording.seconds, tint: Theme.coral, actions: [
+            recordingButton("▶ Play", #selector(playClicked(_:)), for: recording.id,
+                            style: .bordered, toolTip: "Listen to this recording"),
+            recordingButton("Send again", #selector(retryClicked(_:)), for: recording.id,
+                            style: .filled, toolTip: "Transcribe this recording into your Inbox"),
+            recordingButton("Discard", #selector(deleteClicked(_:)), for: recording.id,
+                            style: .quiet, toolTip: "Delete this recording for good"),
+        ])
+        card.setAccessibilityLabel("Recording not sent")
+        card.toolTip = "\(reason) · recorded \(recording.recordedAt.formatted(date: .abbreviated, time: .shortened))"
+        return card
+    }
+
+    private func makeWordlessCard(_ recording: KeptRecording) -> NSView {
+        let day = recording.recordedAt.formatted(.dateTime.day().month(.abbreviated).hour().minute())
+        let card = makeRecordingCard(title: day, seconds: recording.seconds, tint: Theme.text3, actions: [
+            recordingButton("▶ Play", #selector(playAudioClicked(_:)), for: recording.id,
+                            style: .bordered, toolTip: "Listen to this recording"),
+            recordingButton("Send again", #selector(sendAudioAgainClicked(_:)), for: recording.id,
+                            style: .bordered, toolTip: "Transcribe this recording into your Inbox"),
+            recordingButton("Delete", #selector(deleteAudioClicked(_:)), for: recording.id,
+                            style: .quiet, toolTip: "Delete this recording for good"),
+        ])
+        card.setAccessibilityLabel("Recording without words")
+        return card
+    }
+
+    private func makeRecordingCard(title text: String, seconds: Double, tint: NSColor, actions: [NSButton]) -> NSView {
         let card = NSView()
         card.wantsLayer = true
         card.layer?.cornerRadius = 10
-        card.layer?.backgroundColor = Theme.coral.withAlphaComponent(0.08).cgColor
+        card.layer?.backgroundColor = tint.withAlphaComponent(0.08).cgColor
         card.layer?.borderWidth = 1
-        card.layer?.borderColor = Theme.coral.withAlphaComponent(0.35).cgColor
+        card.layer?.borderColor = tint.withAlphaComponent(0.35).cgColor
         card.setAccessibilityElement(true)
         card.setAccessibilityRole(.group)
-        card.setAccessibilityLabel("Recording not sent")
 
         let wave = NSImageView(image: NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) ?? NSImage())
-        wave.contentTintColor = Theme.coral
+        wave.contentTintColor = tint
         wave.setContentHuggingPriority(.required, for: .horizontal)
-        let total = Int(recording.seconds.rounded())
-        let title = NSTextField(labelWithString: "Not sent")
+        let total = Int(seconds.rounded())
+        let title = NSTextField(labelWithString: text)
         title.font = .systemFont(ofSize: 13, weight: .medium)
         title.textColor = Theme.text
         let length = NSTextField(labelWithString: "· \(total / 60):\(String(format: "%02d", total % 60))")
         length.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
         length.textColor = Theme.text3
-        var reason = "Not transcribed yet"
-        if case .failed(let message) = recording.status { reason = message }
-        card.toolTip = "\(reason) · recorded \(recording.recordedAt.formatted(date: .abbreviated, time: .shortened))"
-
-        let play = undeliveredButton("▶ Play", #selector(playClicked(_:)), for: recording,
-                                     style: .bordered, toolTip: "Listen to this recording")
-        let retry = undeliveredButton("Send again", #selector(retryClicked(_:)), for: recording,
-                                      style: .filled, toolTip: "Transcribe this recording into your Inbox")
-        let discard = undeliveredButton("Discard", #selector(deleteClicked(_:)), for: recording,
-                                        style: .quiet, toolTip: "Delete this recording for good")
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [wave, title, length, spacer, play, retry, discard])
+        let row = NSStackView(views: [wave, title, length, spacer] + actions)
         row.spacing = 8
         row.setCustomSpacing(4, after: title)
         row.alignment = .centerY
@@ -1588,30 +1698,49 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         return card
     }
 
-    private func undeliveredButton(_ title: String, _ action: Selector, for recording: PendingRecording,
-                                   style: PanelButton.Style, toolTip: String) -> NSButton {
+    private func recordingButton(_ title: String, _ action: Selector, for id: UUID,
+                                 style: PanelButton.Style, toolTip: String) -> NSButton {
         let button = PanelButton(title, style: style, target: self, action: action)
-        button.identifier = NSUserInterfaceItemIdentifier(recording.id.uuidString)
+        button.identifier = NSUserInterfaceItemIdentifier(id.uuidString)
         button.toolTip = toolTip
         return button
     }
 
+    private func recordingID(_ sender: NSButton) -> UUID? {
+        sender.identifier.flatMap { UUID(uuidString: $0.rawValue) }
+    }
+
+    private func showSending(_ button: NSButton) {
+        button.isEnabled = false
+        (button as? PanelButton)?.label = "Sending…"
+    }
+
     @objc private func deleteClicked(_ sender: NSButton) {
-        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
-        onDeleteRecording?(id)
+        if let id = recordingID(sender) { onDeleteRecording?(id) }
     }
 
     @objc private func playClicked(_ sender: NSButton) {
-        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
-        onPlayRecording?(id)
+        if let id = recordingID(sender) { onPlayRecording?(id) }
     }
 
     @objc private func retryClicked(_ sender: NSButton) {
-        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }) else { return }
-        sender.isEnabled = false
-        sender.attributedTitle = NSAttributedString(string: "Sending…", attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Theme.bg])
+        guard let id = recordingID(sender) else { return }
+        showSending(sender)
         onRetryRecording?(id)
+    }
+
+    @objc private func playAudioClicked(_ sender: NSButton) {
+        if let id = recordingID(sender) { onPlayAudio?([id]) }
+    }
+
+    @objc private func sendAudioAgainClicked(_ sender: NSButton) {
+        guard let id = recordingID(sender) else { return }
+        showSending(sender)
+        onSendAudioAgain?([id], nil)
+    }
+
+    @objc private func deleteAudioClicked(_ sender: NSButton) {
+        if let id = recordingID(sender) { onDeleteAudio?([id]) }
     }
 
     private func makeCard(entry: HistoryEntry, index: Int) -> NSView {
@@ -1650,6 +1779,15 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             image.setContentCompressionResistancePriority(.required, for: .horizontal)
             row.addArrangedSubview(image)
         }
+        if entry.sentAgain == true {
+            let mark = NSTextField(labelWithString: "Sent again")
+            mark.font = .systemFont(ofSize: 11, weight: .medium)
+            mark.textColor = Theme.accent
+            mark.setContentHuggingPriority(.required, for: .horizontal)
+            mark.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(mark)
+            card.sentAgainLabel = mark
+        }
         row.addArrangedSubview(textLabel)
 
         let copied = NSTextField(labelWithString: "Copied")
@@ -1668,23 +1806,26 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         row.addArrangedSubview(time)
         card.timeLabel = time
 
-        let continueBtn = PaddedInlineButton(title: "Continue", target: self,
-                                             action: #selector(continueClicked(_:)))
-        continueBtn.setButtonType(.toggle)
-        continueBtn.bezelStyle = .inline
-        continueBtn.font = .systemFont(ofSize: 11)
-        continueBtn.tag = index
-        continueBtn.toolTip = "Continue this dictation — record and append"
+        card.audio = audio(of: entry)
+        if !card.audio.isEmpty {
+            let play = rowButton("Play", #selector(playRowClicked(_:)), index: index, toolTip: "Listen to the recording")
+            let again = rowButton("Send again", #selector(sendRowAgainClicked(_:)), index: index,
+                                  toolTip: "Transcribe the recording again into a new row")
+            card.playButton = play
+            card.sendAgainButton = again
+            [play, again].forEach(row.addArrangedSubview)
+        }
+        let continueBtn = rowButton("Continue", #selector(continueClicked(_:)), index: index,
+                                    toolTip: "Continue this dictation — record and append")
         let continuationActive = entry.id == activeContinuationEntryId
         continueBtn.state = continuationActive ? .on : .off
         continueBtn.title = continuationActive ? "Stop" : "Continue"
-        continueBtn.setContentHuggingPriority(.required, for: .horizontal)
-        continueBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         // Continue takes the time's place in the row, so the text truncates
         // before it instead of running underneath.
         row.addArrangedSubview(continueBtn)
         card.hoverAction = continueBtn
         card.setActionRevealed(continuationActive)
+        card.showAudioState(playing: playing, sending: sending)
 
         card.addSubview(row)
         NSLayoutConstraint.activate([
@@ -1701,10 +1842,60 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
             guard let self, let card else { return }
             self.copy(card)
         }
+        card.makeMenu = { [weak self] in
+            let menu = NSMenu()
+            let delete = NSMenuItem(title: "Delete", action: #selector(DictationsView.deleteRowClicked(_:)), keyEquivalent: "")
+            delete.target = self
+            delete.representedObject = entry.id
+            menu.addItem(delete)
+            return menu
+        }
         return card
     }
 
+    private func rowButton(_ title: String, _ action: Selector, index: Int, toolTip: String) -> NSButton {
+        let button = PaddedInlineButton(title: title, target: self, action: action)
+        button.setButtonType(.toggle)
+        button.bezelStyle = .inline
+        button.font = .systemFont(ofSize: 11)
+        button.tag = index
+        button.toolTip = toolTip
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+
+    private func showAudioState() {
+        for case let card as InboxCard in contentStack.subviews {
+            card.showAudioState(playing: playing, sending: sending)
+        }
+    }
+
+    @objc private func playRowClicked(_ sender: NSButton) {
+        guard entries.indices.contains(sender.tag) else { return }
+        onPlayAudio?(audio(of: entries[sender.tag]))
+        showAudioState()
+    }
+
+    @objc private func sendRowAgainClicked(_ sender: NSButton) {
+        guard entries.indices.contains(sender.tag) else { return }
+        onSendAudioAgain?(audio(of: entries[sender.tag]), entries[sender.tag].id)
+        showAudioState()
+    }
+
+    @objc private func deleteRowClicked(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let entry = entries.first(where: { $0.id == id }) else { return }
+        if let playing, entry.audio?.contains(playing) == true { onPlayAudio?([playing]) }
+        deleteEntry(id: id)
+    }
+
     @objc private func listScrolled() {
+        let visible = scrollView.contentView.bounds
+        if visible.height > 0, !laterCards.isEmpty, visible.maxY > contentStack.frame.height - visible.height {
+            pages += 1
+            showNextPage()
+        }
         guard let window else { return }
         let pointer = window.mouseLocationOutsideOfEventStream
         let clip = scrollView.contentView
@@ -1716,16 +1907,12 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gesture: NSGestureRecognizer) -> Bool {
-        guard let card = gesture.view as? InboxCard,
-              let btn = card.hoverAction, !btn.isHidden,
-              let host = btn.superview else { return true }
-        return !btn.frame.contains(gesture.location(in: host))
+        guard let card = gesture.view as? InboxCard else { return true }
+        return !card.isOnAction(gesture.location(in: card))
     }
 
     @objc private func cardClicked(_ gesture: NSClickGestureRecognizer) {
-        guard let card = gesture.view as? InboxCard else { return }
-        if let btn = card.hoverAction, !btn.isHidden, let host = btn.superview,
-           btn.frame.contains(gesture.location(in: host)) { return }
+        guard let card = gesture.view as? InboxCard, !card.isOnAction(gesture.location(in: card)) else { return }
         copy(card)
     }
 
@@ -1802,6 +1989,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         case .all: (title, hint) = ("No dictations yet", "Your dictations will appear here")
         case .kept: (title, hint) = ("Nothing kept yet", "Dictations sent to the Inbox stay here")
         case .failed: (title, hint) = ("No failed recordings", "A recording that was not delivered waits here")
+        case .wordless: (title, hint) = ("Nothing here", "Recordings where no speech was heard stay here for a while")
         }
         emptyTitle?.stringValue = title
         emptyHint?.stringValue = hint
@@ -1813,6 +2001,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     /// get_recent_dictations tool — no UI involved).
     func reloadSavedEntries() {
         entries = Self.loadEntries()
+        loadKept()
         styleChips()
         rebuildContent()
         onUnreadChanged?(unrevisitedCount)
@@ -1827,8 +2016,7 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
     }
 
     private static func loadEntries() -> [HistoryEntry] {
-        guard let data = try? Data(contentsOf: storeURL),
-              var list = try? JSONDecoder().decode([HistoryEntry].self, from: data) else { return [] }
+        var list = storeLock.withLock(readEntries)
         // One-time compatibility migration for pre-Continue history. IDs must
         // be durable before sync exports an entry; otherwise Android invents
         // an identity the Mac cannot recognize when the continued text returns.
@@ -1846,9 +2034,26 @@ final class DictationsView: NSView, NSGestureRecognizerDelegate {
         let dir = storeURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: storeURL, options: .atomic)
+            storeLock.withLock { try? data.write(to: storeURL, options: .atomic) }
         }
     }
+
+    /// A history that cannot be read is put aside, so the next dictation does not overwrite it.
+    private static func readEntries() -> [HistoryEntry] {
+        guard FileManager.default.fileExists(atPath: storeURL.path) else { return [] }
+        do {
+            return try JSONDecoder().decode([HistoryEntry].self, from: Data(contentsOf: storeURL))
+        } catch {
+            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let aside = storeURL.deletingPathExtension().appendingPathExtension("unreadable-\(stamp).json")
+            try? FileManager.default.moveItem(at: storeURL, to: aside)
+            vflog("history: dictations.json could not be read and is kept as \(aside.lastPathComponent): \(error)")
+            return []
+        }
+    }
+
+    /// The recordings whose words are already in a row.
+    static func deliveredRecordings() -> Set<UUID> { Set(loadEntries().flatMap { $0.audio ?? [] }) }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2358,8 +2563,13 @@ final class InboxCard: HoverCardView {
     weak var textLabel: NSTextField?
     weak var copiedLabel: NSTextField?
     weak var hoverAction: NSButton?
+    weak var playButton: NSButton?
+    weak var sendAgainButton: NSButton?
+    weak var sentAgainLabel: NSTextField?
     weak var timeLabel: NSTextField?
+    var audio: [UUID] = []
     var onPress: (() -> Void)?
+    var makeMenu: (() -> NSMenu)?
     private var copiedUntil: Date?
 
     override func accessibilityPerformPress() -> Bool {
@@ -2367,8 +2577,29 @@ final class InboxCard: HoverCardView {
         return onPress != nil
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? { makeMenu?() }
+
+    private var actions: [NSButton] { [playButton, sendAgainButton, hoverAction].compactMap { $0 } }
+    private var isBusy: Bool { actions.contains { $0.state == .on } }
+
+    func isOnAction(_ point: NSPoint) -> Bool {
+        actions.contains { !$0.isHidden && $0.convert($0.bounds, to: self).contains(point) }
+    }
+
+    func showAudioState(playing: UUID?, sending: Set<UUID>) {
+        guard let playButton, let sendAgainButton else { return }
+        let isPlaying = playing.map(audio.contains) ?? false
+        let isSending = audio.contains(where: sending.contains)
+        playButton.state = isPlaying ? .on : .off
+        playButton.title = isPlaying ? "Stop" : "Play"
+        sendAgainButton.state = isSending ? .on : .off
+        sendAgainButton.title = isSending ? "Sending…" : "Send again"
+        sendAgainButton.isEnabled = !isSending
+        setActionRevealed(isBusy || InboxCard.revealedCard === self)
+    }
+
     func showCopied() {
-        if hoverAction?.state != .on { setActionRevealed(false) }
+        if !isBusy { setActionRevealed(false) }
         copiedLabel?.isHidden = false
         layer?.backgroundColor = Theme.accentGlow.cgColor
         let until = Date().addingTimeInterval(1.2)
@@ -2383,8 +2614,9 @@ final class InboxCard: HoverCardView {
     fileprivate static weak var revealedCard: InboxCard?
 
     func setActionRevealed(_ revealed: Bool) {
-        hoverAction?.isHidden = !revealed
+        actions.forEach { $0.isHidden = !revealed }
         timeLabel?.isHidden = revealed
+        sentAgainLabel?.isHidden = revealed
         if revealed { copiedLabel?.isHidden = true }
     }
 
@@ -2403,7 +2635,7 @@ final class InboxCard: HoverCardView {
             setActionRevealed(true)
         } else {
             if copiedUntil.map({ $0 < Date() }) ?? true { layer?.backgroundColor = NSColor.clear.cgColor }
-            if hoverAction?.state != .on { setActionRevealed(false) }
+            if !isBusy { setActionRevealed(false) }
             if InboxCard.revealedCard === self { InboxCard.revealedCard = nil }
         }
     }

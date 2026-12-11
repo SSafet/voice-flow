@@ -367,6 +367,33 @@ final class ChatPanel {
         set { dictationsView.onPlayRecording = newValue }
     }
 
+    var onPlayAudio: (([UUID]) -> Void)? {
+        get { dictationsView.onPlayAudio }
+        set { dictationsView.onPlayAudio = newValue }
+    }
+
+    var onSendAudioAgain: (([UUID], String?) -> Void)? {
+        get { dictationsView.onSendAudioAgain }
+        set { dictationsView.onSendAudioAgain = newValue }
+    }
+
+    var onDeleteAudio: (([UUID]) -> Void)? {
+        get { dictationsView.onDeleteAudio }
+        set { dictationsView.onDeleteAudio = newValue }
+    }
+
+    func showAudio(playing: UUID?, sending: Set<UUID>) {
+        dictationsView.playing = playing
+        dictationsView.sending = sending
+    }
+
+    func reloadKeptRecordings() { dictationsView.reloadKept() }
+
+    func addSentAgain(text: String, audio: [UUID], from entryId: String?) {
+        dictationsView.addSentAgain(text: text, audio: audio, from: entryId)
+        styleTopBar()
+    }
+
     func setUndeliveredRecordings(_ recordings: [PendingRecording]) {
         dictationsView.undelivered = recordings
         styleTopBar()
@@ -375,15 +402,15 @@ final class ChatPanel {
     func addDictation(text: String, time: String, timestamp: String? = nil,
                       destination: CaptureDestination = .pasted, seen: Bool? = nil,
                       capability: CaptureCapability? = nil,
-                      attachments: [String] = [], captureId: String? = nil) {
+                      attachments: [String] = [], captureId: String? = nil, audio: [UUID] = []) {
         dictationsView.addEntry(text: text, time: time, timestamp: timestamp,
                                destination: destination, seen: seen,
-                               capability: capability, attachments: attachments, captureId: captureId)
+                               capability: capability, attachments: attachments, captureId: captureId, audio: audio)
         styleTopBar()
     }
 
-    func appendDictation(entryId: String, text: String) {
-        dictationsView.appendToEntry(id: entryId, text: text)
+    func appendDictation(entryId: String, text: String, audio: [UUID] = []) {
+        dictationsView.appendToEntry(id: entryId, text: text, audio: audio)
         styleTopBar()
     }
 

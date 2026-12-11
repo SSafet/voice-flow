@@ -48,7 +48,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var armedRecorder: (recorder: AudioRecorder, startedAt: Date, withChord: Bool)?
     private var liveTranscriptions: [ObjectIdentifier: Transcription] = [:]
     private let transcribing = TranscriptionsInFlight()
-    private var recordingsBeingRecovered: Set<UUID> = []
+    private var recordingsBeingRecovered: Set<UUID> = [] { didSet { showAudioState() } }
+    private var keptAudioTimer: Timer?
     var backend: BackendBridge!
     var paster: Paster!
     var ttsController: TTSController!
@@ -265,7 +266,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Frames collected during a session, waiting for the end-of-session send.
     private var pendingSessionShots: [Data] = []
     private let recordingOutput = SpeechOutput()
-    private var playingRecording: UUID?
+    private var playingRecording: UUID? { didSet { showAudioState() } }
     private var escapeMonitor: Any?
 
     /// One microphone capture is active, but several stopped runs may wait on
@@ -317,6 +318,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await OpenCodeSupervisor.shared.reapOrphanedRuntimes() }
 
         recoverInterruptedRecordings()
+        scheduleKeptAudioCleanup()
         scheduleOpenCodeUpdates()
         vflog("app started")
     }
@@ -610,7 +612,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             PendingAudioStore.remove(runId: id)
             self?.showUndeliveredRecordings()
         }
-        chatPanel.onPlayRecording = { [weak self] id in self?.playPendingRecording(id) }
+        chatPanel.onPlayRecording = { [weak self] id in self?.playRecordings([id]) }
+        chatPanel.onPlayAudio = { [weak self] ids in self?.playRecordings(ids) }
+        chatPanel.onSendAudioAgain = { [weak self] ids, entryId in
+            Task { @MainActor in await self?.sendAgain(ids, from: entryId) }
+        }
+        chatPanel.onDeleteAudio = { [weak self] ids in
+            guard let self else { return }
+            if let playing = self.playingRecording, ids.contains(playing) { self.stopRecordingPlayback() }
+            KeptAudioStore.remove(ids)
+            self.chatPanel.reloadKeptRecordings()
+        }
         chatPanel.onMicToggle = { [weak self] conversationID in
             guard let self else { return }
             // Decide before any side effect: a running dictation stops, any
@@ -678,6 +690,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.nextQueue?.applySettings()
             self?.ttsController?.warm()
             self?.chatPanel?.reloadTTSControls()
+        }
+        settingsPanel.onKeptAudioChanged = { [weak self] in
+            self?.stopRecordingPlayback()
+            self?.chatPanel.reloadKeptRecordings()
         }
         settingsPanel.onPreviewVoice = { [weak self] sample in
             let settings = UserSettings.shared
@@ -2447,13 +2463,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         captureRuns[id]?.phase = .awaitingTranscription
         guard case .speech(let pcm) = audio else {
             transcription?.cancel()
-            if case .silent(let quiet) = audio, run.capability != .continuous {
-                PendingAudioStore.save(pcm: quiet, runId: id)
+            if case .silent(let quiet) = audio { PendingAudioStore.save(pcm: quiet, runId: id) }
+            if case .silent = audio, run.capability != .continuous {
                 if case .captured(_, let png) = run.snapshot { PendingAudioStore.attach(screenshot: png, runId: id) }
                 return handleTranscriptionError(requestId: id.uuidString, message: executableWasReplaced
                     ? "Voice Flow was updated: quit and reopen it" : "The microphone sent only silence")
             }
-            PendingAudioStore.remove(runId: id)
+            if audio == .noInput { PendingAudioStore.remove(runId: id) }
             handleTranscriptionResult(requestId: id.uuidString, raw: "", cleaned: "")
             if audio == .noInput {
                 replyBubble.showTransient("no audio from the microphone", seconds: 8, isError: true)
@@ -2495,13 +2511,52 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     private func recoverInterruptedRecordings() {
-        let interrupted = PendingAudioStore.recordings().filter { $0.status == .waiting }
+        let interrupted = PendingAudioStore.interrupted(delivered: DictationsView.deliveredRecordings())
         showUndeliveredRecordings()
+        chatPanel.reloadKeptRecordings()
         guard !interrupted.isEmpty else { return }
         vflog("pending-audio: transcribing \(interrupted.count) interrupted recording(s)")
         Task { @MainActor in
             for recording in interrupted.reversed() { await recoverRecording(recording) }
         }
+    }
+
+    private func scheduleKeptAudioCleanup() {
+        expireKeptAudio()
+        keptAudioTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3_600, repeats: true) { [weak self] _ in
+            self?.expireKeptAudio()
+        }
+    }
+
+    private func expireKeptAudio() {
+        if KeptAudioStore.expire() > 0 { chatPanel.reloadKeptRecordings() }
+    }
+
+    /// The words go into a new row only: not into an app, not onto the clipboard, and the first words stay.
+    @MainActor private func sendAgain(_ ids: [UUID], from entryId: String?) async {
+        guard !ids.isEmpty, recordingsBeingRecovered.isDisjoint(with: ids) else { return }
+        recordingsBeingRecovered.formUnion(ids)
+        defer {
+            recordingsBeingRecovered.subtract(ids)
+            chatPanel.reloadKeptRecordings()
+        }
+        do {
+            let text = try await KeptAudioStore.words(in: ids) {
+                try await Transcription(TranscriptionRequest.current(), live: false).text(of: $0)
+            }
+            vflog("kept-audio: sent \(ids.count) recording(s) again, \(text.count) characters")
+            if text.isEmpty { return replyBubble.showTransient("didn't catch any speech") }
+            chatPanel.addSentAgain(text: text, audio: ids, from: entryId)
+            replyBubble.showTransient("sent again: the new words are in your Inbox", seconds: 5)
+        } catch {
+            vflog("kept-audio: not sent again: \(error)")
+            replyBubble.showTransient("\(TranscriptionFailure.message(of: error)). The recording is kept",
+                                      seconds: 8, isError: true)
+        }
+    }
+
+    private func showAudioState() {
+        chatPanel?.showAudio(playing: playingRecording, sending: recordingsBeingRecovered)
     }
 
     @MainActor private func recoverRecording(_ recording: PendingRecording) async {
@@ -2511,7 +2566,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             let text = try await Transcription(TranscriptionRequest.current(), live: false).text(of: pcm)
             if text.isEmpty {
-                PendingAudioStore.mark(.empty, runId: recording.id)
+                KeptAudioStore.keep(runId: recording.id)
             } else {
                 let screenshot = recording.screenshot.flatMap { try? Data(contentsOf: $0) }
                     .flatMap(CaptureStore.saveScreenshot)
@@ -2519,8 +2574,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     text: text, time: Self.timestamp(recording.recordedAt),
                     timestamp: ISO8601DateFormatter().string(from: recording.recordedAt),
                     destination: .kept, seen: false, capability: .dictate,
-                    attachments: screenshot.map { [$0] } ?? [])
-                PendingAudioStore.remove(runId: recording.id)
+                    attachments: screenshot.map { [$0] } ?? [], audio: [recording.id])
+                KeptAudioStore.keep(runId: recording.id)
                 replyBubble.showTransient("recovered a recording into your Inbox", seconds: 5)
             }
             vflog("pending-audio: \(recording.id) \(text.isEmpty ? "has no speech" : "recovered into the Inbox")")
@@ -2529,6 +2584,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             vflog("pending-audio: \(recording.id) still not transcribed: \(error)")
         }
         showUndeliveredRecordings()
+        chatPanel.reloadKeptRecordings()
     }
 
     private func stopRecordingPlayback() {
@@ -2537,12 +2593,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         playingRecording = nil
     }
 
-    private func playPendingRecording(_ id: UUID) {
+    private func playRecordings(_ ids: [UUID]) {
+        guard let id = ids.first else { return }
         if let current = playingRecording {
             stopRecordingPlayback()
             if current == id { return }
         }
-        guard let pcm = PendingAudioStore.pcm(runId: id), !pcm.isEmpty else {
+        let pcm = ids.compactMap { PendingAudioStore.pcm(runId: $0) ?? KeptAudioStore.pcm(runId: $0) }.reduce(Data(), +)
+        guard !pcm.isEmpty else {
             replyBubble.showTransient("That recording can't be played", seconds: 4, isError: true)
             return
         }
@@ -2671,7 +2729,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             run.drawing = nil
             run.phase = .failed
             captureRuns[id] = run
-            if PendingAudioStore.pcm(runId: id) != nil { PendingAudioStore.mark(.empty, runId: id) }
+            if !run.transcriptionFailed {
+                KeptAudioStore.keep(runId: id)
+                chatPanel.reloadKeptRecordings()
+            }
             if !run.pressedWithChord { replyBubble.showTransient("didn't catch any speech") }
             settleIdleState()
             deliverWaitingCaptures()
@@ -2683,7 +2744,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // word, no paste. The entry resurfaces as new (fresh timestamp,
         // unseen, top of the list).
         if let appendEntryId = run.appendEntryId {
-            chatPanel.appendDictation(entryId: appendEntryId, text: note)
+            chatPanel.appendDictation(entryId: appendEntryId, text: note, audio: [id])
             replyBubble.showTransient("added to your dictation")
             finishDelivery(id)
             return
@@ -2794,7 +2855,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         chatPanel.addDictation(
             text: historyText, time: Self.timestamp(), destination: destination, seen: seen,
             capability: run.capability, attachments: attachmentPaths,
-            captureId: run.continuousSummary?.id)
+            captureId: run.continuousSummary?.id, audio: run.transcriptionFailed ? [] : [id])
         finishDelivery(id)
     }
 
@@ -2802,7 +2863,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let run = captureRuns[id] else { return }
         captureRuns[id]?.phase = .delivered
         captureRuns[id]?.drawing = nil
-        if !run.transcriptionFailed { PendingAudioStore.remove(runId: id) }
+        if !run.transcriptionFailed {
+            KeptAudioStore.keep(runId: id)
+            chatPanel.reloadKeptRecordings()
+        }
         if let releasedAt = run.releasedAt {
             vflog("capture \(id) delivered \(Int(Date().timeIntervalSince(releasedAt) * 1000)) ms after release")
         }

@@ -484,6 +484,30 @@ do {
 }
 
 do {
+    let first = UUID(), continued = UUID()
+    for (id, segments) in [(first, 1), (continued, 3)] {
+        PendingAudioStore.save(pcm: spoken(Array(segmentSeconds.prefix(segments))).pcm, runId: id)
+        KeptAudioStore.keep(runId: id, days: 30)
+    }
+    let request = use(.openRouter)
+    func sendAgain() -> Result<String, String> {
+        outcome {
+            try await KeptAudioStore.words(in: [first, continued]) {
+                try await Transcription(request, live: false).text(of: $0)
+            }
+        }
+    }
+    StubHTTP.reset(wordsReply)
+    let text = sendAgain()
+    expect(text == .success("Alpha.\n\nAlpha. Bravo. Charlie."), "kept audio is transcribed again, in the order it was spoken: \(text)")
+    StubHTTP.reset { _ in (401, #"{"error":{"message":"nope"}}"#) }
+    if case .success(let text) = sendAgain() { expect(false, "a refused key must fail, got \(text)") }
+    expect(KeptAudioStore.pcm(runId: first) != nil && KeptAudioStore.pcm(runId: continued) != nil,
+           "a failed Send again keeps the audio")
+    KeptAudioStore.remove([first, continued])
+}
+
+do {
     let request = use(.openRouter)
     StubHTTP.reset { call in heardSegments(call) == [1] ? (401, #"{"error":{"message":"nope"}}"#) : wordsReply(call) }
     StubHTTP.delay = { call in heardSegments(call) == [1] ? 0.5 : nil }

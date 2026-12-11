@@ -62,6 +62,9 @@ final class CloudSyncBridge {
     func installHooks() {
         lastPreferences = Dictionary(uniqueKeysWithValues: preferenceEdits().map { ($0.recordId, $0.payload!) })
         DictationsView.onPersist = { [weak self] in self?.captureDictations($0) }
+        DictationsView.onDelete = { [weak self] id in
+            self?.capture([CloudLocalEdit(collection: .dictations, recordId: id, payload: nil)])
+        }
         AssistantHistoryStore.shared.onPersist = { [weak self] in self?.captureConversations($0) }
         AssistantHistoryStore.shared.onDelete = { [weak self] id in
             self?.capture([CloudLocalEdit(collection: .threads, recordId: id, payload: nil)])
@@ -278,6 +281,7 @@ final class CloudSyncBridge {
             guard selection.included.dictations, let partition = selection.partition, let store else { return }
             let state = try store.state(partition)
             var local = DictationsView.recentEntries(limit: Int.max)
+            var deleted: [HistoryEntry] = []
             for row in state.records.values where row.collection == .dictations {
                 guard try store.sourceBelongsTo(partition, collection: row.collection, id: row.recordId) else { continue }
                 let index = local.firstIndex { $0.id == row.recordId }
@@ -294,13 +298,14 @@ final class CloudSyncBridge {
                             destination: CaptureDestination(rawValue: payload.destination ?? "kept"), seen: false))
                     }
                 } else if row.remote?.deletedAt != nil, row.pending.isEmpty, row.conflicts.isEmpty, let index {
-                    local.remove(at: index)
+                    deleted.append(local.remove(at: index))
                 }
             }
             local.sort { ($0.timestamp ?? $0.time) > ($1.timestamp ?? $1.time) }
             projecting = true
             defer { projecting = false }
             DictationsView.projectPortableEntries(local)
+            DictationsView.releaseAudio(of: deleted, stillIn: local)
         }
     }
 

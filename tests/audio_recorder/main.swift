@@ -77,17 +77,6 @@ do {
         PendingAudioStore.save(pcm: audio, runId: id, root: root)
         PendingAudioStore.mark(.failed("offline"), runId: id, root: root)
     }
-    let oldEmpties = (0..<(PendingAudioStore.emptyLimit + 5)).map { _ in UUID() }
-    for (index, id) in oldEmpties.enumerated() {
-        PendingAudioStore.save(pcm: audio, runId: id, root: root)
-        let wav = PendingAudioStore.directory(root: root).appendingPathComponent("\(id.uuidString).wav")
-        try! FileManager.default.setAttributes(
-            [.modificationDate: Date().addingTimeInterval(Double(index - 1_000) * 60)], ofItemAtPath: wav.path)
-        PendingAudioStore.mark(.empty, runId: id, root: root)
-    }
-    let newestEmpty = UUID()
-    PendingAudioStore.save(pcm: audio, runId: newestEmpty, root: root)
-    PendingAudioStore.mark(.empty, runId: newestEmpty, root: root)
     let interrupted = UUID()
     PendingAudioStore.save(pcm: audio, runId: interrupted, root: root)
     PendingAudioStore.attach(screenshot: Data("png".utf8), runId: interrupted, root: root)
@@ -96,9 +85,6 @@ do {
     let kept = PendingAudioStore.recordings(root: root)
     expect(Set(kept.filter { $0.status == .failed("offline") }.map(\.id)) == Set(failed),
            "a recording that was not delivered must never be deleted automatically")
-    let empties = Set(kept.filter { $0.status == .empty }.map(\.id))
-    expect(empties == Set(oldEmpties.suffix(PendingAudioStore.emptyLimit - 1) + [newestEmpty]),
-           "recordings without speech are capped by dropping the oldest, never the newest")
     let waiting = kept.filter { $0.status == .waiting }
     expect(waiting.map(\.id) == [interrupted] && waiting[0].screenshot != nil && waiting[0].seconds == 1,
            "a recording interrupted by a quit is found again with its screenshot")
@@ -106,7 +92,88 @@ do {
     PendingAudioStore.remove(runId: interrupted, root: root)
     let left = (try? FileManager.default.contentsOfDirectory(atPath: PendingAudioStore.directory(root: root).path)) ?? []
     expect(!left.contains { $0.hasPrefix(interrupted.uuidString) || $0.hasSuffix("png") },
-           "a delivered recording leaves no files, and a screenshot without a recording is not kept")
+           "a removed recording leaves no files, and a screenshot without a recording is not kept")
+}
+
+do {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("vf-kept-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let root = VoiceFlowPaths(environment: [VoiceFlowPaths.configRootEnvironmentKey: folder.path])
+    let audio = pcm([Int16](repeating: 500, count: 16_000))
+    let day: TimeInterval = 86_400
+    let now = Date()
+    func record(daysAgo: Double) -> UUID {
+        let id = UUID()
+        PendingAudioStore.save(pcm: audio, runId: id, root: root)
+        let wav = PendingAudioStore.directory(root: root).appendingPathComponent("\(id.uuidString).wav")
+        try! FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-daysAgo * day)], ofItemAtPath: wav.path)
+        return id
+    }
+    func mode(_ url: URL) -> Int {
+        (try! FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as! NSNumber).intValue & 0o777
+    }
+    func keptIDs() -> Set<UUID> { Set(KeptAudioStore.recordings(root: root).map(\.id)) }
+
+    let delivered = record(daysAgo: 0)
+    KeptAudioStore.keep(runId: delivered, days: 30, root: root)
+    expect(KeptAudioStore.pcm(runId: delivered, root: root) == audio, "the audio survives its delivery")
+    let stored = KeptAudioStore.recordings(root: root)
+    expect(stored.map(\.seconds) == [1] && stored[0].bytes == 32_044, "kept audio knows its length and its size")
+    expect(mode(KeptAudioStore.directory(root: root)) == 0o700 && mode(PendingAudioStore.directory(root: root)) == 0o700
+           && mode(KeptAudioStore.directory(root: root).appendingPathComponent("\(delivered.uuidString).wav")) == 0o600,
+           "only this user can read the audio")
+    expect(PendingAudioStore.interrupted(delivered: [], days: 30, root: root).isEmpty,
+           "recovery never sends a delivered recording again")
+
+    let quit = record(daysAgo: 0), savedButNotPutAway = record(daysAgo: 0)
+    let recovered = PendingAudioStore.interrupted(delivered: [savedButNotPutAway], days: 30, root: root)
+    expect(recovered.map(\.id) == [quit], "a quit after the words were saved does not deliver them twice")
+    expect(keptIDs() == [delivered, savedButNotPutAway], "that recording is kept like any delivered one")
+
+    let failed = record(daysAgo: 400)
+    PendingAudioStore.mark(.failed("offline"), runId: failed, root: root)
+    let almost = record(daysAgo: 29.9), tooOld = record(daysAgo: 30.1)
+    for id in [almost, tooOld] { KeptAudioStore.keep(runId: id, days: 30, root: root) }
+    expect(KeptAudioStore.expire(days: 30, now: now, root: root) == 1 && keptIDs().contains(almost)
+           && !keptIDs().contains(tooOld), "kept audio goes away after 30 days from the recording, not before")
+    expect(KeptAudioStore.expire(days: 30, now: now, root: root) == 0, "a second cleanup finds nothing to do")
+    KeptAudioStore.remove(KeptAudioStore.recordings(root: root).map(\.id), root: root)
+    expect(keptIDs().isEmpty, "Delete all leaves no kept audio")
+    expect(PendingAudioStore.recordings(root: root).map(\.id).contains(failed)
+           && PendingAudioStore.pcm(runId: failed, root: root) == audio,
+           "no cleanup touches a recording that was not delivered")
+
+    let unwanted = record(daysAgo: 0)
+    KeptAudioStore.keep(runId: unwanted, days: 0, root: root)
+    expect(keptIDs().isEmpty && PendingAudioStore.pcm(runId: unwanted, root: root) == nil,
+           "with Don't keep, the audio goes away when the words are delivered")
+}
+
+do {
+    // The files as version 02869cc wrote them.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("vf-upgrade-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let pending = folder.appendingPathComponent("pending-audio")
+    try! FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+    let audio = pcm([Int16](repeating: 500, count: 16_000))
+    let wav = PendingAudioStore.wavData(pcm: audio, sampleRate: 16_000)
+    func old(_ status: String?) -> UUID {
+        let id = UUID()
+        try! wav.write(to: pending.appendingPathComponent("\(id.uuidString).wav"))
+        if let status { try! Data(status.utf8).write(to: pending.appendingPathComponent("\(id.uuidString).json")) }
+        return id
+    }
+    let waiting = old(nil), failed = old(#"{"failed":{"_0":"offline"}}"#), silent = old(#"{"empty":{}}"#)
+    let root = VoiceFlowPaths(environment: [VoiceFlowPaths.configRootEnvironmentKey: folder.path])
+    expect(PendingAudioStore.interrupted(delivered: [], days: 30, root: root).map(\.id) == [waiting],
+           "after an update an interrupted recording is still sent")
+    let left = PendingAudioStore.recordings(root: root)
+    expect(Set(left.map(\.id)) == [waiting, failed] && left.first { $0.id == failed }?.status == .failed("offline"),
+           "after an update a failed recording still waits for Send again")
+    expect(KeptAudioStore.recordings(root: root).map(\.id) == [silent]
+           && KeptAudioStore.pcm(runId: silent, root: root) == audio,
+           "a recording without speech moves to the kept audio")
 }
 
 do {

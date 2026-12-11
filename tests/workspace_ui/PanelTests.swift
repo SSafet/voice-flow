@@ -122,6 +122,8 @@ func runPanelTests() {
            "entering another row clears the previous row's hover")
     pastedCard.setHovered(false)
 
+    runKeptAudioTests(panel)
+
     inbox.select(.failed)
     panel.setUndeliveredRecordings([])
     inbox.layoutSubtreeIfNeeded()
@@ -176,4 +178,141 @@ func runPanelTests() {
                     "Permissions…", "Settings…", "Quit Voice Flow"],
            "the menu bar keeps only status, open, annotate, pair, permissions, settings and quit, got \(menu)")
     print("PASS: panel routes, FLORA list, inbox filters, recording recovery, copy, settings groups and menu")
+}
+
+private func runKeptAudioTests(_ panel: ChatPanel) {
+    let inbox = panel.qaInboxView
+    func keepAudio(daysAgo: Double = 0) -> UUID {
+        let id = UUID()
+        PendingAudioStore.save(pcm: Data(count: 32_000), runId: id)
+        try! FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-daysAgo * 86_400)],
+            ofItemAtPath: PendingAudioStore.directory().appendingPathComponent("\(id.uuidString).wav").path)
+        KeptAudioStore.keep(runId: id, days: 30)
+        panel.reloadKeptRecordings()
+        return id
+    }
+    func card(_ text: String) -> InboxCard? {
+        descendants(of: inbox).compactMap { $0 as? InboxCard }.first { $0.textLabel?.stringValue == text }
+    }
+    func texts() -> [String] { DictationsView.recentEntries(limit: .max).map(\.text) }
+
+    let spoken = UUID(), heard = keepAudio()
+    panel.addDictation(text: "First try at the words", time: "11:00", destination: .pasted, audio: [heard])
+    panel.addDictation(text: "Words from the phone", time: "11:01", destination: .kept, seen: true)
+    panel.addDictation(text: "Words whose audio is gone", time: "11:02", destination: .pasted, audio: [spoken])
+    expect(card("Words from the phone")?.playButton == nil && card("Words whose audio is gone")?.playButton == nil,
+           "a row without its audio on this Mac offers no Play or Send again")
+    var played: [UUID] = [], sent: ([UUID], String?)?
+    panel.onPlayAudio = { played = $0 }
+    panel.onSendAudioAgain = { sent = ($0, $1) }
+    guard let row = card("First try at the words"), let play = row.playButton, let again = row.sendAgainButton else {
+        return expect(false, "a row with its audio offers Play and Send again")
+    }
+    expect(play.isHidden && again.isHidden, "the row stays plain until the pointer is on it")
+    row.setHovered(true)
+    inbox.layoutSubtreeIfNeeded()
+    expect(!play.isHidden && !again.isHidden && row.hoverAction?.isHidden == false, "a hovered row shows its actions")
+    let textEnd = row.textLabel!.convert(row.textLabel!.bounds, to: row).maxX
+    expect(textEnd <= play.convert(play.bounds, to: row).minX && row.textLabel!.bounds.width > 60,
+           "the words end before the actions and stay readable, got width \(row.textLabel!.bounds.width)")
+    play.performClick(nil)
+    again.performClick(nil)
+    let firstID = DictationsView.recentEntries(limit: .max).first { $0.text == "First try at the words" }?.id
+    expect(played == [heard] && sent?.0 == [heard] && sent?.1 == firstID, "Play and Send again use that row's recording")
+    panel.showAudio(playing: heard, sending: [heard])
+    row.setHovered(false)
+    expect(play.title == "Stop" && again.title == "Sending…" && !again.isEnabled && !play.isHidden,
+           "the row says what is going on, also without the pointer")
+    panel.showAudio(playing: nil, sending: [])
+    expect(play.title == "Play" && again.isEnabled && play.isHidden, "the row goes back to plain")
+
+    panel.addSentAgain(text: "Second try at the words", audio: [heard], from: firstID)
+    expect(texts().first == "Second try at the words" && texts().contains("First try at the words"),
+           "Send again puts the new words in a new row on top and keeps the first ones")
+    expect(card("Second try at the words")?.sentAgainLabel?.stringValue == "Sent again"
+           && card("First try at the words")?.sentAgainLabel == nil, "only the new row is marked as sent again")
+
+    let second = DictationsView.recentEntries(limit: 1)[0]
+    inbox.deleteEntry(id: second.id!)
+    expect(!texts().contains("Second try at the words") && KeptAudioStore.pcm(runId: heard) != nil,
+           "audio that another row still uses stays")
+    inbox.deleteEntry(id: firstID!)
+    expect(!texts().contains("First try at the words") && KeptAudioStore.pcm(runId: heard) == nil,
+           "deleting a row deletes its audio")
+
+    let silent = keepAudio()
+    expect(!descendants(of: inbox).contains { ($0 as? NSButton)?.identifier?.rawValue == silent.uuidString },
+           "a recording without words is not pinned on top")
+    inbox.select(.wordless)
+    inbox.layoutSubtreeIfNeeded()
+    var deleted: [UUID] = []
+    sent = nil
+    played = []
+    panel.onDeleteAudio = { deleted = $0 }
+    let buttons = descendants(of: inbox).compactMap { $0 as? PanelButton }
+    expect(buttons.map(\.label) == ["▶ Play", "Send again", "Delete"], "No words offers Play, Send again and Delete")
+    buttons.forEach { $0.performClick(nil) }
+    expect(played == [silent] && sent?.0 == [silent] && sent?.1 == nil && deleted == [silent],
+           "a recording without words can be heard, sent again and deleted")
+    KeptAudioStore.remove([silent])
+    inbox.select(.all)
+
+    let old = keepAudio(daysAgo: 29)
+    panel.addDictation(text: "Old words with audio", time: "08:00", destination: .pasted, audio: [old])
+    panel.addDictation(text: "Old words without audio", time: "08:01", destination: .pasted)
+    for index in 0..<260 { panel.addDictation(text: "Filler \(index)", time: "12:00", destination: .pasted) }
+    expect(texts().contains("Old words with audio") && !texts().contains("Old words without audio") && texts().count == 201,
+           "a row stays past the history limit while its audio is kept, got \(texts().count) rows")
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 440, height: 380),
+                          styleMask: [.borderless], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    let frame = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 380))
+    window.contentView = frame
+    frame.addSubview(inbox)
+    inbox.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        inbox.topAnchor.constraint(equalTo: frame.topAnchor), inbox.bottomAnchor.constraint(equalTo: frame.bottomAnchor),
+        inbox.leadingAnchor.constraint(equalTo: frame.leadingAnchor), inbox.trailingAnchor.constraint(equalTo: frame.trailingAnchor),
+    ])
+    frame.layoutSubtreeIfNeeded()
+    expect(card("Old words with audio") == nil, "the list starts with its newest page only")
+    let scroll = descendants(of: inbox).compactMap { $0 as? NSScrollView }.first!
+    for _ in 0..<6 {
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.documentView!.frame.height - 100))
+        frame.layoutSubtreeIfNeeded()
+    }
+    expect(card("Old words with audio")?.playButton != nil, "scrolling down reaches the oldest row that has audio")
+    KeptAudioStore.remove([old])
+    panel.addDictation(text: "One more", time: "12:01", destination: .pasted)
+    expect(!texts().contains("Old words with audio"), "the row goes once its audio is gone")
+    inbox.removeFromSuperview()
+    inbox.translatesAutoresizingMaskIntoConstraints = true
+    inbox.frame = NSRect(x: 0, y: 0, width: 440, height: 380)
+
+    let store = SettingsStore(liveProbes: false)
+    _ = keepAudio()
+    let undelivered = UUID()
+    PendingAudioStore.save(pcm: Data(count: 32_000), runId: undelivered)
+    PendingAudioStore.mark(.failed("offline"), runId: undelivered)
+    store.reloadKeptAudio()
+    expect(KeptAudioRows.summary(store.keptAudio) == "1 recording · 32 KB", "Settings says how much audio is kept")
+    store.deleteKeptAudio()
+    expect(KeptAudioStore.recordings().isEmpty && PendingAudioStore.pcm(runId: undelivered) != nil,
+           "Delete all deletes kept audio and no recording that was not delivered")
+    PendingAudioStore.remove(runId: undelivered)
+    _ = keepAudio(daysAgo: 10)
+    store.setKeepAudioDays(7)
+    expect(KeptAudioStore.recordings().isEmpty && UserSettings.shared.keepAudioDays == 7, "a shorter time applies at once")
+    store.setKeepAudioDays(30)
+
+    let history = VoiceFlowPaths.shared.file("dictations.json")
+    let broken = Data("[{\"text\":\"cut off".utf8)
+    try! broken.write(to: history)
+    inbox.reloadSavedEntries()
+    panel.addDictation(text: "After the accident", time: "14:00", destination: .pasted)
+    let aside = try! FileManager.default.contentsOfDirectory(at: VoiceFlowPaths.shared.configRoot, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("dictations.unreadable-") }
+    expect(aside.count == 1 && (try? Data(contentsOf: aside[0])) == broken && texts() == ["After the accident"],
+           "a history that cannot be read is put aside, and the next dictation does not overwrite it")
 }
