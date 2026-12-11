@@ -8,3 +8,4 @@ Each entry follows the template in the `decision-ledger` skill. `Enforced by` na
 | --- | --- |
 | Mac frontend (pill, read-aloud reader, panel) | `mac-frontend.md` |
 | Dictation (transcription providers, long recordings) | `dictation.md` |
+| Android companion (what it mirrors from the Mac, what stays out) | `android.md` |
