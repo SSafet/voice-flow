@@ -5,6 +5,7 @@ import java.io.File
 sealed class QueueEvent {
     data class Transcribed(val item: QueueItem, val text: String) : QueueEvent()
     data class Failed(val item: QueueItem, val reason: String) : QueueEvent()
+    data class Stopped(val item: QueueItem) : QueueEvent()
     data class Offline(val item: QueueItem, val pendingCount: Int) : QueueEvent()
     data class MissingKey(val pendingCount: Int) : QueueEvent()
 }
@@ -15,7 +16,7 @@ object DictationProcessor {
         claimer: QueueClaimer,
         config: DictationConfig?,
         predicate: (QueueItem) -> Boolean,
-        transcribe: (File, QueueItem, DictationConfig) -> String,
+        transcribe: (File, QueueItem, DictationConfig, Sending) -> String,
         onEvent: (QueueEvent) -> Unit,
     ) {
         val candidates = repository.queue().filter { it.status == QueueStatus.PENDING && predicate(it) }
@@ -26,7 +27,7 @@ object DictationProcessor {
             return
         }
         for (snapshot in candidates) {
-            if (!claimer.tryClaim(snapshot.id)) continue
+            val sending = claimer.tryClaim(snapshot.id) ?: continue
             try {
                 val current = repository.queue().firstOrNull { it.id == snapshot.id } ?: continue
                 if (current.status != QueueStatus.PENDING) continue
@@ -36,7 +37,11 @@ object DictationProcessor {
                     continue
                 }
                 val text = try {
-                    transcribe(file, current, config)
+                    sending.run { transcribe(file, current, config, sending) }
+                } catch (_: SendingStopped) {
+                    repository.markFailed(current.id, SendingStopped.MESSAGE)
+                    onEvent(QueueEvent.Stopped(current))
+                    return
                 } catch (e: Net.HttpError) {
                     val reason = Transcriber.humanError(config.provider, e)
                     repository.markFailed(current.id, reason)

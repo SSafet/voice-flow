@@ -25,8 +25,10 @@ object Net {
         timeoutMs: Int = 90_000,
         connectTimeoutMs: Int = 15_000,
         deadlineMs: Long? = null,
+        sending: Sending? = null,
     ): JSONObject {
         val conn = URL(url).openConnection() as HttpURLConnection
+        sending?.opened(conn)
         conn.requestMethod = "POST"
         conn.connectTimeout = connectTimeoutMs
         conn.instanceFollowRedirects = false
@@ -47,6 +49,7 @@ object Net {
         } finally {
             alarm?.cancel(false)
             conn.disconnect()
+            sending?.closed(conn)
         }
     }
 
@@ -104,6 +107,7 @@ object Net {
         fileField: String,
         mimeType: String,
         headers: Map<String, String>,
+        sending: Sending? = null,
     ): JSONObject {
         val boundary = "voiceflow-${UUID.randomUUID().toString().replace("-", "")}"
         val out = ByteArrayOutputStream()
@@ -123,6 +127,7 @@ object Net {
         line("--$boundary--")
 
         val conn = URL(url).openConnection() as HttpURLConnection
+        sending?.opened(conn)
         conn.requestMethod = "POST"
         conn.connectTimeout = 15_000
         conn.instanceFollowRedirects = false
@@ -135,6 +140,7 @@ object Net {
             return readResponse(conn)
         } finally {
             conn.disconnect()
+            sending?.closed(conn)
         }
     }
 

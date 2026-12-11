@@ -39,56 +39,108 @@ class SyncAndDiscoveryTest {
         assertFalse("10.10.10.56" in lan)
     }
 
+    private class MemorySettings(vararg stored: Pair<String, Any>) : SyncedSettings {
+        val values = mutableMapOf(*stored)
+        override fun string(name: String) = values[name] as String?
+        override fun put(name: String, value: String) { values[name] = value }
+        override fun put(name: String, value: Boolean) { values[name] = value }
+        override fun put(name: String, value: Float) { values[name] = value }
+    }
+
+    private fun macResponse(dictation: String = "openrouter", model: String = "openai/gpt-transcribe") = JSONObject()
+        .put("vocabulary", JSONArray(listOf("Pantrella", "FLORA")))
+        .put("agent_model", "anthropic/claude-sonnet-5")
+        .put("dictation_provider", dictation)
+        .put("dictation_model", model)
+        .put("dictation_drop_fillers", true)
+        .put("speech_provider", "gemini")
+        .put("gemini_speech_model", "google/gemini-3.8-flash-tts")
+        .put("gemini_speech_voice", "Puck")
+
+    private fun sync(
+        response: JSONObject,
+        settings: MemorySettings,
+        keys: MutableMap<String, String> = mutableMapOf(),
+    ) = SyncSettingsApplicator.apply(response, keys::get, { name, key -> keys[name] = key }, settings)
+
     @Test
-    fun syncSettingsApplicatorAdoptsRotatedKeysAndMapsMacParity() {
-        val storedKeys = mutableMapOf(
-            Keys.OPENAI to "sk-old-openai",
-            Keys.AGENT to "sk-or-old-key",
-        )
-        val storedStrings = mutableMapOf<String, String>()
-        val storedBools = mutableMapOf<String, Boolean>()
+    fun aSyncBringsTheMacsKeysAndSettings() {
+        val keys = mutableMapOf(Keys.OPENAI to "sk-old-openai", Keys.AGENT to "sk-or-old-key")
+        val settings = MemorySettings()
+        val served = JSONObject().put("openai", "sk-new-openai").put("agent", "sk-or-rotated-key")
 
-        val response = JSONObject()
-            .put("keys", JSONObject().put("openai", "sk-new-openai").put("agent", "sk-or-rotated-key"))
-            .put("vocabulary", JSONArray(listOf("Pantrella", "FLORA")))
-            .put("agent_model", "anthropic/claude-sonnet-5")
-            .put("dictation_provider", "soniox")
-            .put("dictation_model", "stt-rt-v6")
-            .put("dictation_drop_fillers", true)
-            .put("speech_provider", "gemini")
-            .put("gemini_speech_model", "google/gemini-3.8-flash-tts")
-            .put("gemini_speech_voice", "Puck")
+        sync(macResponse(model = "google/gemini-3.5-transcribe").put("keys", served), settings, keys)
 
-        SyncSettingsApplicator.apply(
-            response = response,
-            readKey = { storedKeys[it] },
-            saveKey = { k, v -> storedKeys[k] = v },
-            putString = { k, v -> storedStrings[k] = v },
-            putBoolean = { k, v -> storedBools[k] = v },
-        )
-
-        assertEquals("sk-new-openai", storedKeys[Keys.OPENAI])
-        assertEquals("sk-or-rotated-key", storedKeys[Keys.AGENT])
-        assertEquals("openrouter", storedStrings["dictation_provider"])
-        assertEquals("openai/gpt-transcribe", storedStrings["dictation_model"])
-        assertEquals(true, storedBools["dictation_drop_fillers"])
-        assertEquals("google/gemini-3.8-flash-tts", storedStrings["gemini_speech_model"])
-        assertEquals("Puck", storedStrings["gemini_speech_voice"])
+        assertEquals(mapOf(Keys.OPENAI to "sk-new-openai", Keys.AGENT to "sk-or-rotated-key"), keys)
+        assertEquals("openrouter", settings.values["dictation_provider"])
+        assertEquals("google/gemini-3.5-transcribe", settings.values["dictation_model"])
+        assertEquals(true, settings.values["dictation_drop_fillers"])
+        assertEquals("""["Pantrella","FLORA"]""", settings.values["vocabulary"])
+        assertEquals("google/gemini-3.8-flash-tts", settings.values["gemini_speech_model"])
+        assertEquals("Puck", settings.values["gemini_speech_voice"])
     }
 
     @Test
-    fun syncSettingsApplicatorDoesNotWipeExistingKeysWhenBlankServed() {
-        val storedKeys = mutableMapOf(Keys.AGENT to "sk-or-keep")
-        val response = JSONObject().put("keys", JSONObject().put("agent", "").put("openai", "   "))
+    fun blankServedKeysLeaveThePhonesKeysAlone() {
+        val keys = mutableMapOf(Keys.AGENT to "sk-or-keep")
+        sync(JSONObject().put("keys", JSONObject().put("agent", "").put("openai", "   ")), MemorySettings(), keys)
+        assertEquals(mapOf(Keys.AGENT to "sk-or-keep"), keys)
+    }
 
-        SyncSettingsApplicator.apply(
-            response = response,
-            readKey = { storedKeys[it] },
-            saveKey = { k, v -> storedKeys[k] = v },
-            putString = { _, _ -> },
-            putBoolean = { _, _ -> },
-        )
+    @Test
+    fun speedAndStyleComeFromTheMac() {
+        val settings = MemorySettings()
+        sync(macResponse().put("tts_speed", 1.3).put("tts_instructions", "Slow and warm."), settings)
+        assertEquals(1.3f, settings.values["tts_speed"])
+        assertEquals("Slow and warm.", settings.values["tts_instructions"])
+    }
 
-        assertEquals("sk-or-keep", storedKeys[Keys.AGENT])
+    @Test
+    fun aMacWithoutTheNewFieldsLeavesThePhonesSpeedAndStyle() {
+        val settings = MemorySettings("tts_speed" to 1.6f, "tts_instructions" to "Mine")
+        sync(macResponse(), settings)
+        assertEquals(1.6f, settings.values["tts_speed"])
+        assertEquals("Mine", settings.values["tts_instructions"])
+    }
+
+    @Test
+    fun aChoiceMadeOnThePhoneStaysUntilTheMacChangesThatSetting() {
+        val settings = MemorySettings()
+        sync(macResponse().put("tts_speed", 1.0), settings)
+        settings.put("gemini_speech_voice", "Kore")
+        settings.put("tts_speed", 1.4f)
+
+        sync(macResponse().put("tts_speed", 1.0), settings)
+        assertEquals("Kore", settings.values["gemini_speech_voice"])
+        assertEquals(1.4f, settings.values["tts_speed"])
+
+        sync(macResponse().put("tts_speed", 1.2).put("gemini_speech_voice", "Zephyr"), settings)
+        assertEquals("Zephyr", settings.values["gemini_speech_voice"])
+        assertEquals(1.2f, settings.values["tts_speed"])
+    }
+
+    @Test
+    fun aProviderOnlyTheMacHasKeepsThePhonesOwnProviderAndModel() {
+        for (macOnly in listOf("soniox" to "stt-rt-v6", "local" to "on-device")) {
+            val settings = MemorySettings("dictation_provider" to "openai", "dictation_model" to "gpt-4o-mini-transcribe")
+            sync(macResponse(macOnly.first, macOnly.second), settings)
+            assertEquals("openai", settings.values["dictation_provider"])
+            assertEquals("gpt-4o-mini-transcribe", settings.values["dictation_model"])
+            assertEquals(macOnly.first, settings.values[SyncSettingsApplicator.MAC_DICTATION_PROVIDER])
+        }
+    }
+
+    @Test
+    fun aFreshPhoneWithASonioxMacDictatesWithOpenRouter() {
+        val settings = MemorySettings()
+        sync(macResponse("soniox", "stt-rt-v6"), settings)
+        val config = Transcriber.resolveConfig(
+            preferredProvider = DictationProvider.parse(settings.string("dictation_provider")),
+            preferredModel = settings.string("dictation_model"),
+            openRouterKey = "sk-or-key", openAiKey = null, vocabulary = emptyList(),
+            dropFillers = true, llmCleanupEnabled = false, openRouterModels = OpenRouterTranscriptionCatalog.builtIn,
+        )!!
+        assertEquals(DictationProvider.OPENROUTER, config.provider)
+        assertEquals("openai/gpt-transcribe", config.model)
     }
 }

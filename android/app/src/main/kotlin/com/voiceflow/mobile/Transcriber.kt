@@ -16,9 +16,15 @@ enum class DictationProvider(val wire: String, val label: String) {
     OPENAI("openai", "OpenAI");
 
     companion object {
-        fun parse(raw: String?): DictationProvider = when (raw?.lowercase()) {
-            "openai" -> OPENAI
-            else -> OPENROUTER
+        fun parse(raw: String?): DictationProvider = onPhone(raw) ?: OPENROUTER
+
+        /** Null for a provider only the Mac has, such as Soniox or its on-device models. */
+        fun onPhone(raw: String?): DictationProvider? = entries.firstOrNull { it.wire == raw?.lowercase() }
+
+        fun macLabel(raw: String): String = when (raw.lowercase()) {
+            "soniox" -> "Soniox"
+            "local" -> "its on-device model"
+            else -> onPhone(raw)?.label ?: raw
         }
     }
 }
@@ -221,15 +227,23 @@ object Transcriber {
         openAiBaseUrl: String = DEFAULT_OPENAI_BASE_URL,
         retryDelayMs: Long = 400L,
         deadlineMs: (audioMs: Long) -> Long = ::pieceDeadlineMs,
+        sending: Sending? = null,
     ): String {
         val raw = when (config.provider) {
-            DictationProvider.OPENROUTER -> transcribeOpenRouter(audio, config, openRouterBaseUrl, retryDelayMs, deadlineMs)
-            DictationProvider.OPENAI -> sendWithTransientRetry(retryDelayMs) { transcribeOpenAi(audio, config, openAiBaseUrl) }
+            DictationProvider.OPENROUTER ->
+                transcribeOpenRouter(audio, config, openRouterBaseUrl, retryDelayMs, deadlineMs, sending)
+            DictationProvider.OPENAI ->
+                sendWithTransientRetry(retryDelayMs) { transcribeOpenAi(audio, config, openAiBaseUrl, sending) }
         }
-        return finalizeTranscript(raw, config)
+        return finalizeTranscript(raw, config, openRouterBaseUrl, sending)
     }
 
-    fun finalizeTranscript(raw: String, config: DictationConfig, openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL): String {
+    fun finalizeTranscript(
+        raw: String,
+        config: DictationConfig,
+        openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL,
+        sending: Sending? = null,
+    ): String {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return ""
         if (trimmed.lowercase().trim('.', ',', '!', '?') in fillerOnly) return ""
@@ -237,7 +251,7 @@ object Transcriber {
         val afterFillers = if (config.dropFillers) FillerWords.remove(trimmed).trim() else trimmed
         if (afterFillers.isBlank()) return ""
         if (config.llmCleanupEnabled && !config.openRouterKey.isNullOrBlank()) {
-            return clean(afterFillers, config.openRouterKey, config.vocabulary, openRouterBaseUrl)
+            return clean(afterFillers, config.openRouterKey, config.vocabulary, openRouterBaseUrl, sending)
         }
         return afterFillers
     }
@@ -271,6 +285,7 @@ object Transcriber {
         baseUrl: String,
         retryDelayMs: Long,
         deadlineMs: (Long) -> Long,
+        sending: Sending?,
     ): String {
         val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
         fun send(piece: AudioPiece, keyterms: List<String>): String = sendWithTransientRetry(retryDelayMs) {
@@ -280,6 +295,7 @@ object Transcriber {
                 mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
                 timeoutMs = 90_000,
                 deadlineMs = piece.audioMs?.let(deadlineMs),
+                sending = sending,
             )
             if (!payload.has("text") || payload.isNull("text")) {
                 throw Net.HttpError(502, "OpenRouter returned an unreadable transcription response")
@@ -325,7 +341,7 @@ object Transcriber {
         }
     }
 
-    private fun transcribeOpenAi(audio: File, config: DictationConfig, baseUrl: String): String {
+    private fun transcribeOpenAi(audio: File, config: DictationConfig, baseUrl: String, sending: Sending?): String {
         val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
         val fields = mutableMapOf("model" to config.model, "response_format" to "json")
         if (config.vocabulary.isNotEmpty()) {
@@ -338,6 +354,7 @@ object Transcriber {
             "file",
             mimeType(audio),
             mapOf("Authorization" to "Bearer ${config.apiKey.trim()}"),
+            sending,
         )
         if (!payload.has("text") || payload.isNull("text")) {
             throw Net.HttpError(502, "OpenAI returned an unreadable transcription response")
@@ -363,6 +380,7 @@ object Transcriber {
         openRouterKey: String,
         vocabulary: List<String>,
         openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL,
+        sending: Sending? = null,
     ): String {
         if (raw.isBlank()) return ""
         val words = raw.trim().split(Regex("\\s+"))
@@ -393,6 +411,7 @@ object Transcriber {
                 url,
                 body,
                 mapOf("Authorization" to "Bearer ${openRouterKey.trim()}"),
+                sending = sending,
             ).optJSONArray("choices")?.optJSONObject(0)
                 ?.optJSONObject("message")?.optString("content")?.trim()
         } catch (_: Exception) {

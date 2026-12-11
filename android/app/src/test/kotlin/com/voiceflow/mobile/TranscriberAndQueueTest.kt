@@ -280,7 +280,7 @@ class TranscriberAndQueueTest {
                 claimer = QueueClaimer(),
                 config = config,
                 predicate = { true },
-                transcribe = { file, _, cfg ->
+                transcribe = { file, _, cfg, _ ->
                     Transcriber.transcribe(file, cfg, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0)
                 },
                 onEvent = { events.add(it) },
@@ -313,7 +313,7 @@ class TranscriberAndQueueTest {
                 claimer = claimer,
                 config = config,
                 predicate = { true },
-                transcribe = { _, _, _ ->
+                transcribe = { _, _, _, _ ->
                     transcribeCalls.incrementAndGet()
                     entered.countDown()
                     release.await(3, TimeUnit.SECONDS)
@@ -330,7 +330,7 @@ class TranscriberAndQueueTest {
                 claimer = claimer,
                 config = config,
                 predicate = { true },
-                transcribe = { _, _, _ ->
+                transcribe = { _, _, _, _ ->
                     transcribeCalls.incrementAndGet()
                     "duplicate"
                 },
@@ -418,7 +418,7 @@ class TranscriberAndQueueTest {
                     claimer = QueueClaimer(),
                     config = config,
                     predicate = { true },
-                    transcribe = { file, _, cfg ->
+                    transcribe = { file, _, cfg, _ ->
                         Transcriber.transcribe(file, cfg, openRouterBaseUrl = server.baseUrl, retryDelayMs = 0, deadlineMs = { 500L })
                     },
                     onEvent = { events.add(it) },
