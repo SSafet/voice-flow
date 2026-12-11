@@ -19,8 +19,6 @@ enum class HistoryFilter(val label: String, val emptyTitle: String, val emptyHin
     KEPT("Kept", "Nothing kept yet", "Ideas and quick captures stay here"),
     FAILED("Failed", "No failed recordings", "A recording that was not sent waits here");
 
-    val showsRecordings: Boolean get() = this != KEPT
-
     fun pick(all: List<DictationEntry>): List<DictationEntry> = when (this) {
         ALL -> all
         KEPT -> all.filter { it.kind == "kept" }
@@ -57,23 +55,20 @@ class RecordingCards(
                 ui.wrap(end = 8),
             )
         }
-        head.addView(ui.oneLine(ui.text("$state$length · $time", 14f, if (failed) Palette.accent else Palette.text, bold = true)))
+        head.addView(ui.oneLine(ui.text("$state$length · $time", 14f, if (failed) Palette.accent else Palette.text, bold = true)), ui.fill())
         card.addView(head)
-        if (!sending) {
-            card.addView(ui.text(item.error ?: "Waiting to transcribe", 13f, Palette.textDim).apply { setPadding(0, ui.dp(2), 0, 0) })
-        }
-
-        val actions = ui.row()
-        fun action(label: String, color: Int, fill: Int, run: (QueueItem) -> Unit) =
-            actions.addView(ui.pill(label, color, fill) { run(item) }, ui.wrap(end = 8))
         if (sending) {
-            action("Stop", Palette.text, Palette.cardHi, onStop)
+            head.addView(ui.pill("Stop", Palette.text, Palette.cardHi) { onStop(item) }, ui.wrap(start = 8))
         } else {
+            card.addView(ui.text(item.error ?: "Waiting to transcribe", 13f, Palette.textDim).apply { setPadding(0, ui.dp(2), 0, 0) })
+            val actions = ui.row()
+            fun action(label: String, color: Int, fill: Int, run: (QueueItem) -> Unit) =
+                actions.addView(ui.pill(label, color, fill) { run(item) }, ui.wrap(end = 8))
             action(if (isPlaying(item)) "Stop" else "Play", Palette.text, Palette.cardHi, onPlay)
             action("Send again", Palette.bg, Palette.accent, onSendAgain)
             action("Discard", Palette.red, Palette.cardHi, onDiscard)
+            card.addView(actions, ui.full(top = 9))
         }
-        card.addView(actions, ui.full(top = 9))
         return card
     }
 }
@@ -121,7 +116,11 @@ class HistoryPage(
         showChips()
         list.removeAllViews()
         val shown = filter.pick(entries).take(ROWS)
-        val waiting = if (filter.showsRecordings) recordings else emptyList()
+        val waiting = when (filter) {
+            HistoryFilter.ALL -> recordings
+            HistoryFilter.KEPT -> emptyList()
+            HistoryFilter.FAILED -> notSent()
+        }
         if (shown.isEmpty() && waiting.isEmpty()) {
             list.addView(ui.text(filter.emptyTitle, 15f).apply { gravity = Gravity.CENTER }, ui.full(top = 72))
             list.addView(ui.text(filter.emptyHint, 13f, Palette.textDim).apply { gravity = Gravity.CENTER }, ui.full(top = 4))
@@ -131,11 +130,14 @@ class HistoryPage(
         shown.forEach { list.addView(row(it), ui.full(bottom = 4)) }
     }
 
+    private fun notSent() = recordings.filterNot { Store.claims.isClaimed(it.id) }
+
     private fun showChips() {
         chips.removeAllViews()
+        val unsent = notSent().size
         for (option in HistoryFilter.entries) {
             val on = option == filter
-            val count = if (option == HistoryFilter.FAILED && recordings.isNotEmpty()) "  ${recordings.size}" else ""
+            val count = if (option == HistoryFilter.FAILED && unsent > 0) "  $unsent" else ""
             val color = if (on) Palette.bg else if (count.isNotEmpty()) Palette.accent else Palette.textDim
             chips.addView(ui.text(option.label + count, 13.5f, color, bold = on).apply {
                 gravity = Gravity.CENTER
@@ -144,7 +146,7 @@ class HistoryPage(
                 setPadding(ui.dp(15), 0, ui.dp(15), 0)
                 background = ui.ripple(ui.round(if (on) Palette.text else Palette.card, 18))
                 isSelected = on
-                contentDescription = "Show ${option.label}"
+                contentDescription = "Show ${option.label}$count"
                 setOnClickListener {
                     filter = option
                     refresh()

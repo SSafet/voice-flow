@@ -127,6 +127,8 @@ class QueueClaimer {
 
     fun isClaimed(id: String): Boolean = synchronized(claimed) { id in claimed }
 
+    fun anyClaimed(): Boolean = synchronized(claimed) { claimed.isNotEmpty() }
+
     /** True when the recording was being sent. The drain that sends it then keeps it as not sent. */
     fun stop(id: String): Boolean {
         val sending = synchronized(claimed) { claimed[id] } ?: return false

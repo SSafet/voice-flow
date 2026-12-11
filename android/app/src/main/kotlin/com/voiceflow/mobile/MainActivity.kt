@@ -2,7 +2,6 @@ package com.voiceflow.mobile
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -100,6 +99,9 @@ class MainActivity : Activity() {
     private lateinit var modeDictate: TextView
     private lateinit var modeIdea: TextView
     private lateinit var recordStatus: TextView
+    private lateinit var sendingWaves: WaveDotsView
+    private var sendingId: String? = null
+    @Volatile private var freshRecording: String? = null
     private lateinit var bubbleSwitch: Switch
     private lateinit var bubbleStatus: TextView
     private lateinit var lastCard: LinearLayout
@@ -117,6 +119,9 @@ class MainActivity : Activity() {
     private lateinit var chatInput: EditText
     private lateinit var chatMicButton: ImageView
     private lateinit var chatRecordingBar: LinearLayout
+    private lateinit var chatBarLabel: TextView
+    private lateinit var chatBarCancel: TextView
+    private lateinit var chatBarDone: TextView
     private lateinit var chatWaves: WaveDotsView
     private var chatMessagesShown = -1
     private lateinit var attachLabel: TextView
@@ -180,6 +185,7 @@ class MainActivity : Activity() {
         syncVisible = false
         syncGeneration++
         main.removeCallbacks(syncRefresh)
+        main.removeCallbacks(sendingWatch)
         pairing.stopDiscovery()
         pairingLoopRunning = false
     }
@@ -193,6 +199,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         main.removeCallbacks(syncRefresh)
+        main.removeCallbacks(sendingWatch)
         pairing.stopDiscovery()
         pairingLoopRunning = false
         if (recorder.isRecording) recorder.stopQuietly()
@@ -337,7 +344,7 @@ class MainActivity : Activity() {
         recordingCards = RecordingCards(
             context = this,
             isPlaying = { audioPlayer.activeId == it.id },
-            onStop = { item -> runBg(syncExecutor) { store.stopSending(Store.claims) { it.id == item.id } } },
+            onStop = { stopSending(it.id) },
             onPlay = ::playRecording,
             onSendAgain = ::sendAgain,
             onDiscard = ::discardRecording,
@@ -568,9 +575,16 @@ class MainActivity : Activity() {
             setTextColor(textDim)
             gravity = Gravity.CENTER
             textSize = 14f
-            setPadding(dp(24), dp(16), dp(24), 0)
         }
-        page.addView(recordStatus)
+        sendingWaves = WaveDotsView(this, WaveDotsStyle.strip).apply { visibility = View.GONE }
+        page.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(sendingWaves, Ui(context).wrap(end = 10))
+            addView(recordStatus)
+            setOnClickListener { sendingId?.let(::stopSending) }
+        })
 
         page.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
 
@@ -673,32 +687,30 @@ class MainActivity : Activity() {
         chatWaves = WaveDotsView(this, WaveDotsStyle.strip).apply {
             level = { VoiceLevel.fromMicrophone(recorder.level()) }
         }
-        val recText = TextView(this).apply {
-            text = "Recording voice…"
+        chatBarLabel = TextView(this).apply {
             setTextColor(textPrimary)
             textSize = 13f
             setPadding(dp(10), 0, 0, 0)
         }
-        val cancelRec = TextView(this).apply {
+        chatBarCancel = TextView(this).apply {
             text = "Cancel"
             setTextColor(textDim)
             textSize = 13f
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             setOnClickListener { cancelRecording() }
         }
-        val stopRec = TextView(this).apply {
-            text = "Done"
+        chatBarDone = TextView(this).apply {
             setTextColor(bg)
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             background = roundBg(accent, 12)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            setOnClickListener { stopRecording() }
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener { if (recorder.isRecording) stopRecording() else sendingId?.let(::stopSending) }
         }
         chatRecordingBar.addView(chatWaves)
-        chatRecordingBar.addView(recText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        chatRecordingBar.addView(cancelRec)
-        chatRecordingBar.addView(stopRec)
+        chatRecordingBar.addView(chatBarLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        chatRecordingBar.addView(chatBarCancel)
+        chatRecordingBar.addView(chatBarDone)
         page.addView(chatRecordingBar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply {
@@ -722,6 +734,7 @@ class MainActivity : Activity() {
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
+            isBaselineAligned = false
             setPadding(dp(10), dp(4), dp(10), dp(10))
         }
         val attach = TextView(this).apply {
@@ -783,10 +796,10 @@ class MainActivity : Activity() {
             micIcon.visibility = View.INVISIBLE
             recordWaves.visibility = View.VISIBLE
             recordWaves.mode = WaveDotsMode.LISTENING
+            showSending(null)
             if (chatVoiceCapture) {
                 chatMicButton.imageTintList = ColorStateList.valueOf(Palette.coral)
-                chatRecordingBar.visibility = View.VISIBLE
-                chatWaves.mode = WaveDotsMode.LISTENING
+                showChatBar(WaveDotsMode.LISTENING)
             }
             recordStatus.text = when {
                 chatVoiceCapture -> "recording for the assistant… tap to stop"
@@ -817,12 +830,11 @@ class MainActivity : Activity() {
     private fun resetRecordingUi() {
         recordWaves.mode = WaveDotsMode.REST
         recordWaves.visibility = View.GONE
-        if (::chatWaves.isInitialized) chatWaves.mode = WaveDotsMode.REST
         micIcon.visibility = View.VISIBLE
         recordDot.background = roundBg(accent, 66)
         recordRing.background = roundBg(accentDim, 82)
         if (::chatMicButton.isInitialized) chatMicButton.imageTintList = ColorStateList.valueOf(accent)
-        if (::chatRecordingBar.isInitialized) chatRecordingBar.visibility = View.GONE
+        if (::chatRecordingBar.isInitialized) showChatBar(WaveDotsMode.REST)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
@@ -895,6 +907,7 @@ class MainActivity : Activity() {
                     ),
                 )
                 recordStatus.text = "transcribing…"
+                freshRecording = result.file.name
                 refreshRecoveryQueues()
                 runBg(dictationExecutor) { processQueue() }
             }
@@ -921,14 +934,16 @@ class MainActivity : Activity() {
         openRouterModels = OpenRouterTranscriptionCatalog.shared(this).models,
     )
 
-    private fun processQueue() {
+    /** The running bubble sends its own recordings, except one that was asked for here. */
+    private fun processQueue(askedFor: String? = null) {
         val config = currentDictationConfig()
+        val recorded = freshRecording
         var syncedAnything = false
         DictationProcessor.drain(
             repository = store,
             claimer = Store.claims,
             config = config,
-            predicate = { !(it.mode == "bubble" && BubbleService.running) },
+            predicate = { it.id == askedFor || it.mode != "bubble" || !BubbleService.running },
             transcribe = { file, item, cfg, sending ->
                 main.post { refreshRecoveryQueues() }
                 val effective = if (item.mode == "assistant") cfg.copy(llmCleanupEnabled = false) else cfg
@@ -960,7 +975,10 @@ class MainActivity : Activity() {
                 }
             },
         )
-        main.post { refreshRecoveryQueues() }
+        main.post {
+            if (freshRecording == recorded) freshRecording = null
+            refreshRecoveryQueues()
+        }
         if (syncedAnything) {
             runBg(syncExecutor) { quietSync() }
         }
@@ -1016,8 +1034,13 @@ class MainActivity : Activity() {
     }
 
     private fun refreshRecoveryQueues() {
-        val items = store.queue().sortedByDescending { it.updatedAt }
-        historyPage.show(items)
+        val all = store.queue().sortedByDescending { it.updatedAt }
+        historyPage.show(all)
+        showSending(all.firstOrNull {
+            it.status == QueueStatus.PENDING && it.error == null && Store.claims.isClaimed(it.id)
+        })
+        // What is being sent shows under the button, so the button stays in place.
+        val items = all.filterNot { it.id == freshRecording || Store.claims.isClaimed(it.id) }
         recordRecoveryContainer.removeAllViews()
         recordRecoveryContainer.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
         val ui = Ui(this)
@@ -1031,6 +1054,43 @@ class MainActivity : Activity() {
             }, ui.full())
         }
     }
+
+    private fun showSending(item: QueueItem?) {
+        sendingId = item?.id?.takeUnless { recorder.isRecording }
+        val shown = sendingId != null
+        sendingWaves.visibility = if (shown) View.VISIBLE else View.GONE
+        sendingWaves.mode = if (shown) WaveDotsMode.THINKING else WaveDotsMode.REST
+        if (shown) recordStatus.text = SENDING
+        else if (recordStatus.text.toString() == SENDING) recordStatus.text = "tap to record"
+        if (!recorder.isRecording) {
+            showChatBar(if (shown && item?.mode == "assistant") WaveDotsMode.THINKING else WaveDotsMode.REST)
+        }
+        main.removeCallbacks(sendingWatch)
+        if (item != null) main.postDelayed(sendingWatch, 500)
+    }
+
+    private fun showChatBar(mode: WaveDotsMode) {
+        val listening = mode == WaveDotsMode.LISTENING
+        chatWaves.mode = mode
+        chatRecordingBar.visibility = if (mode == WaveDotsMode.REST) View.GONE else View.VISIBLE
+        chatBarLabel.text = if (listening) "Recording voice…" else "Transcribing…"
+        chatBarCancel.visibility = if (listening) View.VISIBLE else View.GONE
+        chatBarDone.text = if (listening) "Done" else "Stop"
+    }
+
+    /** The bubble sends its recordings itself, so the screen looks when that is over. */
+    private val sendingWatch = object : Runnable {
+        override fun run() {
+            if (Store.claims.anyClaimed()) {
+                main.postDelayed(this, 500)
+            } else {
+                refreshRecoveryQueues()
+                refreshHistory()
+            }
+        }
+    }
+
+    private fun stopSending(id: String) = runBg(syncExecutor) { store.stopSending(Store.claims) { it.id == id } }
 
     private fun playRecording(item: QueueItem) {
         ReadAloud.stop()
@@ -1046,7 +1106,7 @@ class MainActivity : Activity() {
         if (!store.resetForRetry(item.id)) return
         recordStatus.text = "transcribing…"
         refreshRecoveryQueues()
-        runBg(dictationExecutor) { processQueue() }
+        runBg(dictationExecutor) { processQueue(askedFor = item.id) }
     }
 
     private fun discardRecording(item: QueueItem) {
@@ -1368,5 +1428,6 @@ class MainActivity : Activity() {
         private const val REQ_PICK_IMAGE = 2
         private const val REQ_BUBBLE = 3
         private const val CARDS_ON_RECORD = 2
+        private const val SENDING = "transcribing… tap to stop"
     }
 }

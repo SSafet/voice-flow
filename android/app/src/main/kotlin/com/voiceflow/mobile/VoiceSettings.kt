@@ -9,7 +9,6 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
 import kotlin.concurrent.thread
@@ -126,7 +125,7 @@ class VoiceSettings(
         val settings = SpeechSettings.load(prefs)
         val models = SpeechSettings.models.map { Choice(it.id, it.name, it.priceLabel) }
             .let { if (it.any { model -> model.id == settings.model }) it else it + Choice(settings.model, settings.model) }
-        val voices = SpeechSettings.voices.map { Choice(it.id, it.id, it.character) }
+        val voices = SpeechSettings.voices.map { Choice(it.id, "${it.id} · ${it.character}") }
             .let { if (it.any { voice -> voice.id == settings.voice }) it else it + Choice(settings.voice, settings.voice) }
         val rows = mutableListOf<View>()
         rows += ui.setting("Voice", ui.row().apply {

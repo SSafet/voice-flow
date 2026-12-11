@@ -54,13 +54,12 @@ class SurfaceTest {
     }
 
     @Test
-    fun theHistoryChipsSplitWordsFromRecordingsThatWereNotSent() {
+    fun theKeptChipShowsOnlyKeptWordsAndFailedShowsNone() {
         val pasted = DictationEntry("1", "", "", "pasted words", "pasted", true)
         val kept = DictationEntry("2", "", "", "kept words", "kept", true)
         assertEquals(listOf(pasted, kept), HistoryFilter.ALL.pick(listOf(pasted, kept)))
         assertEquals(listOf(kept), HistoryFilter.KEPT.pick(listOf(pasted, kept)))
         assertEquals(emptyList<DictationEntry>(), HistoryFilter.FAILED.pick(listOf(pasted, kept)))
-        assertEquals(listOf(true, false, true), HistoryFilter.entries.map { it.showsRecordings })
     }
 
     @Test

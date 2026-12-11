@@ -36,7 +36,7 @@ class SearchableList(
     private val choices: List<Choice>,
     private val selected: String,
     /** Offers what was typed as a choice when nothing matches it, such as an unlisted model id. */
-    private val typedChoice: (String) -> Choice? = { null },
+    private val typedChoice: ((String) -> Choice?)? = null,
     private val onPick: (String) -> Unit,
 ) {
     private val ui = Ui(context)
@@ -52,7 +52,7 @@ class SearchableList(
     }
 
     fun show() {
-        val searchable = choices.size > SEARCH_ABOVE
+        val searchable = choices.size > SEARCH_ABOVE || typedChoice != null
         val page = ui.column().apply {
             background = ui.round(Palette.card, 20)
             setPadding(0, ui.dp(8), 0, ui.dp(10))
@@ -116,7 +116,7 @@ class SearchableList(
     }
 
     private fun refresh(query: String) {
-        shown = Choice.filter(choices, query).ifEmpty { listOfNotNull(typedChoice(query.trim())) }
+        shown = Choice.filter(choices, query).ifEmpty { listOfNotNull(typedChoice?.invoke(query.trim())) }
         count.text = when {
             shown.isEmpty() -> "No match for “${query.trim()}”"
             shown.size == choices.size -> "${choices.size} choices"
