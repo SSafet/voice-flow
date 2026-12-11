@@ -129,7 +129,7 @@ class FloatingIndicator: NSObject {
     }
 
     private let W = WaveDotsStyle.pillRest.size.width, H = WaveDotsStyle.pillRest.size.height
-    private static let badgeWidth: CGFloat = 30
+    private static let badgeWidth: CGFloat = 32
 
     private var panel: KeyablePanel!
     private var capsuleLayer: CALayer!
@@ -315,8 +315,8 @@ class FloatingIndicator: NSObject {
             recordingLayer.isHidden = recording.frames == nil
             if let frames = recording.frames {
                 recordingLayer.string = "● \(frames)"
-                recordingLayer.frame = CGRect(x: width - badgeWidth - 12, y: (height - 14) / 2,
-                                              width: badgeWidth + 4, height: 14)
+                recordingLayer.frame = CGRect(x: width - badgeWidth - 12, y: (height - 13) / 2,
+                                              width: badgeWidth + 4, height: 13)
             }
         }
         if look == WaveDotsStyle.pillRest, recording.frames == nil, panel.frame.size != pillFootprint {
@@ -443,8 +443,6 @@ class FloatingIndicator: NSObject {
             let glass = carriesText ? PillGlassView.dense : PillGlassView.clear
             glassView.alphaValue = glass.frost
             pillLayer.backgroundColor = glass.tint.cgColor
-            pillLayer.borderColor = PillGlassView.rim.cgColor
-            pillLayer.borderWidth = 0.75
         }
     }
 
@@ -897,8 +895,8 @@ class FloatingIndicator: NSObject {
         panel.contentView = rootView
 
         recordingLayer = CATextLayer()
-        recordingLayer.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
-        recordingLayer.fontSize = 11
+        recordingLayer.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        recordingLayer.fontSize = 10
         recordingLayer.alignmentMode = .right
         recordingLayer.foregroundColor = Theme.coral.cgColor
         recordingLayer.contentsScale = 4
@@ -1151,9 +1149,9 @@ extension FloatingIndicator: NSTextFieldDelegate {
 }
 
 /// Clear dark glass behind the pill capsule: the window server blurs what is
-/// behind the pill, the capsule layers on top add an obsidian tint and a light
-/// rim. The blurred material alone hides the page, so the view is faded and
-/// the sharp page shows through it. It never takes clicks; the pill below
+/// behind the pill, the capsule layer on top adds an obsidian tint and no
+/// outline. The blurred material alone hides the page, so the view is faded
+/// and the sharp page shows through it. It never takes clicks; the pill below
 /// handles them.
 final class PillGlassView: NSVisualEffectView {
     /// `frost` is the opacity of the blurred material, `tint` the obsidian over it.
@@ -1161,7 +1159,6 @@ final class PillGlassView: NSVisualEffectView {
     static let clear: Glass = (0.3, NSColor(r: 13, g: 14, b: 17, a: 36))
     /// Behind text: a flash receipt, or the frame count while it shows.
     static let dense: Glass = (0.9, NSColor(r: 13, g: 14, b: 17, a: 130))
-    static let rim = NSColor(r: 255, g: 255, b: 255, a: 62)
     private static var masks: [Int: NSImage] = [:]
     /// The generation of the frame animation still running, if any.
     var runningAnimation: Int?

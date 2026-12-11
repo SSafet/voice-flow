@@ -67,13 +67,14 @@ check(!model.animates, "paused reading holds still")
 
 let rest = WaveDotsStyle.pillRest, active = WaveDotsStyle.pillActive
 check(rest.size == CGSize(width: 40, height: 14), "the resting pill stays 40x14")
-check(active.size == CGSize(width: 84, height: 30), "the active pill stays 84x30 while the resting one is small")
+check(active.size == CGSize(width: 60, height: 21), "the active pill is 60x21")
 check(abs(rest.spacing / rest.size.width - 11.0 / 52) < 0.01 && abs(rest.dotRadius / rest.size.width - 3.0 / 52) < 0.002,
       "the resting dots and their spacing scale with the pill")
-check(active.size.width >= 78 && active.size.height >= 28, "the active pill grows to at least 78x28 (got \(active.size))")
-check(active.lineWidth >= 2.2 && active.lineWidth <= 2.6, "the active wave lines are 2.2-2.6 pt thick")
-check(active.amplitude >= 9 && active.amplitude <= 11, "the active wave swings 9-11 pt")
-check(active.dotRadius >= 3.5, "the active dots stay bold")
+check(active.size.width >= rest.size.width * 1.4 && active.size.height >= rest.size.height * 1.4,
+      "the active pill still visibly grows from the resting one (got \(active.size))")
+check(active.lineWidth >= 1.8 && active.lineWidth <= 2.1, "the active wave lines are 1.8-2.1 pt thick")
+check(active.amplitude >= 7 && active.amplitude <= 8, "the active wave swings 7-8 pt")
+check(active.dotRadius >= rest.dotRadius * 1.2, "the active dots are bolder than the resting ones")
 check(active.amplitude * 1.2 + active.lineWidth / 2 <= active.size.height / 2,
       "the loudest wave stays inside the active pill")
 check(rest.blended(to: active, by: 0) == rest && rest.blended(to: active, by: 1) == active,
@@ -168,7 +169,7 @@ let speech = [0.005, 0.01, 0.03, 0.1].map { AudioRecorder.meterLevel(rms: Float(
 check(zip(speech, speech.dropFirst()).allSatisfy { $0 < $1 } && speech.allSatisfy { $0 > 0 && $0 < 1 },
       "speech levels rise smoothly with loudness (\(speech))")
 
-let view = WaveDotsView(frame: NSRect(x: 0, y: 0, width: 84, height: 30))
+let view = WaveDotsView(frame: NSRect(origin: .zero, size: active.size))
 view.activeStyle = .pillActive
 func named(_ name: String) -> [CALayer] { view.layer!.sublayers!.filter { $0.name == name } }
 func dotRadii() -> [CGFloat] { named("orb").map { $0.bounds.width / 2 } }
@@ -220,21 +221,48 @@ func pageShowing(_ glass: PillGlassView.Glass) -> CGFloat { (1 - glass.frost) * 
 func frost(_ glass: PillGlassView.Glass) -> Bool { abs(glassView.alphaValue - glass.frost) < 0.001 }
 check(frost(PillGlassView.clear) && pageShowing(PillGlassView.clear) >= 0.55,
       "what is behind the resting pill shows through it (\(pageShowing(PillGlassView.clear)))")
-check(PillGlassView.clear.frost >= 0.15 && PillGlassView.rim.alphaComponent > 0.15,
-      "the clear glass keeps a hint of frost and a rim, so the pill has an edge")
+check(PillGlassView.clear.frost >= 0.15, "the clear glass keeps a hint of frost")
+/// The capsule's skin and the amber watcher ring are the only layers that could outline the pill.
+func outlines() -> [CALayer] {
+    func all(_ layer: CALayer) -> [CALayer] { [layer] + (layer.sublayers ?? []).flatMap(all) }
+    return all(surface.layer!).filter { layer in
+        var parent: CALayer? = layer
+        while let current = parent {
+            if current.isHidden || current.opacity == 0 { return false }
+            parent = current.superlayer
+        }
+        return layer.borderWidth > 0
+    }
+}
+check(outlines().isEmpty, "the resting pill has no outline")
+indicator.setWatcherActive(true)
+check(outlines().count == 1, "the watcher's amber ring is the only outline the pill can show")
+indicator.setWatcherActive(false)
 check(pageShowing(PillGlassView.dense) < 0.1, "a receipt's backing is dense enough to read its text")
 indicator.setState(.recording)
 indicator.qaAdvanceWave(seconds: 1, level: 0.5)
-check(pillSize() == (84, 30), "dictating grows the pill to 84x30 (got \(pillSize()))")
-check(glass().map { $0.size == CGSize(width: 84, height: 30) } == true, "the glass grows with the active pill (\(String(describing: glass())))")
+check(pillSize() == (60, 21), "dictating grows the pill to 60x21 (got \(pillSize()))")
+check(glass().map { $0.size == active.size } == true, "the glass grows with the active pill (\(String(describing: glass())))")
 check(frost(PillGlassView.clear), "the active pill is as clear as the resting one")
+check(outlines().isEmpty, "the active pill has no outline")
 indicator.setRecording(.voiceAndFrames(3))
-check(pillSize() == (114, 30), "continuous capture widens the pill for its frame count (got \(pillSize()))")
-check(glass().map { $0.width == 114 } == true, "the glass covers the frame count too")
+check(pillSize() == (92, 21), "continuous capture widens the pill for its frame count (got \(pillSize()))")
+check(glass().map { $0.width == 92 } == true, "the glass covers the frame count too")
 check(frost(PillGlassView.dense), "the glass is denser while it carries the frame count")
+check(outlines().isEmpty, "the pill with a frame count has no outline")
 check(indicator.qaState["recording_badge"] as? String == "● 3", "the pill shows how many frames were recorded")
 indicator.setRecording(.voiceAndFrames(4))
 check(indicator.qaState["recording_badge"] as? String == "● 4", "the frame count updates live")
+indicator.setRecording(.voiceAndFrames(120))
+func textLayers(_ layer: CALayer) -> [CATextLayer] {
+    (layer as? CATextLayer).map { [$0] } ?? (layer.sublayers ?? []).flatMap(textLayers)
+}
+let badge = textLayers(surface.layer!).first { $0.string as? String == "● 120" }!
+let badgeText = ("● 120" as NSString).size(withAttributes: [.font: badge.font as! NSFont])
+let lastDot = WaveDotsModel.dotCenters(in: CGRect(origin: .zero, size: active.size), spacing: active.spacing)[2].x
+check(badgeText.width <= badge.frame.width && badge.frame.maxX - badgeText.width > lastDot + active.dotRadius * 1.1
+          && badge.frame.minY >= 0 && badge.frame.maxY <= active.size.height,
+      "a count of 120 frames fits the pill beside the dots (\(badgeText) in \(badge.frame))")
 indicator.setRecording(.off)
 check(frost(PillGlassView.clear), "the glass clears again when the frame count leaves")
 indicator.setState(.idle)
@@ -245,13 +273,14 @@ indicator.flashMessage("FLORA · working", seconds: 30)
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 check(glass().map { $0.height == 26 } == true, "a flash receipt sits on the same glass (\(String(describing: glass())))")
 check(frost(PillGlassView.dense), "a flash receipt gets the denser backing")
+check(outlines().isEmpty, "a flash receipt has no outline")
 indicator.setAgentActivity(.thinking)
 indicator.collapseNow()
-check(pillSize().0 >= 84 && pillSize().1 >= 30,
+check(pillSize().0 >= 60 && pillSize().1 >= 21,
       "a flash folding into the active pill never clips it mid-collapse (got \(pillSize()))")
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 indicator.qaAdvanceWave(seconds: 1, level: 0)
-check(pillSize() == (84, 30), "the collapse settles on the active pill (got \(pillSize()))")
+check(pillSize() == (60, 21), "the collapse settles on the active pill (got \(pillSize()))")
 check(frost(PillGlassView.clear), "the glass is clear again once the flash folds back")
 indicator.setAgentActivity(.idle)
 indicator.qaAdvanceWave(seconds: 2, level: 0)

@@ -55,8 +55,8 @@ struct WaveDotsStyle: Equatable {
 
     static let pillRest = WaveDotsStyle(size: CGSize(width: 40, height: 14), spacing: 8.5,
                                         dotRadius: 2.3, amplitude: 4.6, lineWidth: 1.25)
-    static let pillActive = WaveDotsStyle(size: CGSize(width: 84, height: 30), spacing: 20,
-                                          dotRadius: 3.6, amplitude: 10.5, lineWidth: 2.4)
+    static let pillActive = WaveDotsStyle(size: CGSize(width: 60, height: 21), spacing: 14,
+                                          dotRadius: 2.9, amplitude: 7.4, lineWidth: 1.9)
 
     func blended(to other: WaveDotsStyle, by amount: CGFloat) -> WaveDotsStyle {
         let t = min(1, max(0, amount))
