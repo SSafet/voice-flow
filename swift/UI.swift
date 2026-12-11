@@ -327,6 +327,7 @@ class FloatingIndicator: NSObject {
     func setRecording(_ status: RecordingStatus) {
         guard status != recording else { return }
         recording = status
+        paintPillSkin()
         fitPill()
     }
 
@@ -372,6 +373,7 @@ class FloatingIndicator: NSObject {
             recordingLayer.isHidden = true
             pillLayer.isHidden = false
             watcherRingLayer.isHidden = false
+            paintPillSkin()
             syncGlass()
         }
 
@@ -435,8 +437,12 @@ class FloatingIndicator: NSObject {
     }
 
     private func paintPillSkin() {
+        guard let glassView, let pillLayer else { return }
         withoutAnimation {
-            pillLayer.backgroundColor = PillGlassView.tint.cgColor
+            let carriesText = mode == .flash || recording.frames != nil
+            let glass = carriesText ? PillGlassView.dense : PillGlassView.clear
+            glassView.alphaValue = glass.frost
+            pillLayer.backgroundColor = glass.tint.cgColor
             pillLayer.borderColor = PillGlassView.rim.cgColor
             pillLayer.borderWidth = 0.75
         }
@@ -1144,11 +1150,17 @@ extension FloatingIndicator: NSTextFieldDelegate {
     }
 }
 
-/// Frosted dark glass behind the pill capsule: the window server blurs what
-/// is behind the pill, the capsule layers on top add an obsidian tint and a
-/// light rim. It never takes clicks; the pill below handles them.
+/// Clear dark glass behind the pill capsule: the window server blurs what is
+/// behind the pill, the capsule layers on top add an obsidian tint and a light
+/// rim. The blurred material alone hides the page, so the view is faded and
+/// the sharp page shows through it. It never takes clicks; the pill below
+/// handles them.
 final class PillGlassView: NSVisualEffectView {
-    static let tint = NSColor(r: 13, g: 14, b: 17, a: 105)
+    /// `frost` is the opacity of the blurred material, `tint` the obsidian over it.
+    typealias Glass = (frost: CGFloat, tint: NSColor)
+    static let clear: Glass = (0.3, NSColor(r: 13, g: 14, b: 17, a: 36))
+    /// Behind text: a flash receipt, or the frame count while it shows.
+    static let dense: Glass = (0.9, NSColor(r: 13, g: 14, b: 17, a: 130))
     static let rim = NSColor(r: 255, g: 255, b: 255, a: 62)
     private static var masks: [Int: NSImage] = [:]
     /// The generation of the frame animation still running, if any.

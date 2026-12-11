@@ -1,9 +1,11 @@
 import Cocoa
+import Metal
+import QuartzCore
 
-/// A wallpaper behind the pill, so the frosted glass reads against both a dark
-/// desktop and a bright, colourful one.
+/// What lies behind the pill, so the glass reads against a dark desktop, a
+/// bright, colourful one, and black and white pages of text.
 enum ProofWallpaper: String {
-    case dark, bright
+    case dark, bright, blackPage, whitePage
 
     func image(size: NSSize, scale: CGFloat) -> CGImage {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -11,6 +13,10 @@ enum ProofWallpaper: String {
                                 bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         context.scaleBy(x: scale, y: scale)
+        if self == .blackPage || self == .whitePage {
+            drawPage(in: context, size: size)
+            return context.makeImage()!
+        }
         let base: [NSColor]
         let blobs: [(CGFloat, CGFloat, CGFloat, NSColor)]
         switch self {
@@ -25,6 +31,7 @@ enum ProofWallpaper: String {
                      (0.5, 0.75, 0.45, NSColor(r: 60, g: 200, b: 255, a: 220)),
                      (0.8, 0.2, 0.5, NSColor(r: 170, g: 240, b: 90, a: 200)),
                      (0.35, 0.1, 0.35, NSColor(r: 255, g: 80, b: 170, a: 200))]
+        case .blackPage, .whitePage: fatalError("pages are drawn by drawPage")
         }
         let gradient = CGGradient(colorsSpace: space, colors: base.map(\.cgColor) as CFArray, locations: [0, 0.55, 1])!
         context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
@@ -39,13 +46,34 @@ enum ProofWallpaper: String {
         }
         return context.makeImage()!
     }
+
+    private func drawPage(in context: CGContext, size: NSSize) {
+        context.setFillColor(self == .blackPage ? .black : .white)
+        context.fill(CGRect(origin: .zero, size: size))
+        let previous = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        defer { NSGraphicsContext.current = previous }
+        let ink = self == .blackPage ? NSColor(white: 0.92, alpha: 1) : NSColor(white: 0.12, alpha: 1)
+        let lines = ["The harbour lights came on one by one and the ferry",
+                     "turned slowly towards the quay while gulls followed",
+                     "the last fishing boats home under a pale green sky,",
+                     "and somebody on the pier waved at nobody at all"]
+        let leading: CGFloat = 17
+        for (index, line) in lines.enumerated() {
+            let text = NSAttributedString(string: line, attributes: [.font: NSFont.systemFont(ofSize: 13),
+                                                                     .foregroundColor: ink])
+            text.draw(at: CGPoint(x: (size.width - text.size().width) / 2, y: 2 + CGFloat(index) * leading))
+        }
+    }
 }
 
-/// Renders the pill over a wallpaper. The window server does the real blur
-/// behind an `NSVisualEffectView`, which an offscreen render cannot capture,
-/// so the proof blurs the wallpaper inside the glass frame and darkens it
-/// like the HUD material, then draws the real pill layers on top.
-func glassComposite(_ indicator: FloatingIndicator, _ view: NSView, wallpaper: ProofWallpaper,
+/// Renders the real pill, its real `NSVisualEffectView` layers included, over
+/// a page with Core Animation's own renderer. On screen the window server
+/// blurs the windows behind the pill; offscreen there are none, so the
+/// material's backdrop is told to sample the page layer under it instead.
+/// That switch is the only simulated part: the blur, the material's colours,
+/// the fade, the tint and the rim are the ones the app ships.
+func glassComposite(_ view: NSView, wallpaper: ProofWallpaper,
                     scale: CGFloat, canvas: NSSize? = nil, margin: CGFloat = 14) -> CGImage {
     view.layoutSubtreeIfNeeded()
     view.display()
@@ -53,34 +81,78 @@ func glassComposite(_ indicator: FloatingIndicator, _ view: NSView, wallpaper: P
     let size = canvas ?? NSSize(width: view.bounds.width + margin * 2, height: view.bounds.height + margin * 2)
     let offset = CGPoint(x: ((size.width - view.bounds.width) / 2).rounded(),
                          y: canvas == nil ? margin : 6)
-    let space = CGColorSpace(name: CGColorSpace.sRGB)!
-    let context = CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
-                            bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    let full = CGRect(origin: .zero, size: size)
-    let paper = wallpaper.image(size: size, scale: scale)
-    context.scaleBy(x: scale, y: scale)
-    context.draw(paper, in: full)
-    if let glass = indicator.qaGlassFrame?.offsetBy(dx: offset.x, dy: offset.y) {
-        let blurred = CIImage(cgImage: paper).clampedToExtent()
-            .applyingGaussianBlur(sigma: Double(7 * scale))
-            .cropped(to: CGRect(x: 0, y: 0, width: paper.width, height: paper.height))
-        let frosted = CIContext().createCGImage(blurred, from: blurred.extent)!
-        context.saveGState()
-        context.addPath(CGPath(roundedRect: glass, cornerWidth: glass.height / 2, cornerHeight: glass.height / 2,
-                               transform: nil))
-        context.clip()
-        context.draw(frosted, in: full)
-        context.setFillColor(NSColor(white: 0.08, alpha: 0.38).cgColor)
-        context.fill(glass)
-        context.restoreGState()
+    let surface = view.layer!
+    let home = surface.superlayer, frame = surface.frame
+    func settle(_ layer: CALayer) {
+        layer.removeAllAnimations()
+        if NSStringFromClass(type(of: layer)).contains("Backdrop") {
+            layer.setValue(false, forKey: "windowServerAware")
+        }
+        layer.sublayers?.forEach(settle)
     }
-    let glassViews = view.subviews.filter { $0 is PillGlassView && !$0.isHidden }
-    glassViews.forEach { $0.layer?.isHidden = true }
-    context.translateBy(x: offset.x, y: offset.y)
-    view.layer!.render(in: context)
-    glassViews.forEach { $0.layer?.isHidden = false }
-    return context.makeImage()!
+    let root = CALayer(), stage = CALayer(), page = CALayer()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    settle(surface)
+    surface.removeFromSuperlayer()
+    root.frame = CGRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)
+    for layer in [stage, page] {
+        layer.anchorPoint = .zero
+        layer.bounds = CGRect(origin: .zero, size: size)
+        layer.position = .zero
+    }
+    stage.transform = CATransform3DMakeScale(scale, scale, 1)
+    page.contents = wallpaper.image(size: size, scale: scale)
+    surface.frame.origin = offset
+    root.addSublayer(stage)
+    stage.addSublayer(page)
+    stage.addSublayer(surface)
+    CATransaction.commit()
+    defer {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        surface.removeFromSuperlayer()
+        surface.frame = frame
+        home?.addSublayer(surface)
+        CATransaction.commit()
+    }
+    return coreAnimationImage(root)
+}
+
+private let proofDevice = MTLCreateSystemDefaultDevice()!
+private let proofQueue = proofDevice.makeCommandQueue()!
+
+private func coreAnimationImage(_ root: CALayer) -> CGImage {
+    let width = Int(root.bounds.width), height = Int(root.bounds.height), rowBytes = width * 4
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height,
+                                                              mipmapped: false)
+    descriptor.usage = [.renderTarget, .shaderRead]
+    descriptor.storageMode = .shared
+    let texture = proofDevice.makeTexture(descriptor: descriptor)!
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let renderer = CARenderer(mtlTexture: texture, options: [kCARendererColorSpace: space,
+                                                             kCARendererMetalCommandQueue: proofQueue])
+    renderer.layer = root
+    renderer.bounds = root.bounds
+    CATransaction.flush()
+    renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+    renderer.addUpdate(renderer.bounds)
+    renderer.render()
+    renderer.endFrame()
+    renderer.layer = nil
+    let fence = proofQueue.makeCommandBuffer()!
+    fence.commit()
+    fence.waitUntilCompleted()
+    var pixels = [UInt8](repeating: 0, count: rowBytes * height)
+    texture.getBytes(&pixels, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+    // The texture's first row is the bottom of the layer tree.
+    let rows = stride(from: 0, to: pixels.count, by: rowBytes).reversed().flatMap { pixels[$0..<$0 + rowBytes] }
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
+                   space: space,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                            | CGBitmapInfo.byteOrder32Little.rawValue),
+                   provider: CGDataProvider(data: Data(rows) as CFData)!, decode: nil, shouldInterpolate: true,
+                   intent: .defaultIntent)!
 }
 
 private func imageView(_ image: CGImage, scale: CGFloat) -> NSView {
@@ -95,13 +167,13 @@ private func imageView(_ image: CGImage, scale: CGFloat) -> NSView {
 
 private func detachedSurface(_ configure: (FloatingIndicator) -> Void, frames: [Float] = [],
                              scale: CGFloat, finishTransitions: Bool = false,
-                             wallpaper: ProofWallpaper = .dark) -> NSView {
+                             wallpaper: ProofWallpaper = .dark, canvas: NSSize? = nil) -> NSView {
     let indicator = FloatingIndicator()
     let view = indicator.qaBuildSurface()
     configure(indicator)
     if finishTransitions { RunLoop.current.run(until: Date().addingTimeInterval(0.4)) }
     for level in frames { indicator.qaAdvanceWave(seconds: 1.0 / 60.0, level: level) }
-    return imageView(glassComposite(indicator, view, wallpaper: wallpaper, scale: scale), scale: scale)
+    return imageView(glassComposite(view, wallpaper: wallpaper, scale: scale, canvas: canvas), scale: scale)
 }
 
 private func settled(_ level: Float, seconds: Double = 0.8) -> [Float] {
@@ -141,7 +213,7 @@ func pillAnimationFrames(wallpaper: ProofWallpaper) -> [CGImage] {
         for step in 0..<steps {
             let t = Double(step) / 30
             indicator.qaAdvanceWave(seconds: 1.0 / 30.0, level: level(t))
-            images.append(glassComposite(indicator, view, wallpaper: wallpaper, scale: 4, canvas: canvas))
+            images.append(glassComposite(view, wallpaper: wallpaper, scale: 4, canvas: canvas))
         }
     }
     run(0.6) { _ in 0 }
@@ -163,17 +235,51 @@ private let sampleAsk = FloatingIndicator.GrownSpec(
     contentKey: "proof-session")
 
 private func shot(_ name: String, _ caption: String, scale: CGFloat, frames: [Float] = [],
-                  finishTransitions: Bool = false, wallpaper: ProofWallpaper = .dark,
+                  finishTransitions: Bool = false, wallpaper: ProofWallpaper = .dark, canvas: NSSize? = nil,
                   _ configure: @escaping (FloatingIndicator) -> Void) -> ProofShot {
     ProofShot(name: name, caption: caption,
               view: detachedSurface(configure, frames: frames, scale: scale,
-                                    finishTransitions: finishTransitions, wallpaper: wallpaper),
+                                    finishTransitions: finishTransitions, wallpaper: wallpaper, canvas: canvas),
               scale: scale)
 }
 
 private func speech(_ phase: TTSPlaybackPhase, _ message: String = "") -> TTSStatusSnapshot {
     TTSStatusSnapshot(phase: phase, message: message, currentTime: 2, duration: 9, hasAudio: true)
 }
+
+/// The pill over black and white pages of text, on one canvas size, so the
+/// glass can be judged by how well the words behind it read.
+private func pageShots() -> [ProofShot] {
+    [(ProofWallpaper.blackPage, "black"), (.whitePage, "white")].flatMap { page, name in
+        [
+            shot("pill-page-\(name)-rest", "Over a \(name) page: at rest", scale: 8, wallpaper: page,
+                 canvas: pageCanvas) { _ in },
+            shot("pill-page-\(name)-unread", "Over a \(name) page: unread", scale: 8, wallpaper: page,
+                 canvas: pageCanvas) { $0.setUnread(true) },
+            shot("pill-page-\(name)-marking", "Over a \(name) page: draw mode, nothing recording", scale: 8,
+                 wallpaper: page, canvas: pageCanvas) { $0.setAnnotating(true) },
+            shot("pill-page-\(name)-watcher", "Over a \(name) page: the watcher records", scale: 8,
+                 wallpaper: page, canvas: pageCanvas) { $0.setWatcherActive(true) },
+            shot("pill-page-\(name)-active", "Over a \(name) page: dictating", scale: 8, frames: settled(0.35),
+                 wallpaper: page, canvas: pageCanvas) { $0.setState(.recording) },
+            shot("pill-page-\(name)-frames", "Over a \(name) page: dictating with 12 frames", scale: 8,
+                 frames: settled(0.35), wallpaper: page, canvas: pageCanvas) {
+                $0.setState(.handsFree)
+                $0.setRecording(.voiceAndFrames(12))
+            },
+            shot("pill-page-\(name)-flash", "Over a \(name) page: a one-line receipt", scale: 8,
+                 finishTransitions: true, wallpaper: page, canvas: pageCanvas) {
+                $0.flashMessage("project · new message", seconds: 30)
+            },
+            shot("pill-page-\(name)-flash-error", "Over a \(name) page: an error receipt", scale: 8,
+                 finishTransitions: true, wallpaper: page, canvas: pageCanvas) {
+                $0.flashMessage("FLORA · error", seconds: 30, isError: true)
+            },
+        ]
+    }
+}
+
+private let pageCanvas = NSSize(width: 190, height: 46)
 
 func pillProofShots() -> [ProofShot] {
     let recording: (FloatingIndicator) -> Void = { $0.setState(.recording) }
@@ -242,6 +348,7 @@ func pillProofShots() -> [ProofShot] {
              frames: settled(0, seconds: 1.3), wallpaper: .bright, thinking),
         shot("pill-bright-flash", "Glass over a bright wallpaper: a one-line receipt", scale: 4, finishTransitions: true,
              wallpaper: .bright) { $0.flashMessage("pantrella · new message", seconds: 30) },
+    ] + pageShots() + [
         ProofShot(name: "strip-listening", caption: "Listening, 12 frames 1/12 s apart",
                   view: strip(recording, levels: speechLevels), scale: 4, padding: 12),
         ProofShot(name: "strip-thinking", caption: "Thinking, 12 frames 1/12 s apart",
