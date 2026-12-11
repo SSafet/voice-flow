@@ -16,7 +16,7 @@
 | `AudioRecorder.swift` | `AudioRecorder`, `RecordedAudio` | One object per recording, written to disk while it runs. |
 | `OpenAITranscriber.swift` | `OpenAITranscriber`, `TranscriptionFailure` | Sends a recording to `gpt-transcribe` and names each failure in plain words. |
 | `OpenAIBilling.swift` | `OpenAIBilling` | The error codes that mean the account is out of credits. |
-| `PendingAudio.swift` | `PendingAudioStore`, `PendingRecording` | Recordings that were not delivered yet, with their status and screenshot. |
+| `PendingAudio.swift` | `PendingAudioStore`, `PendingRecording`, `KeptAudioStore`, `KeptRecording` | Recordings that were not delivered yet, with their status and screenshot, and the audio kept for a while after delivery. |
 | `Paster.swift` | `Paster`, `PasteImage` | Pastes words and a picture into an app, and reads the selected text. |
 | `Desktop.swift` | `Desktop` | The only route to the clipboard, posted keys, focus and system sounds. Test builds are cut off from all four. |
 | `UI.swift` | `Theme`, `MenuBarManager`, `FloatingIndicator`, `MessagesView`, `DictationsView`, `TTSView`, `HoverCardView`, `KeyRecorderButton` | Menu bar, pill, the Inbox (dictations) and Speech surfaces, and the store-only `MessagesView`. |

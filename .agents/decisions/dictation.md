@@ -30,3 +30,14 @@
 - Breaks if violated: a stalled request spins the pill with no way out.
 - Note: while a transcription is in flight, a click on the pill stops it instead of opening the panel or a push stack. Escape typed in any app stops it too.
 - Open: the brief is the Chief's wording, not Safet's. He has not seen the pill-click rule yet.
+
+## Audio is kept for 30 days after delivery
+
+- Decision: "yes keep em." Both apps keep the audio for 30 days from the recording after its words are delivered, with Send again on every row that has it, so a bad transcription can be redone. Recordings in which no speech was heard are kept as long and can be found. Recordings that were not delivered are still never deleted automatically.
+- Why: "One of the most important things that I care about when using the application is not to lose what I've dictated ... it doesn't matter what happens, that we will still have the audio. That we can then at any point send for transcription."
+- Date: 2026-12-11
+- Source: 2026-12-11, relayed quotes (above). The question was: "Should I keep the audio after the words are delivered, on both apps? Right now it's deleted, so a bad transcription can't be redone. I suggest keeping it for 30 days, with Send again on every row", together with showing the "no speech" recordings.
+- Applies to: `PendingAudioStore`, `KeptAudioStore`, `DictationsView`, `KeptAudioRows` in `Settings.swift`, Android `Recordings`, `History`, `HistoryPage`, `VoiceSettings`
+- Enforced by: `tests/audio_recorder/main.swift` (audio survives delivery, expiry, upgrade), `tests/workspace_ui/PanelTests.swift` (rows, Send again, delete), `android/app/src/test/kotlin/com/voiceflow/mobile/KeptAudioTest.kt` (the same on the phone)
+- Breaks if violated: a wrong transcription cannot be redone, or a kept recording is sent or pasted a second time by itself.
+- Open: these choices come from the agent, and Safet has not seen them yet. Recordings without speech are behind a quiet "No words" chip. The choices are "Don't keep", 7, 30 and 90 days, set per device. "Don't keep" also drops recordings without speech. A row from Send again is marked "Sent again", keeps the place (pasted or kept) of the row it came from, and is not copied or pasted. Delete on a row is new: right-click on the Mac, long press on the phone. A recording that two rows share goes with the last of them. A row deleted on the phone stays on a Mac paired over the local network, and the other way round.

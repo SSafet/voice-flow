@@ -56,22 +56,44 @@ The provider is a setting. A failure never moves the recording to another provid
 
 ## Recordings
 
-`AudioRecorder` writes each recording to `pending-audio/` while it runs. The file goes away once the words are delivered.
+`AudioRecorder` writes each recording to `pending-audio/` while it runs. Once its words are saved, or no speech was found, the file moves to `kept-audio/`. Recovery at launch reads only `pending-audio/`, so kept audio is never sent again by itself, also not by an older build.
 
-| Status | Meaning | What happens |
+| Where | Meaning | What happens |
 | --- | --- | --- |
-| `waiting` | The app quit before the words arrived | Transcribed into the Inbox at the next launch |
-| `failed` | The provider or the network refused | Shown in the Inbox with Send again and Delete, never deleted automatically |
-| `empty` | No speech was found | The newest 50 are kept |
+| `pending-audio/`, `waiting` | The app quit before the words arrived | Transcribed into the Inbox at the next launch |
+| `pending-audio/`, `failed` | The provider or the network refused | Shown in the Inbox with Send again and Delete, never deleted automatically |
+| `kept-audio/`, used by a row | The words were delivered | The row offers Play and Send again |
+| `kept-audio/`, used by no row | No speech was found, or the row was lost with a broken history file | Listed under the **No words** chip with Play, Send again and Delete |
+
+### Audio after delivery
+
+`KeptAudioStore` deletes kept audio 30 days after it was recorded. Settings > Dictation > **Keep audio** offers 7, 30 and 90 days and "Don't keep", and deletes all of it on request. Both ask first when audio would go now. Neither touches `pending-audio/`. The cleanup runs at launch and every 6 hours.
+
+- **The row holds the link** (`HistoryEntry.audio`). A continued row has several recordings, played and sent in order. A row that came from Send again uses the same recording as the first row, so deleting a row deletes only audio that no other row uses.
+- **The row is saved before the audio moves.** If the app dies in between, the next launch finds a waiting recording that a row already uses and only puts it away.
+- **Send again** transcribes with the provider chosen now and adds a new row on top, marked "Sent again". The old words stay. Nothing is pasted or copied.
+- **History limits.** `dictations.json` keeps the newest 200 rows and every older row whose audio is still there. The Inbox builds 60 rows and adds more while you scroll.
+- **Sync.** Audio and the link to it stay on the device that recorded it: neither the phone sync nor the cloud payload has a field for them. A row deleted on the Mac is also deleted in the Atika cloud. When a cloud row is deleted on another device, its audio here goes too. Phone sync over the local network does not carry deletions.
+- **An unreadable `dictations.json`** is renamed to `dictations.unreadable-<time>.json`, so the next save does not replace it. Its audio is listed under No words.
 
 ### On the phone
 
 `Recorder` writes to `files/queue/rec-<time>.wav` with no buffer in between, so a killed app loses only the sound it had not read yet. The header stays empty until the recording ends. Only a cancel, **Discard** or a take under 0.2 s deletes a file. Everything else that ends a recording queues it: stop, a screen that closes, the bubble turned off, a microphone that stops, or a full disk. A rotation does not end it.
 
-`Store.recoverRecordings` runs before each queue pass. It looks for recordings that are neither in `queue.json` nor held by a `Recorder` of this process (`Recorder.lost`), repairs the header and queues them as `recovered`. That covers an app that died while recording and a `queue.json` that could not be read. Their words go to History as kept, and never into another app or onto the clipboard. The words are saved in History before the file is deleted. If saving fails, the recording stays with "The words could not be saved".
+`Recordings.recover` runs before each queue pass. It looks for recordings that are neither in `queue.json` nor held by a `Recorder` of this process (`Recorder.lost`), repairs the header and queues them as `recovered`. That covers an app that died while recording and a `queue.json` that could not be read. Their words go to History as kept, and never into another app or onto the clipboard. If the words cannot be saved in History, the recording stays with "The words could not be saved".
+
+Once the words are saved, `Recordings.settle` moves the file from `files/queue/` to `files/kept/`, with the same rules as on the Mac: 30 days, the same choices in Settings > Voice, Send again as a new row, and **No words** for recordings without speech. The differences:
+
+- The links between rows and recordings are in `kept-audio.json`, not in the rows, because in cloud mode the rows come from the cloud database. The link is written after the row and before the file moves.
+- `dictations.json` keeps the newest 500 rows and every older row whose audio is still there.
+- The Mac sends its own copy of each row with every sync. `deleted-dictations.json` holds the ids of rows deleted on the phone, so they do not come back.
+- A recording's date is the time in its file name.
+- The cleanup runs with each queue pass (launch, return to the app, each dictation) and in the 15-minute `SyncJob`.
+- `queue.json`, `chat.json` and `kept-audio.json` are also put aside when they cannot be read.
 
 ## Why these choices
 
+- **A separate folder for kept audio.** A status in `pending-audio/` would have been enough for this build, but an older build that does not know the status would send every kept recording again after a rollback.
 - **OpenRouter pieces while you speak.** On 2026-12-09 a 106.8 s dictation sent as one request took 149 s, while 9.8 s took 1.2 s and 47.3 s took 2.8 s the same day (`app.log`). The long request had stalled, and no timeout ended it. OpenRouter's speech-to-text guide also says upstream providers time out after 60 s per request and that longer audio should be split. Pieces keep each request short, the deadline ends a stalled one, and only the last piece is still in flight on release.
 - **Streaming while you speak.** Sending the whole recording after release cost 1 to 2.7 s for every dictation. With Soniox `stt-rt-v6`, audio sent in 100 ms frames and finalized at release, the final English text arrived about 50 ms after release (measured on 2026-12-09).
 - **`AVCaptureSession` for the microphone.** `AVAudioEngine` only records from the system's default microphone. When that was a pair of Bluetooth earbuds with a stuck microphone, it froze or crashed the app, and choosing another device left it silent. `app.log` shows 21 recordings without audio from 9 to 16 July 2026, and none after the change.

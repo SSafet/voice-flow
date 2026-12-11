@@ -19,10 +19,10 @@ The Mac entries in `mac-frontend.md` and `dictation.md` are the source for anyth
 - Decision: "One of the most important things that I care about when using the application is not to lose what I've dictated ... it doesn't matter what happens, that we will still have the audio. That we can then at any point send for transcription." Only a cancel or Discard by the user, or a take under 0.2 s, deletes a recording. Every other ending keeps the file and queues it, and the next start of the app or the bubble queues files that the queue does not know.
 - Date: 2026-12-11
 - Source: 2026-12-11, relayed quote (above)
-- Applies to: Android `Recorder`, `Store.keep`, `Store.recoverRecordings`, `DictationProcessor`, `BubbleService.onDestroy`, `MainActivity.onDestroy`
-- Enforced by: `android/app/src/test/kotlin/com/voiceflow/mobile/RecorderTest.kt`, `android/app/src/test/kotlin/com/voiceflow/mobile/SpokenPiecesTest.kt` (words that cannot be saved)
+- Applies to: Android `Recorder`, `Recordings.keep`, `Recordings.recover`, `DictationProcessor`, `BubbleService.onDestroy`, `MainActivity.onDestroy`
+- Enforced by: `android/app/src/test/kotlin/com/voiceflow/mobile/RecorderTest.kt`, `android/app/src/test/kotlin/com/voiceflow/mobile/SpokenPiecesTest.kt` (words that cannot be saved), `android/app/src/test/kotlin/com/voiceflow/mobile/KeptAudioTest.kt` (undelivered recordings never expire)
 - Breaks if violated: a crash, a rotation or a full phone deletes or hides something he said.
-- Open: these choices come from the agent, and Safet has not seen them yet. Recovered words go to History as kept, not to the clipboard. Words spoken into the Chat field are also saved in History. How long audio is kept after delivery has not changed: it is deleted once the words are saved.
+- Open: these choices come from the agent, and Safet has not seen them yet. Recovered words go to History as kept, not to the clipboard. Words spoken into the Chat field are also saved in History. What happens to audio after delivery is in `dictation.md`, "Audio is kept for 30 days after delivery".
 
 ## No agents on the phone
 
