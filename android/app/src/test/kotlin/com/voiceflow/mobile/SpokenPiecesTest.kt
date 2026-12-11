@@ -80,6 +80,8 @@ class SpokenPiecesTest {
     private class Recordings(private var item: QueueItem?) : QueueRepository {
         override fun queue() = listOfNotNull(item).toMutableList()
         override fun dequeue(id: String) { File(item!!.file).delete(); item = null }
+        override fun isDelivered(item: QueueItem) = false
+        override fun settle(id: String) = dequeue(id)
         override fun markFailed(id: String, reason: String) { item = item?.copy(status = QueueStatus.FAILED, error = reason) }
         override fun markPending(id: String, note: String?) { item = item?.copy(status = QueueStatus.PENDING, error = note) }
         override fun resetForRetry(id: String): Boolean { markPending(id, null); return true }

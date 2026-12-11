@@ -11,12 +11,15 @@ final class SettingsStore: ObservableObject {
     var onAnnotateHotkeyChanged: ((HotkeySpec) -> Void)?
     var onSettingsChanged: (() -> Void)?
     var onPreviewVoice: ((String) -> Void)?
+    var onKeptAudioChanged: (() -> Void)?
 
     @Published var provider: DictationProvider { didSet { commit() } }
     @Published var dictationModels: [String: String] { didSet { commit() } }
     @Published var sonioxRegion: SonioxRegion { didSet { commit() } }
     @Published var dictationLanguagesText: String { didSet { commit() } }
     @Published var dropFillers: Bool { didSet { commit() } }
+    @Published private(set) var keepAudioDays: Int { didSet { commit() } }
+    @Published private(set) var keptAudio: [KeptRecording] = []
     @Published var micDeviceUID: String { didSet { commit() } }
     @Published var micDeviceName: String { didSet { commit() } }
     @Published var soundsEnabled: Bool { didSet { commit() } }
@@ -77,6 +80,7 @@ final class SettingsStore: ObservableObject {
         sonioxRegion = s.sonioxRegion
         dictationLanguagesText = s.dictationLanguages.joined(separator: ", ")
         dropFillers = s.dictationDropFillers
+        keepAudioDays = s.keepAudioDays
         micDeviceUID = s.micDeviceUID
         micDeviceName = s.micDeviceName
         soundsEnabled = s.soundsEnabled
@@ -162,6 +166,21 @@ final class SettingsStore: ObservableObject {
         loaded = true
     }
 
+    func reloadKeptAudio() { keptAudio = KeptAudioStore.recordings() }
+
+    func setKeepAudioDays(_ days: Int) {
+        keepAudioDays = days
+        KeptAudioStore.expire(days: days)
+        reloadKeptAudio()
+        onKeptAudioChanged?()
+    }
+
+    func deleteKeptAudio() {
+        KeptAudioStore.remove(KeptAudioStore.recordings().map(\.id))
+        reloadKeptAudio()
+        onKeptAudioChanged?()
+    }
+
     var speechVoice: String {
         get { speechProvider == .gemini ? geminiSpeechVoice : ttsVoice }
         set { if speechProvider == .gemini { geminiSpeechVoice = newValue } else { ttsVoice = newValue } }
@@ -195,6 +214,7 @@ final class SettingsStore: ObservableObject {
         s.sonioxRegion = sonioxRegion
         s.dictationLanguages = SpokenLanguages.parse(dictationLanguagesText)
         s.dictationDropFillers = dropFillers
+        s.keepAudioDays = keepAudioDays
         s.micDeviceUID = micDeviceUID
         s.micDeviceName = micDeviceName
         s.soundsEnabled = soundsEnabled
@@ -1458,6 +1478,70 @@ private struct CardCaption: View {
     }
 }
 
+/// How long the audio of finished dictations stays, the space it takes, and Delete all.
+struct KeptAudioRows: View {
+    enum Deletion: Equatable {
+        case all
+        case olderThan(days: Int)
+    }
+
+    @ObservedObject var store: SettingsStore
+    @State var asking: Deletion?
+
+    static func title(days: Int) -> String { days == 0 ? "Don't keep" : "\(days) days" }
+
+    static func summary(_ recordings: [KeptRecording]) -> String {
+        guard !recordings.isEmpty else { return "No recordings kept" }
+        let size = ByteCountFormatter.string(fromByteCount: Int64(recordings.reduce(0) { $0 + $1.bytes }), countStyle: .file)
+        return "\(count(recordings.count)) · \(size)"
+    }
+
+    private static func count(_ recordings: Int) -> String { recordings == 1 ? "1 recording" : "\(recordings) recordings" }
+
+    private var question: String {
+        guard case .olderThan(let days) = asking else {
+            return "Delete \(Self.count(store.keptAudio.count))? The words stay."
+        }
+        return "Delete \(Self.count(KeptAudioStore.expired(days: days).count)) now? The words stay."
+    }
+
+    var body: some View {
+        PanelSettingsRow(title: "Keep audio") {
+            Picker("Keep audio", selection: Binding(get: { store.keepAudioDays }, set: pick)) {
+                ForEach(Set(KeptAudioStore.dayChoices + [store.keepAudioDays]).sorted(), id: \.self) {
+                    Text(Self.title(days: $0)).tag($0)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        HStack(spacing: 8) {
+            Text(asking == nil ? Self.summary(store.keptAudio) : question)
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color(nsColor: asking == nil ? Theme.text3 : Theme.text))
+            Spacer(minLength: 8)
+            if asking != nil {
+                Button("Cancel") { asking = nil }
+                Button("Delete", role: .destructive, action: delete).tint(Color(nsColor: Theme.coral))
+            } else if !store.keptAudio.isEmpty {
+                Button("Delete all…") { asking = .all }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .onAppear { store.reloadKeptAudio() }
+    }
+
+    private func pick(_ days: Int) {
+        if KeptAudioStore.expired(days: days).isEmpty { store.setKeepAudioDays(days) } else { asking = .olderThan(days: days) }
+    }
+
+    private func delete() {
+        if case .olderThan(let days) = asking { store.setKeepAudioDays(days) } else { store.deleteKeptAudio() }
+        asking = nil
+    }
+}
+
 struct PanelSettingsView: View {
     @ObservedObject var store: SettingsStore
     @ObservedObject private var transcriptionModels = OpenRouterTranscriptionCatalog.shared
@@ -1586,6 +1670,8 @@ struct PanelSettingsView: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 220)
             }
+            CardDivider()
+            KeptAudioRows(store: store)
             if let missing = store.missingDictationKey {
                 CardDivider()
                 PanelKeyRow(account: missing, store: store)
@@ -1830,6 +1916,7 @@ final class SettingsPanelController {
     var onAnnotateHotkeyChanged: ((HotkeySpec) -> Void)? { didSet { store.onAnnotateHotkeyChanged = onAnnotateHotkeyChanged } }
     var onSettingsChanged: (() -> Void)? { didSet { store.onSettingsChanged = onSettingsChanged } }
     var onPreviewVoice: ((String) -> Void)? { didSet { store.onPreviewVoice = onPreviewVoice } }
+    var onKeptAudioChanged: (() -> Void)? { didSet { store.onKeptAudioChanged = onKeptAudioChanged } }
     var onOpenAdvanced: ((AdvancedSurface) -> Void)?
     var onPairPhone: (() -> Void)?
 
@@ -1860,6 +1947,7 @@ final class SettingsPanelController {
         if visible {
             store.reloadAssistantSettings()
             store.reloadVoiceSettings()
+            store.reloadKeptAudio()
             state.shown += 1
             if liveMicLevel { mic.start(microphone: store.micDeviceUID) }
         } else {

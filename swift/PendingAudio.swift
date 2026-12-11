@@ -15,11 +15,10 @@ struct PendingRecording: Equatable {
 }
 
 enum PendingAudioStore {
-    static let emptyLimit = 50
-    private static let wavHeaderBytes = 44
+    fileprivate static let wavHeaderBytes = 44
 
     static func directory(root: VoiceFlowPaths = .shared) -> URL {
-        root.directory("pending-audio")
+        root.privateDirectory("pending-audio")
     }
 
     static func save(pcm: Data, runId: UUID, sampleRate: Int = 16_000, root: VoiceFlowPaths = .shared) {
@@ -51,8 +50,6 @@ enum PendingAudioStore {
         } catch {
             vflog("pending-audio: status save failed for \(runId): \(error)")
         }
-        let empties = recordings(root: root).filter { $0.status == .empty }
-        empties.dropFirst(emptyLimit).forEach { remove(runId: $0.id, root: root) }
     }
 
     static func remove(runId: UUID, root: VoiceFlowPaths = .shared) {
@@ -81,11 +78,24 @@ enum PendingAudioStore {
         }.sorted { $0.recordedAt > $1.recordedAt }
     }
 
+    /// What a launch still has to send. A recording whose words already have a row, or that an older
+    /// version marked as having no speech, is only put away.
+    static func interrupted(delivered: Set<UUID>, days: Int = UserSettings.shared.keepAudioDays,
+                            root: VoiceFlowPaths = .shared) -> [PendingRecording] {
+        recordings(root: root).filter { recording in
+            if recording.status == .empty || delivered.contains(recording.id) {
+                KeptAudioStore.keep(runId: recording.id, days: days, root: root)
+                return false
+            }
+            return recording.status == .waiting
+        }
+    }
+
     static func pcm(runId: UUID, root: VoiceFlowPaths = .shared) -> Data? {
         (try? Data(contentsOf: file(runId, "wav", root))).map { Data($0.dropFirst(wavHeaderBytes)) }
     }
 
-    private static func file(_ id: UUID, _ type: String, _ root: VoiceFlowPaths) -> URL {
+    fileprivate static func file(_ id: UUID, _ type: String, _ root: VoiceFlowPaths) -> URL {
         directory(root: root).appendingPathComponent("\(id.uuidString).\(type)")
     }
 
@@ -109,5 +119,85 @@ enum PendingAudioStore {
         append(UInt32(pcm.count))
         data.append(pcm)
         return data
+    }
+}
+
+struct KeptRecording: Equatable {
+    let id: UUID
+    let recordedAt: Date
+    let seconds: Double
+    let bytes: Int
+}
+
+/// The audio of recordings that are finished: their words have a row, or no speech was heard in them.
+/// It has a folder of its own, so recovery can never send one again, also not in an older version of the app.
+enum KeptAudioStore {
+    static let dayChoices = [0, 7, 30, 90]
+
+    static func directory(root: VoiceFlowPaths = .shared) -> URL {
+        root.privateDirectory("kept-audio")
+    }
+
+    static func keep(runId: UUID, days: Int = UserSettings.shared.keepAudioDays, root: VoiceFlowPaths = .shared) {
+        let source = PendingAudioStore.file(runId, "wav", root), target = file(runId, root)
+        if days > 0, FileManager.default.fileExists(atPath: source.path) {
+            guard rename(source.path, target.path) == 0 else {
+                return vflog("kept-audio: could not keep \(runId): \(String(cString: strerror(errno)))")
+            }
+            chmod(target.path, 0o600)
+        }
+        PendingAudioStore.remove(runId: runId, root: root)
+    }
+
+    static func recordings(root: VoiceFlowPaths = .shared) -> [KeptRecording] {
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: directory(root: root), includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: .skipsHiddenFiles)) ?? []
+        return urls.compactMap { url in
+            guard url.pathExtension == "wav",
+                  let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
+                  let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let recordedAt = values.contentModificationDate, let bytes = values.fileSize else { return nil }
+            return KeptRecording(
+                id: id, recordedAt: recordedAt,
+                seconds: Double(max(0, bytes - PendingAudioStore.wavHeaderBytes)) / 32_000, bytes: bytes)
+        }.sorted { $0.recordedAt > $1.recordedAt }
+    }
+
+    static func expired(days: Int, now: Date = Date(), root: VoiceFlowPaths = .shared) -> [KeptRecording] {
+        let oldest = now.addingTimeInterval(-Double(days) * 86_400)
+        return recordings(root: root).filter { days == 0 || $0.recordedAt < oldest }
+    }
+
+    @discardableResult
+    static func expire(days: Int = UserSettings.shared.keepAudioDays, now: Date = Date(),
+                       root: VoiceFlowPaths = .shared) -> Int {
+        let old = expired(days: days, now: now, root: root)
+        remove(old.map(\.id), root: root)
+        if !old.isEmpty { vflog("kept-audio: deleted \(old.count) recording(s) older than \(days) day(s)") }
+        return old.count
+    }
+
+    static func remove(_ ids: [UUID], root: VoiceFlowPaths = .shared) {
+        for id in ids { try? FileManager.default.removeItem(at: file(id, root)) }
+    }
+
+    static func pcm(runId: UUID, root: VoiceFlowPaths = .shared) -> Data? {
+        (try? Data(contentsOf: file(runId, root))).map { Data($0.dropFirst(PendingAudioStore.wavHeaderBytes)) }
+    }
+
+    /// The words of one row's recordings, in the order they were spoken.
+    static func words(in ids: [UUID], root: VoiceFlowPaths = .shared,
+                      transcribe: (Data) async throws -> String) async throws -> String {
+        var texts: [String] = []
+        for id in ids {
+            guard let pcm = pcm(runId: id, root: root) else { continue }
+            texts.append(try await transcribe(pcm))
+        }
+        return texts.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    private static func file(_ id: UUID, _ root: VoiceFlowPaths) -> URL {
+        directory(root: root).appendingPathComponent("\(id.uuidString).wav")
     }
 }

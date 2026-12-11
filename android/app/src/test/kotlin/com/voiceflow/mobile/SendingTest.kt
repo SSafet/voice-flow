@@ -17,6 +17,8 @@ class SendingTest {
         private val items = initial.toMutableList()
         override fun queue() = synchronized(items) { items.toMutableList() }
         override fun dequeue(id: String) { synchronized(items) { items.removeAll { it.id == id } } }
+        override fun isDelivered(item: QueueItem) = false
+        override fun settle(id: String) = dequeue(id)
         override fun markFailed(id: String, reason: String) = change(id) { it.copy(status = QueueStatus.FAILED, error = reason) }
         override fun markPending(id: String, note: String?) = change(id) { it.copy(status = QueueStatus.PENDING, error = note) }
         override fun resetForRetry(id: String): Boolean {

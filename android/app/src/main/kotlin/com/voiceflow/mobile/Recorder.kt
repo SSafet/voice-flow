@@ -260,6 +260,9 @@ class Recorder(private val openMicrophone: () -> Microphone = ::PhoneMicrophone)
             inHand.remove(file.name)
         }
 
+        fun recordedAt(file: File): Long =
+            file.nameWithoutExtension.removePrefix("rec-").toLongOrNull() ?: file.lastModified()
+
         /**
          * Recordings on disk that neither the queue nor a recorder of this process knows: the app died while it
          * recorded, or the queue could not be read.
@@ -268,8 +271,7 @@ class Recorder(private val openMicrophone: () -> Microphone = ::PhoneMicrophone)
             val queued = queue.map { File(it.file).name }.toSet()
             val files = dir.listFiles { file -> file.name.startsWith("rec-") && file.extension == "wav" }.orEmpty()
             return files.filter { it.name !in queued && it.name !in inHand }.sortedBy { it.name }.mapNotNull { file ->
-                val startedAt = file.nameWithoutExtension.removePrefix("rec-").toLongOrNull() ?: file.lastModified()
-                runCatching { WavFormat.finish(file).queueItem(QueueItem.RECOVERED, startedAt) }.getOrNull()
+                runCatching { WavFormat.finish(file).queueItem(QueueItem.RECOVERED, recordedAt(file)) }.getOrNull()
             }
         }
     }

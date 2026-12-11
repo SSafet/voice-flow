@@ -146,6 +146,8 @@ class UserSettings {
     var dictationLanguages: [String] = []
     var sonioxRegion: SonioxRegion = .us
     var dictationDropFillers = true
+    /// 0 deletes the audio as soon as the words are delivered.
+    var keepAudioDays = 30
     var speechProvider: SpeechProvider = .openai
     var geminiSpeechModel: String = SpeechProvider.gemini.models[0].id
     var geminiSpeechVoice: String = SpeechProvider.gemini.defaultVoice
@@ -263,6 +265,7 @@ class UserSettings {
         if let v = dict["dictation_languages"] as? [String] { dictationLanguages = SpokenLanguages.codes(v) }
         if let v = (dict["soniox_region"] as? String).flatMap(SonioxRegion.init) { sonioxRegion = v }
         if let v = dict["dictation_drop_fillers"] as? Bool { dictationDropFillers = v }
+        if let v = dict["keep_audio_days"] as? Int { keepAudioDays = max(0, v) }
         if let v = (dict["speech_provider"] as? String).flatMap(SpeechProvider.init) { speechProvider = v }
         if let v = dict["gemini_speech_model"] as? String { geminiSpeechModel = SpeechProvider.gemini.model(v).id }
         if let v = dict["gemini_speech_voice"] as? String { geminiSpeechVoice = SpeechProvider.gemini.voice(v) }
@@ -362,6 +365,7 @@ class UserSettings {
             "dictation_languages": dictationLanguages,
             "soniox_region": sonioxRegion.rawValue,
             "dictation_drop_fillers": dictationDropFillers,
+            "keep_audio_days": keepAudioDays,
             "speech_provider": speechProvider.rawValue,
             "gemini_speech_model": geminiSpeechModel,
             "gemini_speech_voice": geminiSpeechVoice,

@@ -26,6 +26,7 @@ class SyncJob : JobService() {
         runs.put(params.jobId, run)?.future?.cancel(true)
         run.future = executor.submit {
             val store = Store(applicationContext)
+            store.tidyAudio()
             val client = SyncClient(applicationContext, store, Keys(applicationContext))
             val retry = runCatching {
                 if (!client.configured()) false

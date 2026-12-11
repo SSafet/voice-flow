@@ -102,6 +102,8 @@ class TranscriberAndQueueTest {
             items.removeAll { it.id == id }
             Unit
         }
+        override fun isDelivered(item: QueueItem) = false
+        override fun settle(id: String) = dequeue(id)
         override fun markFailed(id: String, reason: String) = synchronized(items) {
             for (i in items.indices) {
                 if (items[i].id == id) items[i] = items[i].copy(status = QueueStatus.FAILED, error = reason)

@@ -4,13 +4,33 @@ import java.io.File
 
 sealed class QueueEvent {
     data class Transcribed(val item: QueueItem, val text: String) : QueueEvent()
+    data class NothingHeard(val item: QueueItem) : QueueEvent()
     data class Failed(val item: QueueItem, val reason: String) : QueueEvent()
     data class Stopped(val item: QueueItem) : QueueEvent()
     data class Offline(val item: QueueItem, val pendingCount: Int) : QueueEvent()
     data class MissingKey(val pendingCount: Int) : QueueEvent()
 }
 
+sealed class SentAgain {
+    data class Words(val text: String) : SentAgain()
+    data class Failed(val reason: String) : SentAgain()
+}
+
 object DictationProcessor {
+    /** Sends kept audio once more and returns the words as one text. It changes nothing that is saved. */
+    fun sendAgain(files: List<File>, config: DictationConfig, sending: Sending, transcribe: (File) -> String): SentAgain {
+        val words = try {
+            files.map { file -> sending.run { transcribe(file) }.trim() }.filter { it.isNotEmpty() }
+        } catch (_: SendingStopped) {
+            return SentAgain.Failed(SendingStopped.MESSAGE)
+        } catch (e: Net.HttpError) {
+            return SentAgain.Failed(Transcriber.humanError(config.provider, e))
+        } catch (_: Exception) {
+            return SentAgain.Failed("No connection. The recording is still here")
+        }
+        return if (words.isEmpty()) SentAgain.Failed("No words heard") else SentAgain.Words(words.joinToString("\n\n"))
+    }
+
     fun drain(
         repository: QueueRepository,
         claimer: QueueClaimer,
@@ -31,6 +51,10 @@ object DictationProcessor {
             try {
                 val current = repository.queue().firstOrNull { it.id == snapshot.id } ?: continue
                 if (current.status != QueueStatus.PENDING) continue
+                if (repository.isDelivered(current)) {
+                    repository.settle(current.id)
+                    continue
+                }
                 val file = File(current.file)
                 if (!file.exists()) {
                     repository.dequeue(current.id)
@@ -56,9 +80,8 @@ object DictationProcessor {
                 }
                 if (text.isBlank()) {
                     claimer.forget(current.id)
-                    val reason = "Nothing heard in recording"
-                    repository.markFailed(current.id, reason)
-                    onEvent(QueueEvent.Failed(current, reason))
+                    repository.settle(current.id)
+                    onEvent(QueueEvent.NothingHeard(current))
                     continue
                 }
                 try {
@@ -69,7 +92,7 @@ object DictationProcessor {
                     onEvent(QueueEvent.Failed(current, reason))
                     continue
                 }
-                repository.dequeue(current.id)
+                repository.settle(current.id)
                 claimer.forget(current.id)
             } finally {
                 claimer.release(snapshot.id)

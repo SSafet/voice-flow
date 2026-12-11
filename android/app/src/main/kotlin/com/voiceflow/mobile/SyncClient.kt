@@ -226,7 +226,7 @@ class SyncClient(private val context: Context, private val store: Store, private
         return synchronized(Store.lock) {
             val freshDictations = store.dictations()
             val freshChat = store.chat()
-            val pulled = SyncMerge.apply(freshDictations, freshChat, outDictations, outChat, response)
+            val pulled = SyncMerge.apply(freshDictations, freshChat, outDictations, outChat, response, store.deletedDictations())
             store.saveDictations(freshDictations)
             store.saveChat(freshChat)
 

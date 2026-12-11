@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.text.InputType
+import android.text.format.Formatter
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -22,6 +23,7 @@ class VoiceSettings(
     private val ui = Ui(activity)
     private val prefs = activity.getSharedPreferences("app", Context.MODE_PRIVATE)
     private val keys = Keys(activity)
+    private val store = Store(activity)
     private val catalog = OpenRouterTranscriptionCatalog.shared(activity)
     private val preview = ui.text("", 14f, Palette.accent, bold = true)
     val view: LinearLayout = ui.column()
@@ -67,8 +69,47 @@ class VoiceSettings(
         rows += ui.switch("Polish with AI, slower", prefs.getBoolean("llm_cleanup_enabled", false)) {
             prefs.edit().putBoolean("llm_cleanup_enabled", it).apply()
         }
+        rows += ui.setting("Keep audio", ui.value(daysLabel(store.keepAudioDays))) { pickDays() }
+        val kept = store.recordings.kept()
+        if (kept.isNotEmpty()) {
+            val size = Formatter.formatShortFileSize(activity, kept.sumOf { it.file.length() })
+            rows += ui.setting("${count(kept)} · $size", ui.pill("Delete all", Palette.red, Palette.cardHi) {
+                confirmDelete(kept) { store.recordings.delete(it) }
+            })
+        }
         rows += ui.note(listOfNotNull(macNote(), delivery()).joinToString("\n"))
         return ui.group("Dictation", rows)
+    }
+
+    private fun daysLabel(days: Int) = if (days == 0) "Don't keep" else "$days days"
+
+    private fun count(kept: List<KeptRecording>) = if (kept.size == 1) "1 recording" else "${kept.size} recordings"
+
+    /** Audio whose words are saved. What was not sent is never deleted by a setting. */
+    private fun pickDays() {
+        val choices = listOf(0, 7, 30, 90).map { Choice("$it", daysLabel(it)) }
+        SearchableList(activity, "Keep audio after the words are saved", "", choices, "${store.keepAudioDays}") { picked ->
+            val days = picked.toInt()
+            val tooOld = store.recordings.tooOld(days)
+            fun use() {
+                store.keepAudioDays = days
+                build()
+            }
+            if (tooOld.isEmpty()) use()
+            else confirmDelete(tooOld) {
+                store.recordings.delete(it)
+                use()
+            }
+        }.show()
+    }
+
+    private fun confirmDelete(kept: List<KeptRecording>, delete: (List<String>) -> Unit) {
+        AlertDialog.Builder(activity).setTitle("Delete ${count(kept)}?").setMessage("The words stay.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                delete(kept.map { it.file.name })
+                build()
+            }.show()
     }
 
     private fun modelChoices(current: String): List<Choice> = when (provider) {

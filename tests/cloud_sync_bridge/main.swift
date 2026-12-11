@@ -98,3 +98,40 @@ try prove(wakes == 1, "a real native edit must wake sync exactly once")
 reopened.captureDictations([independent])
 try prove(wakes == 1, "repeated native persistence must not wake sync again")
 print("PASS cloud native scheduling: unchanged/projected saves stay quiet; a real edit wakes sync once")
+
+// Audio belongs to the Mac that recorded it: the cloud gets the words only,
+// a projection keeps the row's link to its audio, and a deleted row stays
+// deleted on both sides and takes its audio along.
+let recording = UUID(), remotelyDeleted = UUID()
+for id in [recording, remotelyDeleted] {
+    PendingAudioStore.save(pcm: Data(count: 32_000), runId: id)
+    KeptAudioStore.keep(runId: id, days: 30)
+}
+let inbox = DictationsView()
+inbox.addEntry(text: "words with audio", time: "10:00:00", destination: .kept, id: "with-audio", audio: [recording], sentAgain: true)
+inbox.addEntry(text: "deleted on the phone", time: "10:01:00", destination: .kept, id: "remote-delete", audio: [remotelyDeleted])
+state = try reopened.store!.state(partition)
+try prove(state.records["dictations:with-audio"]?.payload?.text == "words with audio", "a row with audio still syncs its words")
+let stored = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+try prove(!stored.contains(recording.uuidString) && !stored.contains("sentAgain"), "nothing about the audio reaches the cloud")
+let sent = try reopened.store!.nextOperations(partition).filter { $0.recordId == "remote-delete" }
+try reopened.store!.acknowledge(sent.map {
+    CloudReceipt(operationId: $0.operationId, status: "applied", seq: "1", record: CloudRecord(
+        collection: .dictations, recordId: $0.recordId, version: "1", schemaVersion: 1, payload: $0.payload, deletedAt: nil, seq: "1"))
+}, sent: sent, partition: partition)
+try reopened.store!.apply(CloudPage(changes: [CloudChange(seq: "1", kind: "record", record: CloudRecord(
+    collection: .dictations, recordId: "remote-delete", version: "2", schemaVersion: 1, payload: nil,
+    deletedAt: CloudWire.timestamp(), seq: "1"))], nextCursor: "1", hasMore: false, highWatermark: "1", epoch: "epoch-a",
+    serverTime: CloudWire.timestamp()), partition: partition)
+try reopened.projectDictations()
+inbox.reloadSavedEntries()
+try prove(DictationsView.recentEntries(limit: .max).first { $0.id == "with-audio" }?.audio == [recording]
+          && KeptAudioStore.pcm(runId: recording) != nil, "a projection keeps the row's audio")
+try prove(!DictationsView.recentEntries(limit: .max).contains { $0.id == "remote-delete" }
+          && KeptAudioStore.pcm(runId: remotelyDeleted) == nil, "a row deleted on another device takes its audio along")
+inbox.deleteEntry(id: "with-audio")
+try prove(reopened.store!.state(partition).records["dictations:with-audio"]?.pending.last?.op == "delete", "deleting a row is sent to the cloud")
+try reopened.projectDictations()
+try prove(!DictationsView.recentEntries(limit: .max).contains { $0.id == "with-audio" }
+          && KeptAudioStore.pcm(runId: recording) == nil, "a deleted row does not come back from the cloud")
+print("PASS kept audio and cloud sync: words only, links survive a projection, deletes travel both ways")

@@ -1,7 +1,6 @@
 package com.voiceflow.mobile
 
 import android.content.Context
-import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -140,6 +139,8 @@ class QueueClaimer {
 
     fun isClaimed(id: String): Boolean = synchronized(claimed) { id in claimed }
 
+    fun claimed(): Set<String> = synchronized(claimed) { claimed.keys.toSet() }
+
     fun anyClaimed(): Boolean = synchronized(claimed) { claimed.isNotEmpty() }
 
     /** True when the recording was being sent. The drain that sends it then keeps it as not sent. */
@@ -153,6 +154,10 @@ class QueueClaimer {
 interface QueueRepository {
     fun queue(): MutableList<QueueItem>
     fun dequeue(id: String)
+    /** True when the words were saved and only the audio was not put away yet. */
+    fun isDelivered(item: QueueItem): Boolean
+    /** Nothing more to send: the audio leaves the queue and is kept for a while. */
+    fun settle(id: String)
     fun markFailed(id: String, reason: String)
     fun markPending(id: String, note: String?)
     fun resetForRetry(id: String): Boolean
@@ -165,7 +170,7 @@ fun QueueRepository.stopSending(claimer: QueueClaimer, chosen: (QueueItem) -> Bo
     return waiting.size
 }
 
-class Store(private val context: Context) : QueueRepository {
+class Store(private val context: Context) {
     companion object {
         val lock = Any()
         val claims = QueueClaimer()
@@ -173,24 +178,13 @@ class Store(private val context: Context) : QueueRepository {
 
     private val dictationsFile get() = File(context.filesDir, "dictations.json")
     private val chatFile get() = File(context.filesDir, "chat.json")
-    private val queueFile get() = File(context.filesDir, "queue.json")
-    val audioDir: File get() = File(context.filesDir, "queue").apply { mkdirs() }
+    private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
+    val recordings = Recordings(context.filesDir, AtomicDisk) { keepAudioDays }
+    private val history = History(context.filesDir, AtomicDisk, recordings)
 
-    private fun readArray(f: File): JSONArray =
-        if (f.exists()) try { JSONArray(f.readText()) } catch (_: Exception) { JSONArray() }
-        else JSONArray()
-
-    private fun writeArray(f: File, arr: JSONArray) {
-        val atomic = AtomicFile(f)
-        val out = atomic.startWrite()
-        try {
-            out.write(arr.toString().toByteArray(Charsets.UTF_8))
-            atomic.finishWrite(out)
-        } catch (error: Throwable) {
-            atomic.failWrite(out)
-            throw error
-        }
-    }
+    var keepAudioDays: Int
+        get() = prefs.getInt(Recordings.KEEP_DAYS, Recordings.DEFAULT_DAYS)
+        set(value) = prefs.edit().putInt(Recordings.KEEP_DAYS, value).apply()
 
     private fun legacyForCloud(file: File): JSONArray = synchronized(lock) {
         if (!file.exists()) return@synchronized JSONArray()
@@ -199,15 +193,7 @@ class Store(private val context: Context) : QueueRepository {
         val backup = File(context.filesDir, "cloud-import-backup/${file.name}")
         if (!backup.exists()) {
             backup.parentFile!!.mkdirs()
-            val atomic = AtomicFile(backup)
-            val out = atomic.startWrite()
-            try {
-                out.write(bytes)
-                atomic.finishWrite(out)
-            } catch (error: Throwable) {
-                atomic.failWrite(out)
-                throw error
-            }
+            AtomicDisk.write(backup, bytes)
         }
         val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         var changed = false
@@ -219,7 +205,7 @@ class Store(private val context: Context) : QueueRepository {
             }
             CloudWire.id(row.getString("id"))
         }
-        if (changed) writeArray(file, array)
+        if (changed) AtomicDisk.write(file, array.toString().toByteArray(Charsets.UTF_8))
         array
     }
 
@@ -234,8 +220,7 @@ class Store(private val context: Context) : QueueRepository {
     }
 
     fun dictations(): MutableList<DictationEntry> = synchronized(lock) {
-        val arr = readArray(dictationsFile)
-        val local = MutableList(arr.length()) { DictationEntry.fromJson(arr.getJSONObject(it)) }
+        val local = history.rows()
         val cloud = CloudSync(context)
         val partition = cloud.preferences.partition
         if (cloud.preferences.transport != SyncTransport.CLOUD || partition == null) return@synchronized local
@@ -265,25 +250,44 @@ class Store(private val context: Context) : QueueRepository {
                 cloud.engine.sourceOwner(CloudCollection.DICTATIONS, it.id).let { owner -> owner == null || owner == partition }
             }.forEach { rows[it.id] = it }
         }
-        rows.values.sortedWith(compareByDescending<DictationEntry> { it.date }.thenByDescending { it.time }).take(500).toMutableList()
+        history.cut(rows.values.sortedWith(compareByDescending<DictationEntry> { it.date }.thenByDescending { it.time })).toMutableList()
     }
 
-    fun saveDictations(list: List<DictationEntry>) = synchronized(lock) {
-        val arr = JSONArray()
-        list.take(500).forEach { arr.put(it.toJson()) }
-        writeArray(dictationsFile, arr)
-    }
+    fun saveDictations(list: List<DictationEntry>) = synchronized(lock) { history.save(list) }
 
-    fun addDictation(entry: DictationEntry) = synchronized(lock) {
+    fun deletedDictations(): Set<String> = synchronized(lock) { history.deleted() }
+
+    /** `audio` names the recordings that these words came from. */
+    fun addDictation(entry: DictationEntry, audio: List<String> = emptyList(), sentAgain: Boolean = false) = synchronized(lock) {
         CloudSync(context).let { it.capture(listOf(it.dictation(entry))) }
-        val list = dictations()
-        list.removeAll { it.id == entry.id }
-        list.add(0, entry)
-        saveDictations(list)
+        history.add(entry, audio, sentAgain, dictations())
         if (!entry.synced) SyncJob.request(context)
     }
 
-    fun appendToDictation(id: String, text: String): Boolean = synchronized(lock) {
+    /** Also deletes the audio. With Atika the row goes on the other devices too. */
+    fun deleteDictation(id: String) = synchronized(lock) {
+        CloudSync(context).capture(listOf(CloudEdit(CloudCollection.DICTATIONS, id, null)))
+        history.delete(id, dictations())
+        if (CloudPreferences(context).transport == SyncTransport.CLOUD) SyncJob.request(context)
+    }
+
+    /** Puts away what was delivered, and deletes audio that is too old or whose row was deleted on another device. */
+    fun tidyAudio() = synchronized(lock) {
+        runCatching {
+            val cloud = CloudSync(context)
+            if (cloud.preferences.transport == SyncTransport.CLOUD) cloud.state()?.let { state ->
+                recordings.rows().keys.filter { id ->
+                    val row = state.records[CloudEngine.key(CloudCollection.DICTATIONS, id)]
+                    row?.remote?.deletedAt != null && row.payload == null && row.pending.isEmpty()
+                }.forEach(recordings::release)
+            }
+            val rows by lazy { dictations().mapTo(HashSet()) { it.id } }
+            recordings.expire { it in rows }
+        }
+        Unit
+    }
+
+    fun appendToDictation(id: String, text: String, audio: List<String> = emptyList()): Boolean = synchronized(lock) {
         val list = dictations()
         val idx = list.indexOfFirst { it.id == id }
         if (idx < 0) return@synchronized false
@@ -296,15 +300,13 @@ class Store(private val context: Context) : QueueRepository {
             synced = false,
         )
         CloudSync(context).let { it.capture(listOf(it.dictation(updated))) }
-        list.add(0, updated)
-        saveDictations(list)
+        history.add(updated, audio, rows = list)
         SyncJob.request(context)
         return@synchronized true
     }
 
     fun chat(): MutableList<ChatMessage> = synchronized(lock) {
-        val arr = readArray(chatFile)
-        val local = MutableList(arr.length()) { ChatMessage.fromJson(arr.getJSONObject(it)) }
+        val local = JsonFile(chatFile, AtomicDisk).rows().map(ChatMessage::fromJson).toMutableList()
         val cloud = CloudSync(context)
         val partition = cloud.preferences.partition
         if (cloud.preferences.transport != SyncTransport.CLOUD || partition == null) return@synchronized local
@@ -314,9 +316,7 @@ class Store(private val context: Context) : QueueRepository {
     }
 
     fun saveChat(list: List<ChatMessage>) = synchronized(lock) {
-        val arr = JSONArray()
-        list.takeLast(400).forEach { arr.put(it.toJson()) }
-        writeArray(chatFile, arr)
+        JsonFile(chatFile, AtomicDisk).write(list.takeLast(400).map { it.toJson() })
     }
 
     fun addChat(msg: ChatMessage) = synchronized(lock) {
@@ -329,74 +329,5 @@ class Store(private val context: Context) : QueueRepository {
 
     fun pendingSyncCount(): Int = synchronized(lock) {
         dictations().count { !it.synced } + chat().count { !it.synced }
-    }
-
-    override fun queue(): MutableList<QueueItem> = synchronized(lock) {
-        val arr = readArray(queueFile)
-        MutableList(arr.length()) { QueueItem.fromJson(arr.getJSONObject(it)) }
-    }
-
-    fun saveQueue(list: List<QueueItem>) = synchronized(lock) {
-        val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
-        writeArray(queueFile, arr)
-    }
-
-    fun enqueue(item: QueueItem) = synchronized(lock) {
-        val list = queue()
-        list.removeAll { it.id == item.id }
-        list.add(item)
-        saveQueue(list)
-    }
-
-    /**
-     * Queues a finished take. With a full disk the queue cannot be written. The item then comes back with an error
-     * to show, the file stays, and `recoverRecordings` queues it once there is space.
-     */
-    fun keep(take: RecordingResult, mode: String): QueueItem? {
-        val item = take.queueItem(mode) ?: return null
-        (take as? RecordingResult.Speech)?.spoken?.let { claims.keep(item.id, it) }
-        val queued = runCatching { enqueue(item) }.isSuccess
-        Recorder.letGo(File(item.file))
-        return if (queued) item else item.copy(error = "The phone is full. The recording is kept and sent later")
-    }
-
-    fun recoverRecordings() = synchronized(lock) {
-        runCatching { Recorder.lost(audioDir, queue()).forEach(::enqueue) }
-        Unit
-    }
-
-    override fun dequeue(id: String) = synchronized(lock) {
-        val list = queue()
-        claims.forget(id)
-        list.firstOrNull { it.id == id }?.let { File(it.file).delete() }
-        saveQueue(list.filterNot { it.id == id })
-    }
-
-    override fun markFailed(id: String, reason: String) = synchronized(lock) {
-        val now = System.currentTimeMillis()
-        val updated = queue().map { item ->
-            if (item.id == id) item.copy(status = QueueStatus.FAILED, error = reason, updatedAt = now) else item
-        }
-        saveQueue(updated)
-    }
-
-    override fun markPending(id: String, note: String?) = synchronized(lock) {
-        val now = System.currentTimeMillis()
-        val updated = queue().map { item ->
-            if (item.id == id) item.copy(status = QueueStatus.PENDING, error = note, updatedAt = now) else item
-        }
-        saveQueue(updated)
-    }
-
-    override fun resetForRetry(id: String): Boolean = synchronized(lock) {
-        val list = queue()
-        val exists = list.any { it.id == id }
-        if (!exists) return@synchronized false
-        val now = System.currentTimeMillis()
-        saveQueue(list.map { item ->
-            if (item.id == id) item.copy(status = QueueStatus.PENDING, error = null, updatedAt = now) else item
-        })
-        true
     }
 }

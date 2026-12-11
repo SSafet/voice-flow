@@ -114,7 +114,7 @@ class OpenRouterTranscriptionCatalog(
         private var shared: OpenRouterTranscriptionCatalog? = null
 
         fun shared(context: Context): OpenRouterTranscriptionCatalog = shared ?: synchronized(this) {
-            shared ?: OpenRouterTranscriptionCatalog(File(context.applicationContext.filesDir, CACHE_FILE))
+            shared ?: OpenRouterTranscriptionCatalog(File(context.applicationContext.filesDir, CACHE_FILE), OpenRouterEndpoint.base(context))
                 .also { shared = it }
         }
 

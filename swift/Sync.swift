@@ -241,7 +241,7 @@ final class SyncServer: NSObject {
         // Continue-append, ticket #36): forwarded when the text changed,
         // skipped when identical. Id-less/unknown items keep the old
         // time+text dedupe and land as adds.
-        let existing = DictationsView.recentEntries(limit: 500)
+        let existing = DictationsView.recentEntries(limit: Int.max)
         var seen = Set(existing.map { $0.time + "\u{1}" + $0.text })
         let textById = Dictionary(existing.compactMap { e in e.id.map { ($0, e.text) } },
                                   uniquingKeysWith: { a, _ in a })

@@ -30,12 +30,15 @@ What Safet decided about it: `.agents/decisions/android.md`.
   recordings are sent when the network returns, without the pieces that already
   have their text.
 - **Nothing is lost.** Only a cancel, **Discard** or a take under 0.2 s deletes a
-  recording. If
+  recording that was not delivered. If
   the app dies while recording, the next start of the app or the bubble finds the
   file, sends it and puts the words in History as kept. Rotating the phone does not
   end a recording. If the microphone stops or the phone is full, the recording
   ends with a message and keeps what it has. Details:
   `docs/architecture/dictation.md`.
+- **Audio is kept after delivery** for 30 days, so a bad transcription can be redone
+  (`Recordings`). Settings > Voice > **Keep audio** changes that, shows the space
+  used and deletes it all. Audio never leaves the phone except for transcription.
 - **Voice in Chat.** The words land in the message field and are also saved in
   History, so an unsent message does not lose them.
 - **Quick Settings tile** and **share target** (text or an image into the chat).
@@ -81,9 +84,13 @@ at the bottom of the screen (`ReadAloud`, `ReaderView`, `ReaderModel`).
 
 ### History
 
-Chips: **All**, **Kept** and **Failed** (recordings that were not sent, with a
-count). A tap on a row copies its text. A long press opens the other actions,
-such as **Continue dictation**.
+Chips: **All**, **Kept**, **Failed** (recordings that were not sent, with a
+count) and **No words** (recordings in which nothing was heard). A tap on a row
+copies its text. A row with a wave still has its recording: the wave opens
+**Play recording** and **Send again**. Send again adds a new row on top, marked
+"Sent again", and the old words stay. A long press opens all actions, such as
+**Continue dictation** and **Delete**. Delete also deletes the recording. With
+Atika the row goes on the other devices too; a paired Mac keeps its copy.
 
 ### Chat
 

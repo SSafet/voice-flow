@@ -209,7 +209,8 @@ and a title.
   (OpenRouter). The composer's pick is stored on the conversation
   (`preferredModels`); the Settings value is the default.
 - **Inbox** shows dictation history (`DictationsView`, `swift/UI.swift`) with
-  All / Kept / Failed chips. A row click copies its text. Recordings that were
+  All / Kept / Failed / No words chips. A row click copies its text. A row whose
+  audio is still there offers Play and Send again on hover. Recordings that were
   never delivered (`PendingAudioStore`) are pinned on top with Play, Send
   again and Discard.
 - **Settings** is the single settings surface (the menu bar's `Settings…`
@@ -451,8 +452,9 @@ synthetic integration check documented in that proof file.
 - `settings.json` — `UserSettings` (hotkeys, read-aloud provider, voices, model, speed and instructions, agent model, …).
 - `annotations.json` — versioned annotation marks and text drafts for crash recovery.
 - `pending-audio/` — every recording until its words are delivered (`PendingAudioStore`).
+- `kept-audio/` — delivered recordings and those without speech, for `keep_audio_days` (30) days (`KeptAudioStore`). Never synced.
 - `dictations.json` — dictation history (`[HistoryEntry]`, JSON), written by
-  `DictationsView` on each new dictation (render cap 60, store cap 200). Survives restarts.
+  `DictationsView` on each new dictation (60 rows at a time; the newest 200 are stored, and every older row whose audio is still kept). An unreadable file is renamed to `dictations.unreadable-<time>.json`. Survives restarts.
 - `messages.json` — every agent push (`[AgentMessageEntry]`: time, session,
   text, isAsk), written by `MessagesView` (same caps). Write-only archive — no
   tab renders it.
