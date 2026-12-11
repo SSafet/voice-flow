@@ -300,6 +300,8 @@ final class SyncServer: NSObject {
             "speech_provider": settings.speechProvider.rawValue,
             "gemini_speech_model": settings.geminiSpeechModel,
             "gemini_speech_voice": settings.geminiSpeechVoice,
+            "tts_speed": settings.ttsSpeed,
+            "tts_instructions": settings.ttsInstructions,
             "keys": keys,
         ]
         write(fd: fd, status: 200, json: response)

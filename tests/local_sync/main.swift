@@ -30,6 +30,8 @@ final class UserSettings {
     var speechProvider: SpeechProvider = .gemini
     var geminiSpeechModel = "google/gemini-3.8-flash-tts"
     var geminiSpeechVoice = "Kore"
+    var ttsSpeed = 1.2
+    var ttsInstructions = "Bright and clear."
     func dictationModel(for provider: DictationProvider) -> SpeechModel {
         SpeechModel(id: provider == .openai ? "gpt-transcribe" : "openai/gpt-transcribe")
     }
