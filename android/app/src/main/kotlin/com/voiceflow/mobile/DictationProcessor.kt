@@ -55,13 +55,22 @@ object DictationProcessor {
                     return
                 }
                 if (text.isBlank()) {
+                    claimer.forget(current.id)
                     val reason = "Nothing heard in recording"
                     repository.markFailed(current.id, reason)
                     onEvent(QueueEvent.Failed(current, reason))
                     continue
                 }
-                onEvent(QueueEvent.Transcribed(current, text))
+                try {
+                    onEvent(QueueEvent.Transcribed(current, text))
+                } catch (_: Exception) {
+                    val reason = "The words could not be saved"
+                    runCatching { repository.markFailed(current.id, reason) }
+                    onEvent(QueueEvent.Failed(current, reason))
+                    continue
+                }
                 repository.dequeue(current.id)
+                claimer.forget(current.id)
             } finally {
                 claimer.release(snapshot.id)
             }

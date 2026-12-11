@@ -95,6 +95,11 @@ object FillerWords {
     }
 }
 
+/** `start` is the place of the piece in the recording, in samples. */
+class AudioPiece(val start: Int, val format: String, val audioMs: Long?, bytes: () -> ByteArray) {
+    val bytes by lazy(bytes)
+}
+
 object Transcriber {
     const val DEFAULT_OPENROUTER_MODEL = "openai/gpt-transcribe"
     const val DEFAULT_OPENAI_MODEL = "gpt-transcribe"
@@ -102,6 +107,7 @@ object Transcriber {
     const val DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
     const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
     const val PIECES_IN_PARALLEL = 4
+    const val RETRY_DELAY_MS = 400L
 
     val openAiModels = listOf(
         "gpt-transcribe",
@@ -225,13 +231,17 @@ object Transcriber {
         config: DictationConfig,
         openRouterBaseUrl: String = DEFAULT_OPENROUTER_BASE_URL,
         openAiBaseUrl: String = DEFAULT_OPENAI_BASE_URL,
-        retryDelayMs: Long = 400L,
+        retryDelayMs: Long = RETRY_DELAY_MS,
         deadlineMs: (audioMs: Long) -> Long = ::pieceDeadlineMs,
         sending: Sending? = null,
     ): String {
+        val spoken = sending?.spoken?.let { pieces ->
+            if (pieces.fits(config)) pieces else null.also { pieces.stop() }
+        }
+        if (audioFormat(audio) == "wav") runCatching { WavFormat.repairHeader(audio) }
         val raw = when (config.provider) {
             DictationProvider.OPENROUTER ->
-                transcribeOpenRouter(audio, config, openRouterBaseUrl, retryDelayMs, deadlineMs, sending)
+                transcribeOpenRouter(audio, config, openRouterBaseUrl, retryDelayMs, deadlineMs, sending, spoken)
             DictationProvider.OPENAI ->
                 sendWithTransientRetry(retryDelayMs) { transcribeOpenAi(audio, config, openAiBaseUrl, sending) }
         }
@@ -256,28 +266,25 @@ object Transcriber {
         return afterFillers
     }
 
-    private class AudioPiece(val bytes: ByteArray, val format: String, val audioMs: Long?)
-
-    private fun audioPieces(audio: File): List<AudioPiece> {
+    private fun audioPieces(audio: File, spoken: List<IntRange>): List<AudioPiece> {
         val bytes = audio.readBytes()
         val format = audioFormat(audio)
-        val whole = listOf(AudioPiece(bytes, format, if (format == "wav") wavMs(bytes.size.toLong()) else null))
+        val wholeMs = if (format == "wav") WavFormat.durationMs(maxOf(0L, bytes.size.toLong() - WavFormat.HEADER_BYTES)) else null
+        val whole = listOf(AudioPiece(0, format, wholeMs) { bytes })
         if (format != "wav" || bytes.size <= WavFormat.HEADER_BYTES) return whole
         val pcmBytes = (bytes.size - WavFormat.HEADER_BYTES) and 1.inv()
         val samples = ShortArray(pcmBytes / 2)
         ByteBuffer.wrap(bytes, WavFormat.HEADER_BYTES, pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
-        val ranges = SpeechPieces.ranges(samples)
+        val ranges = spoken + SpeechPieces.ranges(samples, from = spoken.lastOrNull()?.let { it.last + 1 } ?: 0)
         if (ranges.size <= 1) return whole
         return ranges.map { range ->
             val from = WavFormat.HEADER_BYTES + range.first * 2
             val to = WavFormat.HEADER_BYTES + (range.last + 1) * 2
-            val piece = WavFormat.header((to - from).toLong()) + bytes.copyOfRange(from, to)
-            AudioPiece(piece, format, wavMs(piece.size.toLong()))
+            AudioPiece(range.first, format, WavFormat.durationMs((to - from).toLong())) {
+                WavFormat.header((to - from).toLong()) + bytes.copyOfRange(from, to)
+            }
         }
     }
-
-    private fun wavMs(fileBytes: Long): Long =
-        maxOf(0L, fileBytes - WavFormat.HEADER_BYTES) * 1000 / (WavFormat.SAMPLE_RATE * WavFormat.BITS_PER_SAMPLE / 8)
 
     private fun transcribeOpenRouter(
         audio: File,
@@ -286,9 +293,25 @@ object Transcriber {
         retryDelayMs: Long,
         deadlineMs: (Long) -> Long,
         sending: Sending?,
+        spoken: SpokenPieces?,
+    ): String {
+        fun send(piece: AudioPiece) = sendPiece(piece, config, baseUrl, retryDelayMs, deadlineMs, sending)
+        val texts = inParallel(audioPieces(audio, spoken?.finish().orEmpty())) { piece ->
+            spoken?.answer(piece.start) { send(piece) } ?: send(piece)
+        }
+        return texts.filter { it.isNotBlank() }.joinToString(" ")
+    }
+
+    fun sendPiece(
+        piece: AudioPiece,
+        config: DictationConfig,
+        baseUrl: String,
+        retryDelayMs: Long,
+        deadlineMs: (Long) -> Long,
+        sending: Sending?,
     ): String {
         val url = baseUrl.trimEnd('/') + "/audio/transcriptions"
-        fun send(piece: AudioPiece, keyterms: List<String>): String = sendWithTransientRetry(retryDelayMs) {
+        fun send(keyterms: List<String>): String = sendWithTransientRetry(retryDelayMs) {
             val payload = Net.postJson(
                 url,
                 openRouterRequestBody(piece.bytes, piece.format, config.model, keyterms),
@@ -302,17 +325,14 @@ object Transcriber {
             }
             payload.optString("text").trim()
         }
-        val texts = inParallel(audioPieces(audio)) { piece ->
-            val keyterms = if (config.sendsKeyterms && config.model !in refusingKeyterms) config.vocabulary else emptyList()
-            try {
-                send(piece, keyterms)
-            } catch (e: Net.HttpError) {
-                if (keyterms.isEmpty() || !refusesKeyterms(e)) throw e
-                refusingKeyterms.add(config.model)
-                send(piece, emptyList())
-            }
+        val keyterms = if (config.sendsKeyterms && config.model !in refusingKeyterms) config.vocabulary else emptyList()
+        return try {
+            send(keyterms)
+        } catch (e: Net.HttpError) {
+            if (keyterms.isEmpty() || !refusesKeyterms(e)) throw e
+            refusingKeyterms.add(config.model)
+            send(emptyList())
         }
-        return texts.filter { it.isNotBlank() }.joinToString(" ")
     }
 
     private fun refusesKeyterms(error: Net.HttpError): Boolean =

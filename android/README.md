@@ -15,8 +15,9 @@ What Safet decided about it: `.agents/decisions/android.md`.
   in History. **Idea** runs the same pipeline and marks the result `kept`, so
   it reaches the Mac's Inbox and `tickets intake-pending`.
 - **Providers.** OpenRouter (the default, any model on its transcription
-  endpoint, sent in pieces cut at pauses) or OpenAI (the whole recording). Both
-  start when the recording stops. Soniox and the Mac's on-device models do not
+  endpoint) or OpenAI. OpenRouter gets the recording in pieces cut at pauses
+  while you are still talking (`SpokenPieces`), so on stop only the last piece is
+  left. OpenAI gets the whole recording on stop. Soniox and the Mac's on-device models do not
   exist here. When the Mac uses one of them, the phone keeps its own provider
   and Settings says so in one line. No Soniox key is sent to the phone.
 - **Cleanup.** Filler words are dropped on the phone. The AI rewrite is off by
@@ -25,8 +26,18 @@ What Safet decided about it: `.agents/decisions/android.md`.
   record button, on the chat bar, on the History card or on the bubble stops
   the request at once (`Sending`). The recording stays with **Play**,
   **Send again** and **Discard**.
-- **Queue.** A recording stays on disk until its words are delivered. Offline
-  recordings are sent when the network returns.
+- **Queue.** A recording stays on disk until its words are in History. Offline
+  recordings are sent when the network returns, without the pieces that already
+  have their text.
+- **Nothing is lost.** Only a cancel, **Discard** or a take under 0.2 s deletes a
+  recording. If
+  the app dies while recording, the next start of the app or the bubble finds the
+  file, sends it and puts the words in History as kept. Rotating the phone does not
+  end a recording. If the microphone stops or the phone is full, the recording
+  ends with a message and keeps what it has. Details:
+  `docs/architecture/dictation.md`.
+- **Voice in Chat.** The words land in the message field and are also saved in
+  History, so an unsent message does not lose them.
 - **Quick Settings tile** and **share target** (text or an image into the chat).
 
 ### Floating bubble
