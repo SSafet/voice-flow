@@ -219,9 +219,11 @@ final class ChatPanel {
             let mouse = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
                 ?? NSScreen.main ?? NSScreen.screens.first
+            let pill = WaveDotsStyle.pillRest.size
             anchor = screen.map {
                 PanelAnchor(
-                    frame: NSRect(x: $0.frame.midX - 26, y: $0.frame.minY + 5, width: 52, height: 18),
+                    frame: NSRect(x: $0.frame.midX - pill.width / 2, y: $0.frame.minY + 5,
+                                  width: pill.width, height: pill.height),
                     visibleFrame: $0.visibleFrame)
             }
         }

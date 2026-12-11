@@ -28,7 +28,7 @@ private func runClickOutsideTests() {
     let workspace = ChatPanel()
     let offscreen = NSRect(x: -40_000, y: -40_000, width: 2_000, height: 2_000)
     workspace.panelAnchorProvider = {
-        PanelAnchor(frame: NSRect(x: -39_000, y: -39_900, width: 52, height: 18), visibleFrame: offscreen)
+        PanelAnchor(frame: NSRect(origin: NSPoint(x: -39_000, y: -39_900), size: WaveDotsStyle.pillRest.size), visibleFrame: offscreen)
     }
     workspace.show(focusInput: false)
     expect(workspace.isVisible, "the panel opens for the click test")

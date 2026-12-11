@@ -66,7 +66,7 @@ DispatchQueue.main.async {
     workspace.hide()
     let smallDisplay = NSRect(x: -720, y: 0, width: 720, height: 540)
     workspace.panelAnchorProvider = {
-        PanelAnchor(frame: NSRect(x: -30, y: 5, width: 52, height: 18),
+        PanelAnchor(frame: NSRect(origin: NSPoint(x: -30, y: 5), size: WaveDotsStyle.pillRest.size),
                     visibleFrame: smallDisplay)
     }
     workspace.show(focusInput: false)

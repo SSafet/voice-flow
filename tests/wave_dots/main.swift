@@ -66,7 +66,10 @@ model.setMode(.paused)
 check(!model.animates, "paused reading holds still")
 
 let rest = WaveDotsStyle.pillRest, active = WaveDotsStyle.pillActive
-check(rest.size == CGSize(width: 52, height: 18), "the resting pill stays 52x18")
+check(rest.size == CGSize(width: 40, height: 14), "the resting pill stays 40x14")
+check(active.size == CGSize(width: 84, height: 30), "the active pill stays 84x30 while the resting one is small")
+check(abs(rest.spacing / rest.size.width - 11.0 / 52) < 0.01 && abs(rest.dotRadius / rest.size.width - 3.0 / 52) < 0.002,
+      "the resting dots and their spacing scale with the pill")
 check(active.size.width >= 78 && active.size.height >= 28, "the active pill grows to at least 78x28 (got \(active.size))")
 check(active.lineWidth >= 2.2 && active.lineWidth <= 2.6, "the active wave lines are 2.2-2.6 pt thick")
 check(active.amplitude >= 9 && active.amplitude <= 11, "the active wave swings 9-11 pt")
@@ -82,14 +85,14 @@ settle(&marking, level: 1, seconds: 1)
 check(marking.envelope == 0 && marking.growth == 0 && !marking.animates,
       "draw mode without a recording holds still dots, so it never looks like recording")
 
-let bounds = CGRect(x: 0, y: 0, width: 52, height: 18)
-let centers = WaveDotsModel.dotCenters(in: bounds, spacing: 11)
-check(centers.map(\.x) == [15, 26, 37] && centers.allSatisfy { $0.y == 9 }, "three dots sit centred in the 52x18 pill")
+let bounds = CGRect(origin: .zero, size: rest.size)
+let centers = WaveDotsModel.dotCenters(in: bounds, spacing: rest.spacing)
+check(centers.map(\.x) == [11.5, 20, 28.5] && centers.allSatisfy { $0.y == 7 }, "three dots sit centred in the 40x14 pill")
 
 var weaving = WaveDotsModel()
 weaving.setMode(.speaking)
 settle(&weaving, level: 0.8, seconds: 1)
-let (a, b) = weaving.curves(in: bounds, spacing: 11, amplitude: 6, samples: 48)
+let (a, b) = weaving.curves(in: bounds, spacing: rest.spacing, amplitude: rest.amplitude, samples: 48)
 func points(_ path: CGPath) -> [CGPoint] {
     var result: [CGPoint] = []
     path.applyWithBlock { element in
@@ -102,12 +105,12 @@ func points(_ path: CGPath) -> [CGPoint] {
 let pa = points(a), pb = points(b)
 check(pa.count == 49 && pb.count == 49, "each wave line is sampled across the dots")
 for index in [0, 24, 48] {
-    check(abs(pa[index].y - 9) < 0.001 && abs(pb[index].y - 9) < 0.001,
+    check(abs(pa[index].y - 7) < 0.001 && abs(pb[index].y - 7) < 0.001,
           "both lines pass through dot \(index / 24 + 1)")
 }
 let spread = zip(pa, pb).map { abs($0.y - $1.y) }.max() ?? 0
 check(spread > 2, "the two lines weave apart between the dots")
-check(pa.allSatisfy { abs($0.y - 9) <= 9 } && pb.allSatisfy { abs($0.y - 9) <= 9 }, "the wave stays inside the pill height")
+check(pa.allSatisfy { abs($0.y - 7) <= 7 } && pb.allSatisfy { abs($0.y - 7) <= 7 }, "the wave stays inside the pill height")
 
 func tts(_ phase: TTSPlaybackPhase, _ message: String = "") -> TTSStatusSnapshot {
     TTSStatusSnapshot(phase: phase, message: message, currentTime: 0, duration: 0, hasAudio: true)
@@ -180,6 +183,11 @@ check(zip(named("orb"), named("orb-corona")).allSatisfy { $1.bounds.width > $0.b
 let order = view.layer!.sublayers!.compactMap(\.name)
 check(order.lastIndex(of: "wave")! < order.firstIndex(of: "orb")! && order.lastIndex(of: "wave-halo")! < order.firstIndex(of: "wave")!,
       "halos sit under the lines and the orbs sit on top (\(order))")
+check(named("orb-shade").count == 3 && zip(named("orb"), named("orb-shade")).allSatisfy {
+    $1.contents != nil && $1.position == $0.position && $1.bounds.width > $0.bounds.width * 1.4
+}, "every orb sits on a soft dark edge, so it keeps its outline on a white page")
+check(order.lastIndex(of: "orb-shade")! < order.firstIndex(of: "orb-corona")! && order.lastIndex(of: "wave-shade")! < order.firstIndex(of: "wave-halo")!,
+      "the dark edges sit under the glow")
 view.mode = .listening
 view.advance(by: 1, level: 0.9)
 for _ in 0..<60 { view.advance(by: 1.0 / 60.0, level: 0.9) }
@@ -200,29 +208,43 @@ check(named("wave-core").allSatisfy { ($0 as! CAShapeLayer).lineWidth < active.l
 check(named("wave-halo").count == 2 && named("wave-core").count == 2, "both lines glow")
 
 let indicator = FloatingIndicator()
-_ = indicator.qaBuildSurface()
+let surface = indicator.qaBuildSurface()
 func pillSize() -> (Int, Int) { (indicator.qaState["width"] as? Int ?? 0, indicator.qaState["height"] as? Int ?? 0) }
-check(pillSize() == (52, 18), "the pill rests at 52x18 (got \(pillSize()))")
+check(pillSize() == (40, 14), "the pill rests at 40x14 (got \(pillSize()))")
 func glass() -> CGRect? { indicator.qaGlassFrame }
-check(glass().map { $0.size == CGSize(width: 52, height: 18) } == true, "frosted glass sits behind the resting pill")
+check(glass().map { $0.size == rest.size } == true, "glass sits behind the resting pill")
+let glassView = surface.subviews.first { $0 is PillGlassView }!
+/// How much of the page shows sharp through the glass: the faded material and
+/// the tint each hide their share.
+func pageShowing(_ glass: PillGlassView.Glass) -> CGFloat { (1 - glass.frost) * (1 - glass.tint.alphaComponent) }
+func frost(_ glass: PillGlassView.Glass) -> Bool { abs(glassView.alphaValue - glass.frost) < 0.001 }
+check(frost(PillGlassView.clear) && pageShowing(PillGlassView.clear) >= 0.55,
+      "what is behind the resting pill shows through it (\(pageShowing(PillGlassView.clear)))")
+check(PillGlassView.clear.frost >= 0.15 && PillGlassView.rim.alphaComponent > 0.15,
+      "the clear glass keeps a hint of frost and a rim, so the pill has an edge")
+check(pageShowing(PillGlassView.dense) < 0.1, "a receipt's backing is dense enough to read its text")
 indicator.setState(.recording)
 indicator.qaAdvanceWave(seconds: 1, level: 0.5)
 check(pillSize() == (84, 30), "dictating grows the pill to 84x30 (got \(pillSize()))")
 check(glass().map { $0.size == CGSize(width: 84, height: 30) } == true, "the glass grows with the active pill (\(String(describing: glass())))")
+check(frost(PillGlassView.clear), "the active pill is as clear as the resting one")
 indicator.setRecording(.voiceAndFrames(3))
 check(pillSize() == (114, 30), "continuous capture widens the pill for its frame count (got \(pillSize()))")
 check(glass().map { $0.width == 114 } == true, "the glass covers the frame count too")
+check(frost(PillGlassView.dense), "the glass is denser while it carries the frame count")
 check(indicator.qaState["recording_badge"] as? String == "● 3", "the pill shows how many frames were recorded")
 indicator.setRecording(.voiceAndFrames(4))
 check(indicator.qaState["recording_badge"] as? String == "● 4", "the frame count updates live")
 indicator.setRecording(.off)
+check(frost(PillGlassView.clear), "the glass clears again when the frame count leaves")
 indicator.setState(.idle)
 indicator.qaAdvanceWave(seconds: 2, level: 0)
-check(pillSize() == (52, 18), "the pill shrinks back to 52x18 at rest (got \(pillSize()))")
+check(pillSize() == (40, 14), "the pill shrinks back to 40x14 at rest (got \(pillSize()))")
 check(indicator.qaState["recording_badge"] as? String == "", "the frame badge leaves with the recording")
 indicator.flashMessage("FLORA · working", seconds: 30)
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 check(glass().map { $0.height == 26 } == true, "a flash receipt sits on the same glass (\(String(describing: glass())))")
+check(frost(PillGlassView.dense), "a flash receipt gets the denser backing")
 indicator.setAgentActivity(.thinking)
 indicator.collapseNow()
 check(pillSize().0 >= 84 && pillSize().1 >= 30,
@@ -230,11 +252,12 @@ check(pillSize().0 >= 84 && pillSize().1 >= 30,
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 indicator.qaAdvanceWave(seconds: 1, level: 0)
 check(pillSize() == (84, 30), "the collapse settles on the active pill (got \(pillSize()))")
+check(frost(PillGlassView.clear), "the glass is clear again once the flash folds back")
 indicator.setAgentActivity(.idle)
 indicator.qaAdvanceWave(seconds: 2, level: 0)
 indicator.setAnnotating(true)
 indicator.qaAdvanceWave(seconds: 1, level: 0)
-check(pillSize() == (52, 18) && indicator.qaState["wave_mode"] as? String == "marking",
+check(pillSize() == (40, 14) && indicator.qaState["wave_mode"] as? String == "marking",
       "draw mode alone keeps the small still pill")
 
 indicator.setAnnotating(false)
@@ -249,17 +272,17 @@ RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 indicator.showGrown(FloatingIndicator.GrownSpec(title: "t", text: "a grown card"))
 indicator.hideGrown()
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
+check(glass() == CGRect(origin: .zero, size: rest.size),
       "the glass settles on the resting pill after the card folds back (\(String(describing: glass())))")
 indicator.showReader(ReaderState(reading: 1, title: "FLORA", paragraphs: [["One sentence."]], current: 0,
                                  playback: .speaking, speed: 1.1))
 check(glass() == nil, "the reader keeps its own surface, no glass")
 indicator.hideReader()
-check(glass().map { $0.minX > 10 && (abs($0.width - 52) < 0.5 || abs($0.width - 84) < 0.5) } == true,
+check(glass().map { $0.minX > 10 && (abs($0.width - rest.size.width) < 0.5 || abs($0.width - 84) < 0.5) } == true,
       "the glass reappears on the capsule at once, without sliding in (\(String(describing: glass())))")
 RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 indicator.qaAdvanceWave(seconds: 2, level: 0)
-check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
+check(glass() == CGRect(origin: .zero, size: rest.size),
       "after the reader the glass settles on the resting pill (\(String(describing: glass())))")
 indicator.flashMessage("first receipt", seconds: 30)
 indicator.flashMessage("a second, longer receipt replaces it", seconds: 30)
@@ -267,10 +290,9 @@ RunLoop.current.run(until: Date().addingTimeInterval(0.05))
 indicator.collapseNow()
 RunLoop.current.run(until: Date().addingTimeInterval(0.6))
 indicator.qaAdvanceWave(seconds: 2, level: 0)
-check(glass() == CGRect(x: 0, y: 0, width: 52, height: 18),
+check(glass() == CGRect(origin: .zero, size: rest.size),
       "interrupted flashes still leave the glass on the resting pill (\(String(describing: glass())))")
-let glassView = indicator.qaBuildSurface().subviews.first { $0 is PillGlassView }
-check(glassView != nil && glassView?.hitTest(NSPoint(x: 10, y: 5)) == nil, "the glass never takes the pill's clicks")
+check(glassView.hitTest(NSPoint(x: 10, y: 5)) == nil, "the glass never takes the pill's clicks")
 
 // Focus: a click on the pill, a flash, a card or the reader must never take
 // the keyboard from the app in front, or that app's typing and the ⌘V of a
