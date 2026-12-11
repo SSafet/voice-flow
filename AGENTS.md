@@ -272,10 +272,10 @@ The agent is meant to be driven by hotkeys, with the ChatPanel closed:
   the prompt and reply grow only after the user explicitly selects FLORA.
 - **The pill IS the whole surface**. `FloatingIndicator` is a 40×14 clear dark
   glass pill (`PillGlassView`: the page behind stays readable through it, a flash
-  receipt or the frame count gets a denser backing) whose three energy-orb dots are a `WaveDotsView` (`swift/WaveDots.swift`): quiet
+  receipt or the frame count gets a denser backing; no outline, only the watcher's amber ring) whose three energy-orb dots are a `WaveDotsView` (`swift/WaveDots.swift`): quiet
   at rest, the middle dot amber while anything is unread, and two bold wave
   lines weaving through the dots while listening, drawing while recording,
-  thinking or speaking. Then the pill eases out to 84×30
+  thinking or speaking. Then the pill eases out to 60×21
   (`WaveDotsStyle.pillActive`); the mic level comes from `AudioRecorder.level`
   through a square-root voice gain. Draw mode with nothing recording keeps the
   small pill with still coral dots (`.marking`). While continuous capture runs

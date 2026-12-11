@@ -72,7 +72,7 @@ enum ProofWallpaper: String {
 /// blurs the windows behind the pill; offscreen there are none, so the
 /// material's backdrop is told to sample the page layer under it instead.
 /// That switch is the only simulated part: the blur, the material's colours,
-/// the fade, the tint and the rim are the ones the app ships.
+/// the fade and the tint are the ones the app ships.
 func glassComposite(_ view: NSView, wallpaper: ProofWallpaper,
                     scale: CGFloat, canvas: NSSize? = nil, margin: CGFloat = 14) -> CGImage {
     view.layoutSubtreeIfNeeded()
@@ -266,6 +266,11 @@ private func pageShots() -> [ProofShot] {
                  frames: settled(0.35), wallpaper: page, canvas: pageCanvas) {
                 $0.setState(.handsFree)
                 $0.setRecording(.voiceAndFrames(12))
+            },
+            shot("pill-page-\(name)-frames-120", "Over a \(name) page: dictating with 120 frames", scale: 8,
+                 frames: settled(0.35), wallpaper: page, canvas: pageCanvas) {
+                $0.setState(.handsFree)
+                $0.setRecording(.voiceAndFrames(120))
             },
             shot("pill-page-\(name)-flash", "Over a \(name) page: a one-line receipt", scale: 8,
                  finishTransitions: true, wallpaper: page, canvas: pageCanvas) {
