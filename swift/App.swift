@@ -3428,7 +3428,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // toggle, matching the old same-request resume behavior.
         if ttsController.queuedSpeechActive, let context = playerContext,
            case .text = context.source,
-           context.sentences == SpeechSentencer.paragraphs(of: normalized.text) {
+           context.sentences == SpeechSentencer.splitLongLead(SpeechSentencer.paragraphs(of: normalized.text)) {
             ttsController.togglePause()
             refreshPlayerSurface()
             return nil

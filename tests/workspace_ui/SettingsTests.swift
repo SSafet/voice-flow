@@ -212,23 +212,26 @@ private func runModelSearchTests(store: SettingsStore) {
     let previousSpeechProvider = store.speechProvider
     let previousSpeechModel = store.geminiSpeechModel
     let previousSpeechVoice = store.geminiSpeechVoice
+    let previousSpeechVoices = store.openRouterSpeechVoices
     store.speechProvider = .gemini
-    store.setSpeechModel("google/gemini-3.8-flash-tts")
-    store.speechVoice = "Leda"
+    store.openRouterSpeechVoices = [:]
+    store.geminiSpeechModel = "google/gemini-3.8-flash-tts"
+    store.geminiSpeechVoice = "Puck"
     store.setSpeechModel("elevenlabs/eleven-flash-v2.5")
-    expect(store.speechVoices.contains { $0.id == "george" } && !store.speechVoices.contains { $0.id == "Leda" },
+    expect(store.speechVoices.contains { $0.id == "george" } && !store.speechVoices.contains { $0.id == "Puck" },
            "switching read-aloud model updates the voice list to that model's voices")
     expect(store.speechVoice == "george", "switching to ElevenLabs selects its default voice")
     expect(!store.speechModelSupportsInstructions, "ElevenLabs hides speaking style")
     store.speechVoice = "sarah"
     store.setSpeechModel("google/gemini-3.8-flash-tts")
-    expect(store.speechVoice == "Leda", "switching back to Gemini remembers the Gemini voice")
+    expect(store.speechVoice == "Puck", "switching back to Gemini preserves a pre-existing Gemini voice")
     expect(store.speechModelSupportsInstructions, "Gemini supports speaking style")
     store.setSpeechModel("elevenlabs/eleven-flash-v2.5")
     expect(store.speechVoice == "sarah", "switching back to ElevenLabs remembers the ElevenLabs voice")
     store.speechProvider = previousSpeechProvider
-    store.setSpeechModel(previousSpeechModel)
-    store.speechVoice = previousSpeechVoice
+    store.openRouterSpeechVoices = previousSpeechVoices
+    store.geminiSpeechModel = previousSpeechModel
+    store.geminiSpeechVoice = previousSpeechVoice
 
     expect(TTSRequest.formatSpeed(1.0) == "1.0×" && TTSRequest.formatSpeed(0.95000000000000007) == "0.95×",
            "0.95 never displays misleadingly as 1.0×")

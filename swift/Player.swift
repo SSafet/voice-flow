@@ -60,7 +60,7 @@ enum SpeechSentencer {
         }
         let head = String(lead[..<split]).trimmingCharacters(in: .whitespacesAndNewlines)
         let tail = String(lead[split...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !head.isEmpty, tail.count >= minLength else { return paragraphs }
+        guard !head.isEmpty, tail.count >= minClauseLength else { return paragraphs }
         firstParagraph.replaceSubrange(0...0, with: [head, tail])
         var updated = paragraphs
         updated[0] = firstParagraph

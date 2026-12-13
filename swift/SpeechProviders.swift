@@ -30,7 +30,6 @@ struct SpeechModel: Equatable, Identifiable {
     let streams: Bool
     let dollarsPerMinute: Double?
     var takesSpecialWords = true
-    var supportsInstructions = true
     var lowLatency = false
 
     var priceLabel: String {

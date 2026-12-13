@@ -38,9 +38,11 @@ from the settings when it starts, and keeps them until it ends.
   sent only for models that advertise style support (such as Gemini, Qwen, and
   Fish), and empty `voice` is omitted for prompt-driven models. `warm` sends an
   authenticated `GET /api/v1/key` to open the HTTPS connection. The chosen
-  model is `gemini_speech_model` (key kept for settings/phone sync
-  compatibility), per-model voices persist in `openrouter_speech_voices`
-  (mirrored to `gemini_speech_voice` for sync), and the key is `agent_api_key`.
+  model is `gemini_speech_model` (key kept for settings compatibility),
+  per-model voices persist in `openrouter_speech_voices` (mirrored to
+  `gemini_speech_voice`; local phone sync sends those keys only for
+  `google/gemini*` models so Android stays on a supported model), and the key
+  is `agent_api_key`.
   Up to `SpeechProvider.parallelLines` (3) sentences generate at once, and
   `SpeechSentencer.splitLongLead` splits overlong opening sentences at an early
   clause break so first audio arrives sooner while the rest generates in

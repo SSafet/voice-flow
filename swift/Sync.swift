@@ -288,7 +288,7 @@ final class SyncServer: NSObject {
         var keys: [String: String] = [:]
         if let k = KeychainStore.shared.loadOpenAIAPIKey() { keys["openai"] = k }
         if let k = KeychainStore.shared.loadAgentAPIKey() { keys["agent"] = k }
-        let response: [String: Any] = [
+        var response: [String: Any] = [
             "ok": true,
             "dictations": recent,
             "vocabulary": settings.customVocabulary,
@@ -298,12 +298,14 @@ final class SyncServer: NSObject {
             "dictation_model": settings.dictationModel(for: settings.dictationProvider).id,
             "dictation_drop_fillers": settings.dictationDropFillers,
             "speech_provider": settings.speechProvider.rawValue,
-            "gemini_speech_model": settings.geminiSpeechModel,
-            "gemini_speech_voice": settings.geminiSpeechVoice,
             "tts_speed": settings.ttsSpeed,
             "tts_instructions": settings.ttsInstructions,
             "keys": keys,
         ]
+        if settings.geminiSpeechModel.hasPrefix("google/gemini") {
+            response["gemini_speech_model"] = settings.geminiSpeechModel
+            response["gemini_speech_voice"] = settings.geminiSpeechVoice
+        }
         write(fd: fd, status: 200, json: response)
         vflog("sync: +\(fresh.count) dictations, +\(incomingChat.count) chat msgs from phone")
     }

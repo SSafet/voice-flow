@@ -696,9 +696,9 @@ do {
     expect(geminiEntry?.supportsInstructions == true && near(geminiEntry?.dollarsPerMinute ?? -1, 0.0135, 0.0005),
            "Gemini keeps instructions support and token-based pricing")
     let elevenEntry = entries.first { $0.id == "elevenlabs/eleven-flash-v2.5" }
-    expect(elevenEntry?.supportsInstructions == false && elevenEntry?.supportsSpeed == true
+    expect(elevenEntry?.supportsInstructions == false
            && elevenEntry?.voices == ["george", "sarah"] && near(elevenEntry?.dollarsPerMinute ?? -1, 0.036, 0.001),
-           "ElevenLabs captures voices, speed, no instructions, and char-based pricing")
+           "ElevenLabs captures voices, no instructions, and char-based pricing")
     let freeEntry = entries.first { $0.id == "heygen/heygen-voice-1-turbo:free" }
     expect(freeEntry?.dollarsPerMinute == 0 && freeEntry?.voices == ["nadine"],
            "free variant inherits voices from its sibling and prices at 0")

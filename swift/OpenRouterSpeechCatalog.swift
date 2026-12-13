@@ -14,8 +14,6 @@ final class OpenRouterSpeechCatalog: ObservableObject {
         let dollarsPerMinute: Double?
         let voices: [String]
         let supportsInstructions: Bool
-        let supportsSpeed: Bool
-        let supportsSSE: Bool
     }
 
     private struct Cache: Codable {
@@ -26,29 +24,29 @@ final class OpenRouterSpeechCatalog: ObservableObject {
     static let builtIn: [Entry] = [
         Entry(id: "google/gemini-3.8-flash-tts", name: "Google: Gemini 3.8 Flash TTS",
               dollarsPerMinute: 0.0135, voices: GeminiVoices.map(\.id),
-              supportsInstructions: true, supportsSpeed: false, supportsSSE: false),
+              supportsInstructions: true),
         Entry(id: "google/gemini-3.8-flash-lite-tts", name: "Google: Gemini 3.8 Flash Lite TTS",
               dollarsPerMinute: 0.009, voices: GeminiVoices.map(\.id),
-              supportsInstructions: true, supportsSpeed: false, supportsSSE: false),
+              supportsInstructions: true),
         Entry(id: "elevenlabs/eleven-flash-v2.5", name: "ElevenLabs: Eleven Flash v2.5",
               dollarsPerMinute: 0.036,
               voices: ["george", "sarah", "adam", "alice", "bella", "bill", "brian", "callum", "charlie", "chris",
                        "daniel", "eric", "harry", "jessica", "laura", "liam", "lily", "matilda", "river", "roger", "will"],
-              supportsInstructions: false, supportsSpeed: true, supportsSSE: true),
+              supportsInstructions: false),
         Entry(id: "deepgram/aura-2", name: "Deepgram: Aura-2",
               dollarsPerMinute: 0.027,
               voices: ["aura-2-thalia-en", "aura-2-apollo-en", "aura-2-asteria-en", "aura-2-athena-en",
                        "aura-2-aurora-en", "aura-2-cora-en", "aura-2-helena-en", "aura-2-luna-en", "aura-2-orion-en"],
-              supportsInstructions: false, supportsSpeed: true, supportsSSE: false),
+              supportsInstructions: false),
         Entry(id: "assemblyai/assemblyai-tts-1-1", name: "AssemblyAI: TTS 1.1",
               dollarsPerMinute: 0.0135,
               voices: ["aai-audrey", "aai-carrie", "aai-ernest", "aai-hailey", "aai-nancy", "aai-peter", "aai-sara", "aai-troy"],
-              supportsInstructions: false, supportsSpeed: false, supportsSSE: true),
+              supportsInstructions: false),
         Entry(id: "hexgrad/kokoro-82m", name: "hexgrad: Kokoro 82M",
               dollarsPerMinute: 0.00089,
               voices: ["af_heart", "af_bella", "af_alloy", "af_aoede", "af_nova", "af_sarah", "af_sky",
                        "am_adam", "am_michael", "am_puck", "bf_emma", "bm_george"],
-              supportsInstructions: false, supportsSpeed: true, supportsSSE: false),
+              supportsInstructions: false),
     ]
 
     private static let geminiVoiceByID = Dictionary(uniqueKeysWithValues: GeminiVoices.map { ($0.id, $0) })
@@ -149,10 +147,6 @@ final class OpenRouterSpeechCatalog: ObservableObject {
         entry(for: modelID)?.supportsInstructions ?? modelID.hasPrefix("google/gemini")
     }
 
-    func supportsSpeed(for modelID: String) -> Bool {
-        entry(for: modelID)?.supportsSpeed ?? false
-    }
-
     private func fetch() async -> [Entry]? {
         async let catalog = get("audio/speech/models", query: nil)
         async let priced = get("models", query: [URLQueryItem(name: "output_modalities", value: "speech")])
@@ -240,8 +234,6 @@ final class OpenRouterSpeechCatalog: ObservableObject {
             let voices = sp?["voice"]?.values ?? known[model.id]?.voices ?? []
             let supportsInstructions = sp.map { $0["instructions"] != nil }
                 ?? known[model.id]?.supportsInstructions ?? model.id.hasPrefix("google/gemini")
-            let supportsSpeed = sp.map { $0["speed"] != nil } ?? known[model.id]?.supportsSpeed ?? false
-            let supportsSSE = sp?["stream_format"]?.values?.contains("sse") ?? known[model.id]?.supportsSSE ?? false
             let pricing = prices[model.id]?.pricing ?? model.pricing
             let dpm = dollarsPerMinute(prompt: pricing?.prompt, completion: pricing?.completion)
                 ?? known[model.id]?.dollarsPerMinute
@@ -250,9 +242,7 @@ final class OpenRouterSpeechCatalog: ObservableObject {
                 name: model.name ?? prices[model.id]?.name ?? known[model.id]?.name ?? model.id,
                 dollarsPerMinute: dpm,
                 voices: voices,
-                supportsInstructions: supportsInstructions,
-                supportsSpeed: supportsSpeed,
-                supportsSSE: supportsSSE)
+                supportsInstructions: supportsInstructions)
         }
     }
 
@@ -303,13 +293,11 @@ final class OpenRouterSpeechCatalog: ObservableObject {
     static func model(_ entry: Entry) -> SpeechModel {
         SpeechModel(id: entry.id, label: entry.name, streams: true,
                     dollarsPerMinute: entry.dollarsPerMinute,
-                    supportsInstructions: entry.supportsInstructions,
                     lowLatency: isLowLatency(id: entry.id))
     }
 
     static func custom(_ id: String) -> SpeechModel {
         SpeechModel(id: id, label: id, streams: true, dollarsPerMinute: nil,
-                    supportsInstructions: id.hasPrefix("google/gemini"),
                     lowLatency: isLowLatency(id: id))
     }
 

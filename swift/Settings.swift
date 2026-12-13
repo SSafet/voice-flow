@@ -193,13 +193,20 @@ final class SettingsStore: ObservableObject {
     }
 
     func setSpeechModel(_ id: String) {
+        let previousModel = speechModel.id
+        let previousVoice = speechVoice
         let normalized = SpeechProvider.gemini.model(id).id
-        let resolvedVoice = SpeechProvider.gemini.voice(openRouterSpeechVoices[normalized] ?? geminiSpeechVoice,
+        var voices = openRouterSpeechVoices
+        if !previousVoice.isEmpty, voices[previousModel] == nil {
+            voices[previousModel] = previousVoice
+        }
+        let resolvedVoice = SpeechProvider.gemini.voice(voices[normalized] ?? geminiSpeechVoice,
                                                         forModel: normalized)
+        if !resolvedVoice.isEmpty { voices[normalized] = resolvedVoice }
         loaded = false
+        openRouterSpeechVoices = voices
         geminiSpeechModel = normalized
         geminiSpeechVoice = resolvedVoice
-        if !resolvedVoice.isEmpty { openRouterSpeechVoices[normalized] = resolvedVoice }
         loaded = true
         commit()
     }
