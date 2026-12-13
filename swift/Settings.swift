@@ -31,6 +31,7 @@ final class SettingsStore: ObservableObject {
     @Published var speechProvider: SpeechProvider { didSet { commit() } }
     @Published var geminiSpeechModel: String { didSet { commit() } }
     @Published var geminiSpeechVoice: String { didSet { commit() } }
+    @Published var openRouterSpeechVoices: [String: String] { didSet { commit() } }
     @Published var ttsInstructions: String { didSet { commitStyle() } }
     @Published var agentModel: String { didSet { commit() } }
     @Published var agentReasoningEffort: String { didSet { commit() } }
@@ -92,6 +93,7 @@ final class SettingsStore: ObservableObject {
         speechProvider = s.speechProvider
         geminiSpeechModel = s.geminiSpeechModel
         geminiSpeechVoice = s.geminiSpeechVoice
+        openRouterSpeechVoices = s.openRouterSpeechVoices
         ttsInstructions = s.ttsInstructions
         agentModel = s.agentModel
         agentReasoningEffort = s.agentReasoningEffort
@@ -161,6 +163,7 @@ final class SettingsStore: ObservableObject {
         speechProvider = settings.speechProvider
         geminiSpeechModel = settings.geminiSpeechModel
         geminiSpeechVoice = settings.geminiSpeechVoice
+        openRouterSpeechVoices = settings.openRouterSpeechVoices
         ttsInstructions = settings.ttsInstructions
         savedKeys = Set(APIKeyAccount.allCases.filter(KeychainStore.shared.has))
         loaded = true
@@ -181,9 +184,51 @@ final class SettingsStore: ObservableObject {
         onKeptAudioChanged?()
     }
 
+    var speechModel: SpeechModel { speechProvider.model(geminiSpeechModel) }
+
+    var speechVoices: [SpeechVoice] { speechProvider.voices(forModel: geminiSpeechModel) }
+
+    var speechModelSupportsInstructions: Bool {
+        speechProvider.supportsInstructions(forModel: geminiSpeechModel)
+    }
+
+    func setSpeechModel(_ id: String) {
+        let previousModel = speechModel.id
+        let previousVoice = speechVoice
+        let normalized = SpeechProvider.gemini.model(id).id
+        var voices = openRouterSpeechVoices
+        if !previousVoice.isEmpty, voices[previousModel] == nil {
+            voices[previousModel] = previousVoice
+        }
+        let resolvedVoice = SpeechProvider.gemini.voice(voices[normalized] ?? geminiSpeechVoice,
+                                                        forModel: normalized)
+        if !resolvedVoice.isEmpty { voices[normalized] = resolvedVoice }
+        loaded = false
+        openRouterSpeechVoices = voices
+        geminiSpeechModel = normalized
+        geminiSpeechVoice = resolvedVoice
+        loaded = true
+        commit()
+    }
+
     var speechVoice: String {
-        get { speechProvider == .gemini ? geminiSpeechVoice : ttsVoice }
-        set { if speechProvider == .gemini { geminiSpeechVoice = newValue } else { ttsVoice = newValue } }
+        get {
+            guard speechProvider == .gemini else { return ttsVoice }
+            let modelID = speechModel.id
+            return SpeechProvider.gemini.voice(openRouterSpeechVoices[modelID] ?? geminiSpeechVoice, forModel: modelID)
+        }
+        set {
+            if speechProvider == .gemini {
+                let modelID = speechModel.id
+                loaded = false
+                openRouterSpeechVoices[modelID] = newValue
+                geminiSpeechVoice = newValue
+                loaded = true
+                commit()
+            } else {
+                ttsVoice = newValue
+            }
+        }
     }
 
     func previewVoice() {
@@ -227,8 +272,12 @@ final class SettingsStore: ObservableObject {
         s.ttsVoice = ttsVoice
         s.ttsSpeed = ttsSpeed
         s.speechProvider = speechProvider
-        s.geminiSpeechModel = SpeechProvider.gemini.model(geminiSpeechModel).id
-        s.geminiSpeechVoice = SpeechProvider.gemini.voice(geminiSpeechVoice)
+        let activeSpeechModel = SpeechProvider.gemini.model(geminiSpeechModel).id
+        let activeSpeechVoice = SpeechProvider.gemini.voice(openRouterSpeechVoices[activeSpeechModel] ?? geminiSpeechVoice,
+                                                            forModel: activeSpeechModel)
+        s.geminiSpeechModel = activeSpeechModel
+        s.openRouterSpeechVoices = openRouterSpeechVoices
+        s.geminiSpeechVoice = activeSpeechVoice
         let model = agentModel.trimmingCharacters(in: .whitespacesAndNewlines)
         s.agentModel = model.isEmpty ? DefaultAgentModel : model
         s.agentReasoningEffort =
@@ -615,9 +664,11 @@ private struct DictationSettingsView: View {
 
 private struct VoiceSettingsView: View {
     @ObservedObject var store: SettingsStore
+    @ObservedObject private var speechModels = OpenRouterSpeechCatalog.shared
 
     private var provider: SpeechProvider { store.speechProvider }
     private var hasKey: Bool { store.savedKeys.contains(provider.keyAccount) }
+    private var modelChoices: [SpeechModel] { provider.choices(including: store.speechModel) }
 
     var body: some View {
         Form {
@@ -636,16 +687,21 @@ private struct VoiceSettingsView: View {
 
                 LabeledContent {
                     HStack(spacing: 8) {
-                        if provider.voices.count > PanelSettingsView.searchableVoiceThreshold {
+                        let voices = store.speechVoices
+                        if voices.isEmpty {
+                            Text("Model default")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 200, alignment: .trailing)
+                        } else if voices.count > PanelSettingsView.searchableVoiceThreshold {
                             SearchablePicker(label: "Voice", prompt: "Search voices…",
-                                             choices: SearchableChoice.voices(provider.voices),
+                                             choices: SearchableChoice.voices(voices),
                                              selection: Binding(get: { store.speechVoice },
                                                                 set: { store.speechVoice = $0 }),
                                              width: 200)
                         } else {
                             Picker("Voice", selection: Binding(get: { store.speechVoice },
                                                                set: { store.speechVoice = $0 })) {
-                                ForEach(provider.voices) { Text($0.label).tag($0.id) }
+                                ForEach(voices) { Text($0.label).tag($0.id) }
                             }
                             .labelsHidden()
                             .pickerStyle(.menu)
@@ -660,15 +716,24 @@ private struct VoiceSettingsView: View {
 
                 LabeledContent {
                     HStack(spacing: 10) {
-                        Slider(value: $store.ttsSpeed, in: TTSRequest.speedRange, step: 0.05)
+                        Slider(value: Binding(
+                            get: { store.ttsSpeed },
+                            set: { store.ttsSpeed = TTSRequest.snapSpeed($0) }
+                        ), in: TTSRequest.speedRange, step: 0.05)
                             .frame(width: 180)
-                        Text(String(format: "%.2f×", store.ttsSpeed))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 52, alignment: .trailing)
+                        Button {
+                            store.ttsSpeed = 1.0
+                        } label: {
+                            Text(TTSRequest.formatSpeed(store.ttsSpeed))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(SpeechOutput.isUnityRate(store.ttsSpeed) ? .secondary : .primary)
+                                .frame(width: 52, alignment: .trailing)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to reset to 1.0×")
                     }
                 } label: {
-                    SettingRowLabel(title: "Speaking speed", subtitle: "Applied on this Mac, so it costs nothing extra")
+                    SettingRowLabel(title: "Speaking speed", subtitle: "1.0× bypasses time-stretching for the cleanest audio")
                 }
             } header: {
                 Text("Read aloud")
@@ -690,6 +755,7 @@ private struct VoiceSettingsView: View {
                     SettingRowLabel(title: "Style")
                 }
                 .pickerStyle(.menu)
+                .disabled(!store.speechModelSupportsInstructions)
 
                 TextField("Speaking style", text: $store.ttsInstructions, prompt: Text(DefaultTTSInstructions),
                           axis: .vertical)
@@ -697,23 +763,36 @@ private struct VoiceSettingsView: View {
                     .multilineTextAlignment(.leading)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(3...6)
+                    .disabled(!store.speechModelSupportsInstructions)
             } header: {
                 Text("Speaking style")
             } footer: {
-                Text("Describe the tone and pace you want. It shapes how the text sounds and is never read aloud. The same style is shown on the Speech system agent.")
+                Text(store.speechModelSupportsInstructions
+                     ? "Describe the tone and pace you want. It shapes how the text sounds and is never read aloud. The same style is shown on the Speech system agent."
+                     : "The selected model does not take speaking-style instructions. Switch to a Gemini, Qwen, or OpenAI model to steer tone and delivery.")
             }
         }
         .formStyle(.grouped)
+        .task(id: store.speechProvider) {
+            guard store.liveProbes, store.speechProvider == .gemini else { return }
+            await speechModels.refreshIfStale()
+        }
     }
 
     @ViewBuilder private var modelRow: some View {
         if provider == .gemini {
-            Picker(selection: $store.geminiSpeechModel) {
-                ForEach(provider.models) { Text("\($0.label) · \($0.priceLabel)").tag($0.id) }
+            LabeledContent {
+                SearchablePicker(label: "Read aloud model", prompt: "Search speech models…",
+                                 choices: SearchableChoice.speechModels(modelChoices),
+                                 selection: Binding(get: { store.speechModel.id }, set: store.setSpeechModel),
+                                 width: 260)
             } label: {
-                SettingRowLabel(title: "Model")
+                SettingRowLabel(
+                    title: "Model",
+                    subtitle: PanelSettingsView.readAloudModelCaption(
+                        modelCount: modelChoices.count,
+                        supportsInstructions: store.speechModelSupportsInstructions))
             }
-            .pickerStyle(.menu)
         } else {
             let model = provider.models.first { $0.id == CurrentTTSModel }
             LabeledContent {
@@ -1545,6 +1624,7 @@ struct KeptAudioRows: View {
 struct PanelSettingsView: View {
     @ObservedObject var store: SettingsStore
     @ObservedObject private var transcriptionModels = OpenRouterTranscriptionCatalog.shared
+    @ObservedObject private var speechModels = OpenRouterSpeechCatalog.shared
     let mic: MicLevelMonitor
     @ObservedObject var state: PanelSettingsState
     let onOpenAdvanced: (AdvancedSurface) -> Void
@@ -1679,22 +1759,50 @@ struct PanelSettingsView: View {
         }
     }
 
+    static func readAloudModelCaption(modelCount: Int, supportsInstructions: Bool) -> String {
+        let models = modelCount == 1 ? "1 OpenRouter model" : "\(modelCount) OpenRouter models"
+        return supportsInstructions
+            ? "\(models) · search “fast” for quicker starts"
+            : "\(models) · speaking style isn't used by this model"
+    }
+
+    private var speechModelChoices: [SpeechModel] { store.speechProvider.choices(including: store.speechModel) }
+
     private var readAloud: some View {
         SettingsCard(title: "Read aloud") {
             PanelSettingsRow(title: "Provider") {
                 Picker("Read aloud provider", selection: $store.speechProvider) {
                     ForEach(SpeechProvider.allCases, id: \.self) {
-                        Text($0 == .gemini ? "Gemini" : $0.label).tag($0)
+                        Text($0.label).tag($0)
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
+            if store.speechProvider == .gemini {
+                CardDivider()
+                PanelSettingsRow(title: "Model") {
+                    SearchablePicker(label: "Read aloud model", prompt: "Search speech models…",
+                                     choices: SearchableChoice.speechModels(speechModelChoices),
+                                     selection: Binding(get: { store.speechModel.id }, set: store.setSpeechModel),
+                                     width: 240)
+                        .task(id: store.speechProvider) {
+                            guard store.liveProbes, store.speechProvider == .gemini else { return }
+                            await speechModels.refreshIfStale()
+                        }
+                }
+                CardCaption(text: Self.readAloudModelCaption(
+                    modelCount: speechModelChoices.count,
+                    supportsInstructions: store.speechModelSupportsInstructions))
+            }
             CardDivider()
             PanelSettingsRow(title: "Voice") {
-                let voices = store.speechProvider.voices
-                if voices.count > Self.searchableVoiceThreshold {
+                let voices = store.speechVoices
+                if voices.isEmpty {
+                    Text("Model default")
+                        .foregroundStyle(Color(nsColor: Theme.text3))
+                } else if voices.count > Self.searchableVoiceThreshold {
                     SearchablePicker(label: "Voice", prompt: "Search voices…", choices: SearchableChoice.voices(voices),
                                      selection: Binding(get: { store.speechVoice }, set: { store.speechVoice = $0 }),
                                      width: 160)
@@ -1703,35 +1811,47 @@ struct PanelSettingsView: View {
                         ForEach(voices) { Text($0.label).tag($0.id) }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 130)
+                    .frame(maxWidth: 150)
                 }
                 Button("▶ Preview") { store.previewVoice() }
                     .disabled(!store.savedKeys.contains(store.speechProvider.keyAccount))
             }
             CardDivider()
             PanelSettingsRow(title: "Speed") {
-                Slider(value: $store.ttsSpeed, in: TTSRequest.speedRange, step: 0.1)
+                Slider(value: Binding(
+                    get: { store.ttsSpeed },
+                    set: { store.ttsSpeed = TTSRequest.snapSpeed($0) }
+                ), in: TTSRequest.speedRange, step: 0.05)
                     .frame(maxWidth: 150)
                     .accessibilityLabel("Speaking speed")
-                Text(String(format: "%.1f×", store.ttsSpeed))
-                    .monospacedDigit()
-                    .foregroundStyle(Color(nsColor: Theme.text2))
-                    .frame(width: 34, alignment: .trailing)
-            }
-            CardDivider()
-            PanelSettingsRow(title: "Style") {
-                Picker("Style", selection: Binding(
-                    get: { TTSStylePresets.first { $0.instructions == store.ttsInstructions }?.title ?? "" },
-                    set: { title in
-                        if let preset = TTSStylePresets.first(where: { $0.title == title }) {
-                            store.ttsInstructions = preset.instructions
-                        }
-                    })) {
-                    Text("Your own").tag("")
-                    ForEach(TTSStylePresets, id: \.title) { Text($0.title).tag($0.title) }
+                Button {
+                    store.ttsSpeed = 1.0
+                } label: {
+                    Text(TTSRequest.formatSpeed(store.ttsSpeed))
+                        .monospacedDigit()
+                        .foregroundStyle(Color(nsColor: SpeechOutput.isUnityRate(store.ttsSpeed) ? Theme.text2 : Theme.accent))
+                        .frame(width: 40, alignment: .trailing)
                 }
-                .labelsHidden()
-                .frame(maxWidth: 190)
+                .buttonStyle(.plain)
+                .help("Click to reset to 1.0× (cleanest audio)")
+                .accessibilityLabel("Speaking speed \(TTSRequest.formatSpeed(store.ttsSpeed))")
+            }
+            if store.speechModelSupportsInstructions {
+                CardDivider()
+                PanelSettingsRow(title: "Style") {
+                    Picker("Style", selection: Binding(
+                        get: { TTSStylePresets.first { $0.instructions == store.ttsInstructions }?.title ?? "" },
+                        set: { title in
+                            if let preset = TTSStylePresets.first(where: { $0.title == title }) {
+                                store.ttsInstructions = preset.instructions
+                            }
+                        })) {
+                        Text("Your own").tag("")
+                        ForEach(TTSStylePresets, id: \.title) { Text($0.title).tag($0.title) }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 190)
+                }
             }
             if !store.savedKeys.contains(store.speechProvider.keyAccount) {
                 CardDivider()

@@ -30,6 +30,7 @@ struct SpeechModel: Equatable, Identifiable {
     let streams: Bool
     let dollarsPerMinute: Double?
     var takesSpecialWords = true
+    var lowLatency = false
 
     var priceLabel: String {
         guard let dollarsPerMinute else { return "price not published" }
@@ -89,7 +90,7 @@ enum SpeechProvider: String, CaseIterable {
     var label: String {
         switch self {
         case .openai: return "OpenAI"
-        case .gemini: return "Gemini (OpenRouter)"
+        case .gemini: return "OpenRouter"
         }
     }
 
@@ -117,12 +118,7 @@ enum SpeechProvider: String, CaseIterable {
             return [SpeechModel(id: "gpt-realtime-2.1-mini", label: "Realtime 2.1 mini", streams: true,
                                 dollarsPerMinute: 0.024)]
         case .gemini:
-            return [
-                SpeechModel(id: "google/gemini-3.8-flash-tts", label: "3.8 Flash TTS", streams: true,
-                            dollarsPerMinute: 0.0135),
-                SpeechModel(id: "google/gemini-3.8-flash-lite-tts", label: "3.8 Flash-Lite TTS", streams: true,
-                            dollarsPerMinute: 0.009),
-            ]
+            return OpenRouterSpeechCatalog.shared.models
         }
     }
 
@@ -136,6 +132,13 @@ enum SpeechProvider: String, CaseIterable {
         }
     }
 
+    func voices(forModel modelID: String?) -> [SpeechVoice] {
+        switch self {
+        case .openai: return voices
+        case .gemini: return OpenRouterSpeechCatalog.shared.voices(for: model(modelID).id)
+        }
+    }
+
     var defaultVoice: String {
         switch self {
         case .openai: return "marin"
@@ -143,12 +146,38 @@ enum SpeechProvider: String, CaseIterable {
         }
     }
 
-    func model(_ id: String?) -> SpeechModel {
-        models.first { $0.id == id } ?? models[0]
+    func defaultVoice(forModel modelID: String?) -> String {
+        switch self {
+        case .openai: return defaultVoice
+        case .gemini: return OpenRouterSpeechCatalog.shared.defaultVoice(for: model(modelID).id)
+        }
     }
 
-    func voice(_ id: String?) -> String {
-        voices.contains { $0.id == id } ? id! : defaultVoice
+    func model(_ id: String?) -> SpeechModel {
+        if let id, let known = models.first(where: { $0.id == id }) { return known }
+        if self == .gemini, let id, id.contains("/") { return OpenRouterSpeechCatalog.custom(id) }
+        return models[0]
+    }
+
+    func choices(including selected: SpeechModel) -> [SpeechModel] {
+        let catalog = models
+        return catalog.contains(where: { $0.id == selected.id }) ? catalog : [selected] + catalog
+    }
+
+    func voice(_ id: String?, forModel modelID: String? = nil) -> String {
+        switch self {
+        case .openai:
+            return voices.contains { $0.id == id } ? id! : defaultVoice
+        case .gemini:
+            return OpenRouterSpeechCatalog.shared.resolveVoice(id, for: model(modelID).id)
+        }
+    }
+
+    func supportsInstructions(forModel modelID: String?) -> Bool {
+        switch self {
+        case .openai: return true
+        case .gemini: return OpenRouterSpeechCatalog.shared.supportsInstructions(for: model(modelID).id)
+        }
     }
 }
 
@@ -156,7 +185,12 @@ struct SpeechVoice: Equatable, Identifiable {
     let id: String
     let character: String?
 
-    var label: String { character.map { "\(id) · \($0)" } ?? id.capitalized }
+    var displayName: String {
+        let hasDelimiters = id.contains("-") || id.contains("_") || id.contains(":")
+        return hasDelimiters ? id : id.capitalized
+    }
+
+    var label: String { character.map { "\(displayName) · \($0)" } ?? displayName }
 }
 
 let GeminiVoices: [SpeechVoice] = [

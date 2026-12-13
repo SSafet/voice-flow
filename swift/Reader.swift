@@ -290,7 +290,7 @@ final class ReaderView: NSView {
     }
 
     static func speedText(_ speed: Double) -> String {
-        String(format: "%.1fx", (speed * 10).rounded() / 10)
+        TTSRequest.formatSpeed(speed, suffix: "x")
     }
 
     func rect(ofSentence index: Int) -> NSRect? {

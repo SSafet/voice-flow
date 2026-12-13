@@ -149,8 +149,9 @@ class UserSettings {
     /// 0 deletes the audio as soon as the words are delivered.
     var keepAudioDays = 30
     var speechProvider: SpeechProvider = .openai
-    var geminiSpeechModel: String = SpeechProvider.gemini.models[0].id
+    var geminiSpeechModel: String = OpenRouterSpeechCatalog.defaultModel
     var geminiSpeechVoice: String = SpeechProvider.gemini.defaultVoice
+    var openRouterSpeechVoices: [String: String] = [:]
     var hotkey = HotkeySpec(keyCode: 63, modifiers: [], label: "Fn")
     var handsFreeHotkey = HotkeySpec(keyCode: 97, modifiers: [], label: "F6")
     var ttsHotkey = HotkeySpec(keyCode: 100, modifiers: [], label: "F8")
@@ -268,7 +269,10 @@ class UserSettings {
         if let v = dict["keep_audio_days"] as? Int { keepAudioDays = max(0, v) }
         if let v = (dict["speech_provider"] as? String).flatMap(SpeechProvider.init) { speechProvider = v }
         if let v = dict["gemini_speech_model"] as? String { geminiSpeechModel = SpeechProvider.gemini.model(v).id }
-        if let v = dict["gemini_speech_voice"] as? String { geminiSpeechVoice = SpeechProvider.gemini.voice(v) }
+        if let v = dict["openrouter_speech_voices"] as? [String: String] { openRouterSpeechVoices = v }
+        if let v = dict["gemini_speech_voice"] as? String {
+            geminiSpeechVoice = SpeechProvider.gemini.voice(v, forModel: geminiSpeechModel)
+        }
         hotkey = loadHotkey(dict, key: "hotkey", fallback: hotkey)
         handsFreeHotkey = loadHotkey(dict, key: "hands_free_hotkey", fallback: handsFreeHotkey)
         ttsHotkey = loadHotkey(dict, key: "tts_hotkey", fallback: ttsHotkey)
@@ -369,6 +373,7 @@ class UserSettings {
             "speech_provider": speechProvider.rawValue,
             "gemini_speech_model": geminiSpeechModel,
             "gemini_speech_voice": geminiSpeechVoice,
+            "openrouter_speech_voices": openRouterSpeechVoices,
             "hotkey": hotkey.toDict(),
             "hands_free_hotkey": handsFreeHotkey.toDict(),
             "tts_hotkey": ttsHotkey.toDict(),

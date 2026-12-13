@@ -24,8 +24,12 @@ struct SearchableChoice: Identifiable, Equatable {
         models.map { SearchableChoice(id: $0.id, title: $0.label, detail: $0.priceLabel, tag: provider.liveTag) }
     }
 
+    static func speechModels(_ models: [SpeechModel]) -> [SearchableChoice] {
+        models.map { SearchableChoice(id: $0.id, title: $0.label, detail: $0.priceLabel, tag: $0.lowLatency ? "fast" : nil) }
+    }
+
     static func voices(_ voices: [SpeechVoice]) -> [SearchableChoice] {
-        voices.map { SearchableChoice(id: $0.id, title: $0.id.capitalized, detail: $0.character ?? "") }
+        voices.map { SearchableChoice(id: $0.id, title: $0.displayName, detail: $0.character ?? "") }
     }
 }
 
