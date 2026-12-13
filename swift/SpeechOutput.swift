@@ -2,12 +2,19 @@ import AVFoundation
 import os
 
 private final class SpeechTape {
+    private static let prebufferFrames = Int(0.06 * SpeechOutput.sampleRate)
+    private static let fadeFrames = Int(0.002 * SpeechOutput.sampleRate)
+
     private let lock = OSAllocatedUnfairLock()
     private var samples = UnsafeMutablePointer<Int16>.allocate(capacity: 1)
     private var capacity = 1
     private var count = 0
     private var next = 0
     private var silence = 0
+    private var prebuffering = true
+    private var wasSilent = true
+    private var lastSample: Float = 0
+    private var gain: Float = 1
 
     deinit { samples.deallocate() }
 
@@ -15,8 +22,17 @@ private final class SpeechTape {
         lock.withLockUnchecked { (Int64(next), Int64(count), Int64(silence)) }
     }
 
+    func setGain(_ value: Float) {
+        lock.withLockUnchecked { gain = value }
+    }
+
+    func flushPrebuffer() {
+        lock.withLockUnchecked { prebuffering = false }
+    }
+
     func append(_ data: Data) {
         let added = data.count / SpeechOutput.bytesPerFrame
+        guard added > 0 else { return }
         let total = count + added
         var retired: UnsafeMutablePointer<Int16>?
         if total > capacity {
@@ -32,6 +48,7 @@ private final class SpeechTape {
         data.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples + count, count: added * SpeechOutput.bytesPerFrame))
         lock.withLockUnchecked {
             count = total
+            if prebuffering, count >= Self.prebufferFrames { prebuffering = false }
             silence = 0
         }
         retired?.deallocate()
@@ -41,6 +58,9 @@ private final class SpeechTape {
         lock.withLockUnchecked {
             next = min(max(0, Int(frame)), count)
             silence = 0
+            prebuffering = false
+            wasSilent = true
+            lastSample = 0
         }
     }
 
@@ -49,14 +69,62 @@ private final class SpeechTape {
             count = 0
             next = 0
             silence = 0
+            prebuffering = true
+            wasSilent = true
+            lastSample = 0
         }
     }
 
     func read(_ frames: Int, into channel: UnsafeMutablePointer<Float>) {
         lock.withLockUnchecked {
+            if prebuffering {
+                if count >= Self.prebufferFrames {
+                    prebuffering = false
+                } else {
+                    for index in 0..<frames { channel[index] = 0 }
+                    silence += frames
+                    wasSilent = true
+                    lastSample = 0
+                    return
+                }
+            }
+            let scale = gain / 32_768
             let available = min(frames, count - next)
-            for index in 0..<available { channel[index] = Float(samples[next + index]) / 32_768 }
-            for index in available..<frames { channel[index] = 0 }
+            for index in 0..<available {
+                channel[index] = Float(samples[next + index]) * scale
+            }
+            if available > 0, wasSilent {
+                let ramp = min(available, Self.fadeFrames)
+                for index in 0..<ramp {
+                    channel[index] *= Float(index + 1) / Float(ramp)
+                }
+                wasSilent = false
+            }
+            if available < frames {
+                if available > 0 {
+                    let tailStart = channel[available - 1]
+                    let tail = min(frames - available, Self.fadeFrames)
+                    for i in 0..<tail {
+                        channel[available + i] = tailStart * Float(tail - 1 - i) / Float(tail)
+                    }
+                    for index in (available + tail)..<frames { channel[index] = 0 }
+                    lastSample = 0
+                    wasSilent = true
+                } else if abs(lastSample) > 1e-5 {
+                    let tail = min(frames, Self.fadeFrames)
+                    for i in 0..<tail {
+                        channel[i] = lastSample * Float(tail - 1 - i) / Float(tail)
+                    }
+                    for index in tail..<frames { channel[index] = 0 }
+                    lastSample = 0
+                    wasSilent = true
+                } else {
+                    for index in 0..<frames { channel[index] = 0 }
+                    wasSilent = true
+                }
+            } else if available > 0 {
+                lastSample = channel[available - 1]
+            }
             next += available
             silence = available > 0 ? frames - available : silence + frames
         }
@@ -71,6 +139,7 @@ final class SpeechOutput {
 
     static let sampleRate = 24_000.0
     static let bytesPerFrame = 2
+    private static let timeStretchHeadroom: Float = 0.84
 
     var onEvent: ((Int, Event) -> Void)?
     let engine = AVAudioEngine()
@@ -118,6 +187,14 @@ final class SpeechOutput {
         configurationObserver.map(NotificationCenter.default.removeObserver)
     }
 
+    static func isUnityRate(_ rate: Double) -> Bool {
+        abs(rate - 1.0) < 0.005
+    }
+
+    var isPitchBypassed: Bool {
+        queue.sync { pitch.bypass }
+    }
+
     func begin(take: Int, rate: Double, paused: Bool = false) {
         queue.async { [self] in
             self.take = take
@@ -125,7 +202,7 @@ final class SpeechOutput {
             complete = false
             if paused { engine.pause() }
             tape.clear()
-            pitch.rate = Float(rate)
+            applyRate(rate)
             pitch.reset()
             startTicker()
             if !paused { startEngine() }
@@ -144,6 +221,7 @@ final class SpeechOutput {
         queue.async { [self] in
             guard self.take == take else { return }
             self.complete = complete
+            if complete { tape.flushPrebuffer() }
         }
     }
 
@@ -174,7 +252,7 @@ final class SpeechOutput {
     }
 
     func setRate(_ rate: Double) {
-        queue.async { [self] in pitch.rate = Float(rate) }
+        queue.async { [self] in applyRate(rate) }
     }
 
     func end(take: Int) {
@@ -188,6 +266,13 @@ final class SpeechOutput {
         queue.sync {
             (0..<max(1, Int((seconds / tickInterval).rounded()))).flatMap { _ in renderTick() }
         }
+    }
+
+    private func applyRate(_ rate: Double) {
+        let unity = Self.isUnityRate(rate)
+        pitch.rate = Float(unity ? 1.0 : rate)
+        pitch.bypass = unity
+        tape.setGain(unity ? 1.0 : Self.timeStretchHeadroom)
     }
 
     @discardableResult
@@ -206,8 +291,9 @@ final class SpeechOutput {
     }
 
     private func rewindUnheard() {
+        let lag = pitch.bypass ? 0.0 : stretchLag
         let (next, _, silence) = tape.position
-        tape.seek(to: next - max(0, sourceFrames(stretchLag) - silence))
+        tape.seek(to: next - max(0, sourceFrames(lag) - silence))
     }
 
     @discardableResult

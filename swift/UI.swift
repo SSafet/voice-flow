@@ -2441,9 +2441,11 @@ final class TTSView: NSView {
     }
 
     func currentTTSRequest() -> TTSRequest {
-        TTSRequest(
+        let provider = UserSettings.shared.speechProvider
+        let picked = voicePopup.isEnabled ? voicePopup.selectedItem?.title : nil
+        return TTSRequest(
             text: textView.string,
-            voice: voicePopup.selectedItem?.title ?? UserSettings.shared.speechProvider.chosenVoice,
+            voice: picked ?? provider.chosenVoice,
             speed: speed,
             instructions: instructions
         ).normalized()
@@ -2451,9 +2453,16 @@ final class TTSView: NSView {
 
     func reloadTTSVoices() {
         let provider = UserSettings.shared.speechProvider
+        let voices = provider.chosenVoices
         voicePopup.removeAllItems()
-        voicePopup.addItems(withTitles: provider.voices.map(\.id))
-        voicePopup.selectItem(withTitle: provider.chosenVoice)
+        if voices.isEmpty {
+            voicePopup.addItem(withTitle: "Model default")
+            voicePopup.isEnabled = false
+        } else {
+            voicePopup.isEnabled = true
+            voicePopup.addItems(withTitles: voices.map(\.id))
+            voicePopup.selectItem(withTitle: provider.chosenVoice)
+        }
     }
 
     func reloadTTSControls() {
@@ -2503,7 +2512,7 @@ final class TTSView: NSView {
     }
 
     private func updateSpeedLabel() {
-        speedLabel.stringValue = String(format: "%.1f×", speed)
+        speedLabel.stringValue = TTSRequest.formatSpeed(speed)
     }
 
     private func step(_ delta: Double) {
@@ -2515,8 +2524,13 @@ final class TTSView: NSView {
 
     private func persistControls() {
         let settings = UserSettings.shared
-        if let voice = voicePopup.selectedItem?.title {
-            if settings.speechProvider == .gemini { settings.geminiSpeechVoice = voice } else { settings.ttsVoice = voice }
+        if voicePopup.isEnabled, let voice = voicePopup.selectedItem?.title {
+            if settings.speechProvider == .gemini {
+                settings.openRouterSpeechVoices[settings.speechProvider.chosenModel] = voice
+                settings.geminiSpeechVoice = voice
+            } else {
+                settings.ttsVoice = voice
+            }
         }
         settings.ttsSpeed = speed
         settings.ttsInstructions = instructions

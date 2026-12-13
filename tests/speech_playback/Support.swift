@@ -11,8 +11,9 @@ final class UserSettings {
     var ttsSpeed = 1.0
     var ttsInstructions = ""
     var speechProvider = SpeechProvider.openai
-    var geminiSpeechModel = SpeechProvider.gemini.models[0].id
+    var geminiSpeechModel = OpenRouterSpeechCatalog.defaultModel
     var geminiSpeechVoice = SpeechProvider.gemini.defaultVoice
+    var openRouterSpeechVoices: [String: String] = [:]
 }
 
 final class KeychainStore {
@@ -167,6 +168,8 @@ final class FakeRealtimeServer {
 final class FakeOpenRouterServer {
     enum Reply {
         case tone(ms: Int, hertz: Double)
+        case toneFormat(ms: Int, hertz: Double, sampleRate: Int, channels: Int, contentType: String)
+        case wavTone(ms: Int, hertz: Double, sampleRate: Int, channels: Int)
         case paced(first: Double, every: Double, pieces: Int, ms: Int, hertz: Double)
         case status(Int, body: String)
         case notAudio
@@ -252,6 +255,15 @@ final class FakeOpenRouterServer {
             startStream(on: connection)
             sendAudio(tone(ms: ms, hertz: hertz), on: connection)
             endStream(on: connection)
+        case .toneFormat(let ms, let hertz, let sampleRate, let channels, let contentType):
+            startStream(contentType: contentType, on: connection)
+            sendAudio(tone(ms: ms, hertz: hertz, sampleRate: sampleRate, channels: channels), on: connection)
+            endStream(on: connection)
+        case .wavTone(let ms, let hertz, let sampleRate, let channels):
+            startStream(contentType: "audio/wav", on: connection)
+            sendAudio(wavData(pcm: tone(ms: ms, hertz: hertz, sampleRate: sampleRate, channels: channels),
+                              sampleRate: sampleRate, channels: channels), on: connection)
+            endStream(on: connection)
         case .paced(let first, let every, let pieces, let ms, let hertz):
             startStream(on: connection)
             for piece in 0..<pieces {
@@ -278,8 +290,8 @@ final class FakeOpenRouterServer {
         connection.send(content: Data((head + body).utf8), completion: .contentProcessed { _ in })
     }
 
-    private func startStream(on connection: NWConnection) {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n"
+    private func startStream(contentType: String = "audio/pcm", on connection: NWConnection) {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\n\r\n"
         connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
     }
 
@@ -373,6 +385,35 @@ func hertz(_ samples: [Float]) -> Double {
     return Double(crossings) * 20 / Double(max(1, windows.count))
 }
 
-func tone(ms: Int, hertz: Double) -> Data {
-    (0..<(ms * 24)).map { Int16(12_000 * sin(2 * .pi * hertz * Double($0) / 24_000)) }.withUnsafeBytes { Data($0) }
+func tone(ms: Int, hertz: Double, sampleRate: Int = 24_000, channels: Int = 1) -> Data {
+    let frames = ms * sampleRate / 1_000
+    var samples: [Int16] = []
+    samples.reserveCapacity(frames * channels)
+    for index in 0..<frames {
+        let sample = Int16(12_000 * sin(2 * .pi * hertz * Double(index) / Double(sampleRate)))
+        for _ in 0..<channels { samples.append(sample) }
+    }
+    return samples.withUnsafeBytes { Data($0) }
+}
+
+func wavData(pcm: Data, sampleRate: Int, channels: Int) -> Data {
+    var header = Data()
+    func appendU32(_ v: UInt32) { var le = v.littleEndian; header.append(Data(bytes: &le, count: 4)) }
+    func appendU16(_ v: UInt16) { var le = v.littleEndian; header.append(Data(bytes: &le, count: 2)) }
+    let byteRate = UInt32(sampleRate * channels * 2)
+    let blockAlign = UInt16(channels * 2)
+    header.append(Data("RIFF".utf8))
+    appendU32(UInt32(36 + pcm.count))
+    header.append(Data("WAVE".utf8))
+    header.append(Data("fmt ".utf8))
+    appendU32(16)
+    appendU16(1)
+    appendU16(UInt16(channels))
+    appendU32(UInt32(sampleRate))
+    appendU32(byteRate)
+    appendU16(blockAlign)
+    appendU16(16)
+    header.append(Data("data".utf8))
+    appendU32(UInt32(pcm.count))
+    return header + pcm
 }

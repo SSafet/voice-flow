@@ -52,6 +52,42 @@ enum SpeechSentencer {
             .filter { !$0.isEmpty }
     }
 
+    static func splitLongLead(_ paragraphs: [[String]], maxLeadLength: Int = 110, minClauseLength: Int = 35) -> [[String]] {
+        guard var firstParagraph = paragraphs.first, let lead = firstParagraph.first,
+              lead.count > maxLeadLength,
+              let split = leadClauseSplit(in: lead, minLength: minClauseLength, maxLength: maxLeadLength) else {
+            return paragraphs
+        }
+        let head = String(lead[..<split]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = String(lead[split...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !head.isEmpty, tail.count >= minLength else { return paragraphs }
+        firstParagraph.replaceSubrange(0...0, with: [head, tail])
+        var updated = paragraphs
+        updated[0] = firstParagraph
+        return updated
+    }
+
+    private static func leadClauseSplit(in text: String, minLength: Int, maxLength: Int) -> String.Index? {
+        var bestStrong: String.Index?
+        var bestComma: String.Index?
+        var count = 0
+        var index = text.startIndex
+        while index < text.endIndex, count <= maxLength {
+            let ch = text[index]
+            let next = text.index(after: index)
+            count += 1
+            if count >= minLength, next < text.endIndex, text[next] == " " {
+                if ";:—–".contains(ch) {
+                    bestStrong = next
+                } else if ch == "," {
+                    bestComma = next
+                }
+            }
+            index = next
+        }
+        return bestStrong ?? bestComma
+    }
+
     private static func flush(_ chunk: inout String, into result: inout [String]) {
         let trimmed = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
         chunk = ""

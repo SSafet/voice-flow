@@ -681,7 +681,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settingsPanel = SettingsPanelController()
         chatPanel.setSettingsView(settingsPanel.view)
         chatPanel.advancedPageProvider = { [weak self] surface in self?.settingsPanel.page(surface) }
-        chatPanel.onSettingsVisibilityChanged = { [weak self] visible in self?.settingsPanel.setVisible(visible) }
+        chatPanel.onSettingsVisibilityChanged = { [weak self] visible in
+            self?.settingsPanel.setVisible(visible)
+            if visible { self?.ttsController?.warm() }
+        }
         settingsPanel.onOpenAdvanced = { [weak self] surface in self?.chatPanel.open(.advanced(surface)) }
         settingsPanel.onPairPhone = { [weak self] in self?.menuBar.onPairPhone?() }
         configureSourceWorkspace()
@@ -3227,6 +3230,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func speakSelectedText() {
         guard !readingSelection else { return }
         readingSelection = true
+        ttsController.warm()
         let asked = ttsController.requests
         Task { @MainActor in
             let askedAt = Date()

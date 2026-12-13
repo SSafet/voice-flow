@@ -201,6 +201,42 @@ private func runModelSearchTests(store: SettingsStore) {
     expect(SearchableChoice.filter(gemini, query: "breezy").map(\.id) == ["Aoede"],
            "voice search matches the voice character")
 
+    let speechChoices = SearchableChoice.speechModels(OpenRouterSpeechCatalog.models(OpenRouterSpeechCatalog.builtIn))
+    expect(speechChoices.first?.id == OpenRouterSpeechCatalog.defaultModel,
+           "the default read-aloud model stays first")
+    expect(SearchableChoice.filter(speechChoices, query: "fast").contains { $0.id == "elevenlabs/eleven-flash-v2.5" },
+           "searching fast finds low-latency OpenRouter speech models")
+    expect(SearchableChoice.filter(speechChoices, query: "kokoro").map(\.id) == ["hexgrad/kokoro-82m"],
+           "searching speech models matches Kokoro")
+
+    let previousSpeechProvider = store.speechProvider
+    let previousSpeechModel = store.geminiSpeechModel
+    let previousSpeechVoice = store.geminiSpeechVoice
+    store.speechProvider = .gemini
+    store.setSpeechModel("google/gemini-3.8-flash-tts")
+    store.speechVoice = "Leda"
+    store.setSpeechModel("elevenlabs/eleven-flash-v2.5")
+    expect(store.speechVoices.contains { $0.id == "george" } && !store.speechVoices.contains { $0.id == "Leda" },
+           "switching read-aloud model updates the voice list to that model's voices")
+    expect(store.speechVoice == "george", "switching to ElevenLabs selects its default voice")
+    expect(!store.speechModelSupportsInstructions, "ElevenLabs hides speaking style")
+    store.speechVoice = "sarah"
+    store.setSpeechModel("google/gemini-3.8-flash-tts")
+    expect(store.speechVoice == "Leda", "switching back to Gemini remembers the Gemini voice")
+    expect(store.speechModelSupportsInstructions, "Gemini supports speaking style")
+    store.setSpeechModel("elevenlabs/eleven-flash-v2.5")
+    expect(store.speechVoice == "sarah", "switching back to ElevenLabs remembers the ElevenLabs voice")
+    store.speechProvider = previousSpeechProvider
+    store.setSpeechModel(previousSpeechModel)
+    store.speechVoice = previousSpeechVoice
+
+    expect(TTSRequest.formatSpeed(1.0) == "1.0×" && TTSRequest.formatSpeed(0.95000000000000007) == "0.95×",
+           "0.95 never displays misleadingly as 1.0×")
+    expect(TTSRequest.snapSpeed(0.99999999) == 1.0 && TTSRequest.snapSpeed(1.05) == 1.05,
+           "speed snaps cleanly to exact 0.05 steps including 1.0")
+    expect(PanelSettingsView.readAloudModelCaption(modelCount: 46, supportsInstructions: true).contains("46 OpenRouter models"),
+           "read-aloud model caption shows the catalog count")
+
     var picked: String?
     let list = SearchablePickerList(prompt: "Search models…", choices: choices, selection: choices[0].id,
                                     query: "streaming") { picked = $0 }

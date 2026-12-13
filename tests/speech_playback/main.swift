@@ -286,8 +286,9 @@ let lite = "google/gemini-3.8-flash-lite-tts"
 
 func useGemini(voice: String = SpeechProvider.gemini.defaultVoice, model: String = flash) {
     settings.speechProvider = .gemini
-    settings.geminiSpeechVoice = voice
     settings.geminiSpeechModel = model
+    settings.geminiSpeechVoice = voice
+    settings.openRouterSpeechVoices = [:]
 }
 
 do {
@@ -399,13 +400,13 @@ for (reply, message) in [
      "OpenRouter key rejected: check Settings"),
     (.status(402, body: #"{"error":{"code":402,"message":"Insufficient credits"}}"#),
      "OpenRouter credits used up: can't read aloud"),
-    (.status(429, body: #"{"error":{"code":429,"message":"Rate limited"}}"#), "Gemini (OpenRouter) limit reached: try again shortly"),
-    (.status(529, body: overloaded), "Gemini (OpenRouter) error: Provider is overloaded."),
-    (.status(500, body: "oops"), "Gemini (OpenRouter) error: HTTP 500"),
+    (.status(429, body: #"{"error":{"code":429,"message":"Rate limited"}}"#), "OpenRouter limit reached: try again shortly"),
+    (.status(529, body: overloaded), "OpenRouter error: Provider is overloaded."),
+    (.status(500, body: "oops"), "OpenRouter error: HTTP 500"),
     (.status(400, body: #"{"error":{"code":400,"message":"voice is not supported"}}"#),
-     "Gemini (OpenRouter) error: voice is not supported"),
-    (.notAudio, "Gemini (OpenRouter) error: unreadable reply"),
-    (.tone(ms: 0, hertz: 440), "Gemini (OpenRouter) sent no sound: try again"),
+     "OpenRouter error: voice is not supported"),
+    (.notAudio, "OpenRouter error: unreadable reply"),
+    (.tone(ms: 0, hertz: 440), "OpenRouter sent no sound: try again"),
 ] {
     useGemini()
     let rig = Rig(routed: true)
@@ -440,7 +441,7 @@ do {
     rig.openRouter.replies["Ignored."] = .silent
     rig.read(["Ignored."])
     waitFor("no answer") { !rig.tts.queuedSpeechActive }
-    expect(rig.failures == ["Gemini (OpenRouter) isn't answering: try again"], "a silent server ends the reading, got \(rig.failures)")
+    expect(rig.failures == ["OpenRouter isn't answering: try again"], "a silent server ends the reading, got \(rig.failures)")
 }
 
 do {
@@ -541,7 +542,7 @@ do {
     let heard = rig.listenToEnd()
     expect(near(audibleSeconds(heard), 0.8, 0.15) && near(hertz(heard), 300, 60),
            "a sentence that fails ahead of time still lets the earlier one play whole, got \(audibleSeconds(heard))")
-    expect(rig.failures == ["Gemini (OpenRouter) error: HTTP 500"] && rig.chunks == [0, 1],
+    expect(rig.failures == ["OpenRouter error: HTTP 500"] && rig.chunks == [0, 1],
            "the failure shows when the voice reaches it, got \(rig.failures) \(rig.chunks)")
 }
 
@@ -588,8 +589,125 @@ do {
     spin(0.5)
     _ = rig.tts.reinstateInterrupted()
     spin(0.1)
-    expect(rig.tts.status.phase == .error && rig.failures == ["Gemini (OpenRouter) error: HTTP 500"],
+    expect(rig.tts.status.phase == .error && rig.failures == ["OpenRouter error: HTTP 500"],
            "a reading that failed while silenced shows its error when reinstated, got \(rig.tts.status.phase) \(rig.failures)")
+}
+
+do {
+    let output = SpeechOutput(manualRendering: true)
+    output.begin(take: 1, rate: 1.0)
+    expect(output.isPitchBypassed, "1.0x bypasses AVAudioUnitTimePitch")
+    output.setRate(0.95)
+    expect(!output.isPitchBypassed, "0.95x engages AVAudioUnitTimePitch")
+    output.setRate(1.0)
+    expect(output.isPitchBypassed, "returning to 1.0x bypasses AVAudioUnitTimePitch again")
+}
+
+do {
+    useGemini(voice: "george", model: "elevenlabs/eleven-flash-v2.5")
+    let rig = Rig(routed: true)
+    rig.openRouter.replies["Stereo 44k."] = .toneFormat(
+        ms: 1_000, hertz: 440, sampleRate: 44_100, channels: 2,
+        contentType: "audio/pcm; rate=44100; channels=2")
+    rig.openRouter.replies["Wav 22k."] = .wavTone(ms: 1_000, hertz: 660, sampleRate: 22_050, channels: 1)
+    try! rig.tts.beginQueuedSpeech(sentences: ["Stereo 44k."], voice: "Kore", speed: 1, instructions: "Sharp.")
+    let stereoHeard = rig.listenToEnd()
+    expect(near(audibleSeconds(stereoHeard), 1.0, 0.2),
+           "44.1 kHz stereo PCM resamples to the right duration, got \(audibleSeconds(stereoHeard))")
+    expect(near(hertz(stereoHeard), 440, 60),
+           "44.1 kHz stereo PCM plays at its true pitch, got \(hertz(stereoHeard)) Hz")
+    expect(rig.openRouter.spoken.first?.voice == "george",
+           "non-Gemini OpenRouter model uses its own voice, got \(rig.openRouter.spoken.first?.voice ?? "nil")")
+    expect(rig.openRouter.spoken.first?.style == nil,
+           "models without instructions support omit the instructions field")
+
+    try! rig.tts.beginQueuedSpeech(sentences: ["Wav 22k."], voice: "george", speed: 1, instructions: "")
+    let wavHeard = rig.listenToEnd()
+    expect(near(audibleSeconds(wavHeard), 1.0, 0.2),
+           "WAV-wrapped 22.05 kHz stream strips header and resamples cleanly, got \(audibleSeconds(wavHeard))")
+    expect(near(hertz(wavHeard), 660, 70),
+           "WAV-wrapped 22.05 kHz stream keeps true pitch, got \(hertz(wavHeard)) Hz")
+}
+
+do {
+    let mono16k = tone(ms: 600, hertz: 500, sampleRate: 16_000, channels: 1)
+    let norm16 = PCMStreamNormalizer(contentType: "audio/pcm;rate=16000;channels=1")
+    var out16 = Data()
+    for start in stride(from: 0, to: mono16k.count, by: 333) {
+        out16.append(norm16.push(mono16k[start..<min(start + 333, mono16k.count)]))
+    }
+    out16.append(norm16.finish())
+    let floats16 = out16.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)).map { Float($0) / 32_768 } }
+    expect(near(Double(floats16.count) / 24_000, 0.6, 0.05), "16 kHz resamples to 0.6 s at 24 kHz")
+    expect(near(hertz(floats16), 500, 60), "16 kHz preserves 500 Hz tone, got \(hertz(floats16)) Hz")
+
+    let le24 = tone(ms: 400, hertz: 440, sampleRate: 24_000, channels: 1)
+    var beBytes = [UInt8](le24)
+    for i in stride(from: 0, to: beBytes.count - 1, by: 2) { beBytes.swapAt(i, i + 1) }
+    let normBE = PCMStreamNormalizer(contentType: "audio/L16;rate=24000;channels=1")
+    let outBE = normBE.push(Data(beBytes)) + normBE.finish()
+    expect(outBE == le24, "audio/L16 big-endian swaps cleanly to canonical little-endian PCM")
+
+    let noVoiceBody = OpenRouterSpeech.requestBody(
+        for: SpeechLine(text: "Hi.", provider: .gemini, model: "fish-audio/s2.1-pro", voice: "", delivery: "Warm"))
+    expect(noVoiceBody["voice"] == nil && noVoiceBody["instructions"] as? String == "Warm",
+           "prompt-driven model omits empty voice and keeps instructions")
+}
+
+do {
+    let speechJSON = #"""
+    {"data":[
+      {"id":"google/gemini-3.8-flash-tts","name":"Google: Gemini 3.8 Flash TTS",
+       "output_modalities":[{"type":"speech","supported_parameters":{
+         "voice":{"type":"enum","values":["Kore","Leda"]},
+         "response_format":{"type":"enum","values":["pcm","wav"]},
+         "instructions":{"type":"string"},
+         "stream_format":{"type":"enum","values":["audio"]}}}]},
+      {"id":"elevenlabs/eleven-flash-v2.5","name":"ElevenLabs: Eleven Flash v2.5",
+       "output_modalities":[{"type":"speech","supported_parameters":{
+         "voice":{"type":"enum","values":["george","sarah"]},
+         "response_format":{"type":"enum","values":["mp3","pcm"]},
+         "speed":{"type":"range","min":0.7,"max":1.2},
+         "stream_format":{"type":"enum","values":["audio","sse"]}}}]},
+      {"id":"heygen/heygen-voice-1-turbo","name":"HeyGen: HeyGen Voice Turbo",
+       "output_modalities":[{"type":"speech","supported_parameters":{
+         "voice":{"type":"enum","values":["nadine"]},
+         "response_format":{"type":"enum","values":["pcm"]},
+         "stream_format":{"type":"enum","values":["audio"]}}}]},
+      {"id":"mp3only/model","name":"MP3 Only",
+       "output_modalities":[{"type":"speech","supported_parameters":{
+         "voice":{"type":"enum","values":["v1"]},
+         "response_format":{"type":"enum","values":["mp3"]}}}]}
+    ]}
+    """#
+    let modelsJSON = #"""
+    {"data":[
+      {"id":"google/gemini-3.8-flash-tts","name":"Google: Gemini 3.8 Flash TTS",
+       "endpoints":["/api/v1/audio/speech"],"pricing":{"prompt":"0.0000005","completion":"0.000009"}},
+      {"id":"elevenlabs/eleven-flash-v2.5","name":"ElevenLabs: Eleven Flash v2.5",
+       "endpoints":["/api/v1/audio/speech"],"pricing":{"prompt":"0.00004","completion":"0"}},
+      {"id":"heygen/heygen-voice-1-turbo:free","name":"HeyGen: HeyGen Voice Turbo (free)",
+       "endpoints":["/api/v1/audio/speech"],"pricing":{"prompt":"0","completion":"0"}}
+    ]}
+    """#
+    let entries = OpenRouterSpeechCatalog.entries(speechCatalog: Data(speechJSON.utf8), modelList: Data(modelsJSON.utf8))
+    expect(!entries.contains { $0.id == "mp3only/model" }, "models without PCM support are excluded")
+    let geminiEntry = entries.first { $0.id == "google/gemini-3.8-flash-tts" }
+    expect(geminiEntry?.supportsInstructions == true && near(geminiEntry?.dollarsPerMinute ?? -1, 0.0135, 0.0005),
+           "Gemini keeps instructions support and token-based pricing")
+    let elevenEntry = entries.first { $0.id == "elevenlabs/eleven-flash-v2.5" }
+    expect(elevenEntry?.supportsInstructions == false && elevenEntry?.supportsSpeed == true
+           && elevenEntry?.voices == ["george", "sarah"] && near(elevenEntry?.dollarsPerMinute ?? -1, 0.036, 0.001),
+           "ElevenLabs captures voices, speed, no instructions, and char-based pricing")
+    let freeEntry = entries.first { $0.id == "heygen/heygen-voice-1-turbo:free" }
+    expect(freeEntry?.dollarsPerMinute == 0 && freeEntry?.voices == ["nadine"],
+           "free variant inherits voices from its sibling and prices at 0")
+    let sorted = OpenRouterSpeechCatalog.models(entries)
+    expect(sorted.first?.id == OpenRouterSpeechCatalog.defaultModel, "default speech model stays first")
+    expect(sorted.first(where: { $0.id == "elevenlabs/eleven-flash-v2.5" })?.lowLatency == true,
+           "Eleven Flash v2.5 is tagged low-latency")
+    expect(sorted.first(where: { $0.id == "google/gemini-3.8-flash-tts" })?.lowLatency == false,
+           "Gemini 3.8 Flash TTS is not falsely tagged low-latency")
 }
 
 settings.speechProvider = .openai

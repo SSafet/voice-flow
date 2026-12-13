@@ -999,7 +999,7 @@ extension AppDelegate: AgentsDataSource {
         } else {
             speakable = SpeechSanitizer.sanitize(text)
         }
-        let paragraphs = SpeechSentencer.paragraphs(of: speakable)
+        let paragraphs = SpeechSentencer.splitLongLead(SpeechSentencer.paragraphs(of: speakable))
         guard !paragraphs.isEmpty else { return "Nothing to read." }
         var request = baseRequest ?? chatPanel.currentTTSRequest()
         request.text = text

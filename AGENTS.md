@@ -29,32 +29,39 @@ from the settings when it starts, and keeps them until it ends.
   the speech system agent's model, and the voice is `tts_voice`. `SpeechPrompt`
   gives the model a role prompt and examples, so that it reads the text and
   does not answer it.
-- **Gemini (OpenRouter)** (`OpenRouterSpeech`, `swift/OpenRouterSpeech.swift`)
-  posts each line to OpenRouter's `POST /api/v1/audio/speech` with
-  `response_format: pcm` and `stream_format: audio`. It plays the raw 16-bit
-  little-endian 24 kHz mono PCM as it arrives. The text goes in `input`, which
-  Gemini reads word for word. The style goes in `instructions`, which OpenRouter
-  sends to Gemini as `speech_metadata.style`, so the style is never spoken.
-  `warm` sends an authenticated `GET /api/v1/key` to open the HTTPS connection.
-  The model is `gemini_speech_model`, and the voice is `gemini_speech_voice`.
-  The key is the OpenRouter key (`agent_api_key`), which the Assistant and
-  dictation also use. Up to `SpeechProvider.parallelLines` (3) sentences
-  generate at once, so the next sentences are ready while one plays;
-  `TTSController.pump` moves each into the tape in order and sets its
-  highlight boundary there. `app.log` records each sentence's first-audio and
-  whole time (`tts: sentence k/n …`). In QA builds, `VOICE_FLOW_QA_OPENROUTER_SPEECH_URL`
+- **OpenRouter** (`OpenRouterSpeech`, `swift/OpenRouterSpeech.swift`,
+  catalog in `swift/OpenRouterSpeechCatalog.swift`) posts each line to
+  OpenRouter's `POST /api/v1/audio/speech` with `response_format: pcm` and
+  `stream_format: audio`. `PCMStreamNormalizer` parses `Content-Type` / WAV
+  headers and resamples any non-24 kHz, stereo, or big-endian stream cleanly to
+  canonical 24 kHz mono s16le PCM. The text goes in `input`; `instructions` is
+  sent only for models that advertise style support (such as Gemini, Qwen, and
+  Fish), and empty `voice` is omitted for prompt-driven models. `warm` sends an
+  authenticated `GET /api/v1/key` to open the HTTPS connection. The chosen
+  model is `gemini_speech_model` (key kept for settings/phone sync
+  compatibility), per-model voices persist in `openrouter_speech_voices`
+  (mirrored to `gemini_speech_voice` for sync), and the key is `agent_api_key`.
+  Up to `SpeechProvider.parallelLines` (3) sentences generate at once, and
+  `SpeechSentencer.splitLongLead` splits overlong opening sentences at an early
+  clause break so first audio arrives sooner while the rest generates in
+  parallel. `app.log` records each sentence's first-audio and whole time
+  (`tts: sentence k/n …`). In QA builds, `VOICE_FLOW_QA_OPENROUTER_SPEECH_URL`
   replaces the API base URL (`https://openrouter.ai/api/v1`).
 
 Both providers share `tts_speed` and `tts_instructions`. Speed is the local
-playback rate in `SpeechOutput`, so it costs nothing. A voice that the chosen
-provider does not have falls back to that provider's chosen voice
-(`TTSRequest.normalized`). The panel's Settings → Read aloud group holds the
-provider, the key, the voice with a Preview button, the speed and the style;
-the model with its price per minute is under Settings → Advanced → Read aloud
-details. `SpeechProvider` (`swift/SpeechProviders.swift`) lists the
-models, prices and voices. Failure messages name the provider, and a key
-failure names the service that issued the key (`SpeechFailure.message`). The proof is `--unit --only speech_playback`, which
-runs both providers against loopback fakes.
+playback rate in `SpeechOutput`, bypassing `AVAudioUnitTimePitch` at `1.0×`
+for bit-exact clean audio and applying anti-clipping headroom + de-click ramps
+when time-stretching or streaming. A voice that the chosen model does not have
+falls back to that model's chosen voice (`TTSRequest.normalized`). The panel's
+Settings → Voice → Read aloud card holds the provider, searchable OpenRouter
+model picker (cached 24 h from `/api/v1/audio/speech/models` + pricing, tagged
+`fast` for low-latency models), per-model voice with a Preview button, speed
+(0.05× steps so `1.0×` is exact, click readout to reset), and style (when
+supported by the chosen model). `SpeechProvider` (`swift/SpeechProviders.swift`)
+and `OpenRouterSpeechCatalog` list the models, prices and voices. Failure
+messages name the provider, and a key failure names the service that issued
+the key (`SpeechFailure.message`). The proof is `--unit --only speech_playback`,
+which runs both providers against loopback fakes.
 
 ## Build & run
 

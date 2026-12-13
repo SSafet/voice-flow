@@ -159,6 +159,27 @@ expect(SpeechSentencer.paragraphs(of: "\n\n  \n").isEmpty, "blank text has no pa
 expect(SpeechSentencer.paragraphs(of: "One line only, long enough to stand.") == [["One line only, long enough to stand."]],
        "text without blank lines is one paragraph")
 
+let shortLead = SpeechSentencer.splitLongLead([["Short opening sentence, stays intact."]])
+expect(shortLead == [["Short opening sentence, stays intact."]], "short opening sentences are not split")
+
+let longLeadText = "When you select a long paragraph in another app, Voice Flow sends the first clause right away so speech starts sooner while the rest generates in parallel."
+let splitLead = SpeechSentencer.splitLongLead([[longLeadText]])
+expect(splitLead.count == 1 && splitLead[0].count == 2,
+       "a long opening sentence splits at an early clause break (got \(splitLead))")
+expect(splitLead[0][0] == "When you select a long paragraph in another app,",
+       "opening clause stops cleanly at the comma (got \(splitLead[0][0]))")
+expect(splitLead[0].joined(separator: " ") == longLeadText,
+       "joining the split clauses reproduces the exact original text")
+
+let strongPunctLead = "First clause is long enough to start immediately; and then the second clause follows right behind it without waiting for the entire paragraph."
+let splitStrong = SpeechSentencer.splitLongLead([[strongPunctLead]])
+expect(splitStrong[0].count == 2 && splitStrong[0][0].hasSuffix(";"),
+       "strong punctuation like semicolons is preferred for lead splitting")
+
+let unpunctuatedLead = String(repeating: "word ", count: 30).trimmingCharacters(in: .whitespaces)
+expect(SpeechSentencer.splitLongLead([[unpunctuatedLead]]) == [[unpunctuatedLead]],
+       "an unpunctuated long opening sentence is not split mid-phrase")
+
 let essayContext = PlayerContext(source: .text(title: "Read aloud"), reading: 1,
                                  sentences: [["A one.", "A two."], ["B one."]])
 essayContext.absorb(live: ["A one.", "A two.", "B one."])

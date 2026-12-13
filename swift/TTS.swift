@@ -12,10 +12,19 @@ extension SpeechProvider {
         }
     }
 
+    var chosenVoices: [SpeechVoice] {
+        voices(forModel: chosenModel)
+    }
+
     var chosenVoice: String {
+        let settings = UserSettings.shared
         switch self {
-        case .openai: return voice(UserSettings.shared.ttsVoice)
-        case .gemini: return voice(UserSettings.shared.geminiSpeechVoice)
+        case .openai:
+            return voice(settings.ttsVoice)
+        case .gemini:
+            let modelID = chosenModel
+            let saved = settings.openRouterSpeechVoices[modelID] ?? settings.geminiSpeechVoice
+            return voice(saved, forModel: modelID)
         }
     }
 }
@@ -57,10 +66,28 @@ struct TTSRequest: Equatable {
 
     static let speedRange = 0.25...4.0
 
+    static func snapSpeed(_ speed: Double) -> Double {
+        let clamped = min(max(speed, speedRange.lowerBound), speedRange.upperBound)
+        return (clamped * 20).rounded() / 20
+    }
+
+    static func formatSpeed(_ speed: Double, suffix: String = "×") -> String {
+        let hundredths = Int((speed * 100).rounded())
+        return hundredths % 10 == 0
+            ? String(format: "%.1f%@", Double(hundredths) / 100.0, suffix)
+            : String(format: "%.2f%@", Double(hundredths) / 100.0, suffix)
+    }
+
     func normalized() -> TTSRequest {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let provider = UserSettings.shared.speechProvider
-        let normalizedVoice = provider.voices.contains { $0.id == voice } ? voice : provider.chosenVoice
+        let activeVoices = provider.chosenVoices
+        let normalizedVoice: String
+        if activeVoices.isEmpty {
+            normalizedVoice = provider.chosenVoice
+        } else {
+            normalizedVoice = activeVoices.contains { $0.id == voice } ? voice : provider.chosenVoice
+        }
         let normalizedSpeed = min(max(speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
         let normalizedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         return TTSRequest(
@@ -374,8 +401,10 @@ final class TTSController {
         stop()
         let request = TTSRequest(text: "", voice: voice, speed: speed, instructions: instructions).normalized()
         readings += 1
-        let next = Run(id: readings, provider: provider, model: provider.chosenModel, voice: request.voice,
-                       delivery: request.instructions, speed: request.speed,
+        let modelID = provider.chosenModel
+        let delivery = provider.supportsInstructions(forModel: modelID) ? request.instructions : ""
+        let next = Run(id: readings, provider: provider, model: modelID, voice: request.voice,
+                       delivery: delivery, speed: request.speed,
                        sentences: sentences, feedOpen: feedOpen, nextChunk: index)
         run = next
         lastOutcome = nil

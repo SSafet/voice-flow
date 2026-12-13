@@ -193,7 +193,8 @@ check(reader.dots.mode == .paused && reader.playButton.accessibilityLabel() == "
 reader.apply(state(0, reading: 2, paragraphs: [growing[0] + more], playback: .thinking))
 check(reader.dots.mode == .thinking && reader.playButton.accessibilityLabel() == "Pause", "generating shows the thinking dots")
 check(reader.speedLabel.stringValue == "1.1x", "speed reads 1.1x")
-check(ReaderView.speedText(1.2000000000000002) == "1.2x" && ReaderView.speedText(1) == "1.0x", "speed is shown in 0.1x steps")
+check(ReaderView.speedText(1.2000000000000002) == "1.2x" && ReaderView.speedText(1) == "1.0x"
+      && ReaderView.speedText(0.95000000000000007) == "0.95x", "speed shows 0.1x steps cleanly without hiding 0.95x as 1.0x")
 reader.slowerButton.performClick(nil)
 reader.fasterButton.performClick(nil)
 reader.playButton.performClick(nil)
